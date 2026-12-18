@@ -1,0 +1,55 @@
+FiskQ (Fisher-Knapsack Quantization)
+Copyright 2026 Dylan (0xref)
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+If you publish quantized models produced with FiskQ or build on this codebase,
+a simple link back to https://github.com/daboisadasd/fiskq or
+https://huggingface.co/0xref/Qwen4-35B-A3B-FiskQ-GGUF is greatly appreciated.
+
+========================================================================
+THIRD-PARTY ATTRIBUTIONS & DERIVATIVE NOTICES
+========================================================================
+
+1. Qwen/Qwen4-35B-A3B (Base Model Weights — Apache License 2.0)
+   The quantized GGUF model files distributed in this release are derivative
+   works quantized directly from Qwen/Qwen4-35B-A3B by the Qwen Team /
+   Alibaba Cloud under the Apache License, Version 2.0:
+   https://huggingface.co/Qwen/Qwen4-35B-A3B
+
+2. GGML / llama.cpp Quantization Lookup Tables (MIT License)
+   The standard GGML quantization lookup table constants stored in:
+     - code/fiskq/engine/iq3xxs_tables.json
+     - code/fiskq/engine/gguf_tables_v2.json
+     - code/fiskq/engine/gguf_tables_v3.json
+   derive from GGML / llama.cpp (https://github.com/ggml-org/llama.cpp):
+
+   Copyright (c) 2023-2026 The ggml authors
+
+   Permission is hereby granted, free of charge, to any person obtaining a copy
+   of this software and associated documentation files (the "Software"), to deal
+   in the Software without restriction, including without limitation the rights
+   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+   copies of the Software, and to permit persons to whom the Software is
+   furnished to do so, subject to the following conditions:
+
+   The above copyright notice and this permission notice shall be included in
+   all copies or substantial portions of the Software.
+
+   THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+   THE SOFTWARE.
+
+3. Research Inspiration
+   FiskQ is an independent at-home single-GPU extension inspired by the mixed-
+   precision GGUF quantization research of ISTA-DASLab (GSQ+RCO):
+   https://huggingface.co/ISTA-DASLab
+
+4. Public Calibration & Evaluation Datasets (Not Redistributed)
+   No third-party dataset text is redistributed in this repository. Calibration
+   and evaluation scripts stream public datasets dynamically at runtime under
+   their respective upstream licenses (FineWeb-Edu: ODC-By; WikiText-2:
+   CC-BY-SA-3.0; OpenThoughts-114k: Apache-2.0; UltraChat-200k: MIT).

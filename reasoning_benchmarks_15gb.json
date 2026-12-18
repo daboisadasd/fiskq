@@ -1,0 +1,64 @@
+{
+  "meta": {
+    "gguf": "Qwen4-35B-A3B-IQ3_XXS.gguf",
+    "ple": "Qwen4-35B-A3B-ngram-BF16.gguf",
+    "drafter": "dflash2 (40k vocab, block-input, cap=8, conf=0.35, suffix=3, lookup-chain=2)",
+    "kv": "nvfp4 (--kv-resident 20480, --max-context 131072)",
+    "sampling": "effort=xhigh, T=1.0, top_p=0.95, top_k=20, min_p=0.0, presence_penalty=0.0",
+    "answer_room": false,
+    "max_tokens": 130500
+  },
+  "FiskQ_IQ3_XXS": {
+    "trunk40_gb": 15.1469,
+    "aime25": {
+      "ok": 85,
+      "total": 90,
+      "pct": 94.44,
+      "problems_solved": 30,
+      "problems_total": 30,
+      "length_hits": 0
+    },
+    "gpqa_diamond": {
+      "ok": 174,
+      "total": 198,
+      "pct": 87.88,
+      "problems_solved": 174,
+      "problems_total": 198,
+      "length_hits": 1
+    },
+    "lcb_v6": {
+      "ok": 130,
+      "total": 175,
+      "pct": 74.29,
+      "problems_solved": 130,
+      "problems_total": 175,
+      "length_hits": 9,
+      "by_platform": {
+        "atcoder": {
+          "ok": 75,
+          "total": 112,
+          "pct": 66.96
+        },
+        "leetcode": {
+          "ok": 55,
+          "total": 63,
+          "pct": 87.3
+        }
+      }
+    }
+  },
+  "ISTA_GSQ_RCO_IQ3_XXS_reported": {
+    "source": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+    "trunk40_gb": 15.05,
+    "aime25_pct": 95.0,
+    "gpqa_diamond_pct": 87.54,
+    "lcb_v6_pct": 71.24
+  },
+  "Base_BF16_reported": {
+    "source": "https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+    "trunk40_gb": 69.06,
+    "aime25_pct": 95.33,
+    "gpqa_diamond_pct": 88.72,
+    "lcb_v6_pct": 70.86
+  }
+}

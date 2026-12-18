@@ -1,0 +1,9 @@
+torch>=2.6.0
+transformers>=4.57.0
+safetensors>=0.4.5
+huggingface_hub[hf_xet]>=0.29.0
+datasets>=3.0.0
+numpy>=1.26.0
+psutil>=6.0.0
+sentencepiece>=0.2.0
+tiktoken>=0.8.0
