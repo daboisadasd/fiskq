@@ -22,31 +22,41 @@ import sys
 import tempfile
 
 CODE_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = CODE_ROOT.parent
 if str(CODE_ROOT) not in sys.path:
     sys.path.insert(0, str(CODE_ROOT))
 
 
 def test_zero_leaks() -> None:
-    forbidden = [
-        "C:\\AI", "C:\\Users\\", "/content/", "colab_runtime",
+    forbidden_code = [
+        "C:\\AI", "C:\\Users\\", "/content/", "colab_runtime", "192.168.", "TheBeast", "remote_cli",
+    ]
+    forbidden_models = [
+        "C:\\AI", "C:\\Users\\", "colab_runtime", "192.168.", "TheBeast", "remote_cli",
     ]
     leaks = []
-    for p in sorted(CODE_ROOT.rglob("*.py")):
-        if p.name == "verify_parity.py":
+    for base, pats in ((CODE_ROOT, forbidden_code), (REPO_ROOT / "models", forbidden_models)):
+        if not base.exists():
             continue
-        txt = p.read_text(encoding="utf-8", errors="replace")
-        for pat in forbidden:
-            if pat in txt:
-                leaks.append((str(p.relative_to(CODE_ROOT)), pat))
-    assert not leaks, f"Found hardcoded local path leaks: {leaks}"
-    print("[PASS] 1. Zero hardcoded local path leaks across all .py files")
+        for p in sorted(base.rglob("*.py")):
+            if p.name == "verify_parity.py":
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            for pat in pats:
+                if pat in txt:
+                    leaks.append((str(p.relative_to(REPO_ROOT)), pat))
+    assert not leaks, f"Found hardcoded local path/privacy leaks: {leaks}"
+    print("[PASS] 1. Zero hardcoded local path/privacy leaks across all code/ & models/ .py files")
 
 
 def test_ast_compile_all() -> None:
     files = sorted(CODE_ROOT.rglob("*.py"))
+    models_dir = REPO_ROOT / "models"
+    if models_dir.exists():
+        files += sorted(models_dir.rglob("*.py"))
     for p in files:
         ast.parse(p.read_text(encoding="utf-8"), filename=str(p))
-    print(f"[PASS] 2. All {len(files)} Python modules parse cleanly with zero syntax errors")
+    print(f"[PASS] 2. All {len(files)} Python modules (code/ + models/) parse cleanly with zero syntax errors")
 
 
 def test_runtime_and_fp8_fallback() -> None:
@@ -243,6 +253,14 @@ def test_cli_help() -> None:
     print("[PASS] 7. Isolated CLI --help checks passed for quantize, evaluate, Stage 1 & Stage 2")
 
 
+def test_shared_and_model_imports() -> None:
+    from fiskq import hf_factory, v11_upgrades  # noqa: F401
+    assert hasattr(v11_upgrades, "SplitHessianAccumulator")
+    assert hasattr(v11_upgrades, "proximal_code_flips_any")
+    assert hasattr(hf_factory, "DirectHFUploader")
+    print("[PASS] 8. Shared V11+ upgrades & Direct-to-HF factory modules import cleanly")
+
+
 def main() -> None:
     test_zero_leaks()
     test_ast_compile_all()
@@ -251,7 +269,8 @@ def main() -> None:
     test_nvrtc_and_ggml_parity()
     test_gguf_sanitizer()
     test_cli_help()
-    print("\nALL 7/7 FISKQ SINGLE-PC VERIFICATION CHECKS PASSED!")
+    test_shared_and_model_imports()
+    print("\nALL 8/8 FISKQ REPOSITORY VERIFICATION CHECKS PASSED!")
 
 
 if __name__ == "__main__":

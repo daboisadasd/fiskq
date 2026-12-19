@@ -1,17 +1,18 @@
 """
-Unattended, Resumable Google Colab Quantization & Drive Upload Sweep
-for meta-models/Muse-Glimmer-1.5-30B (FiskQ).
+Unattended, Resumable Google Colab Quantization & Direct-to-HF (or Drive) Upload Sweep
+for meta-models/Muse-Glimmer-1.5-30B (FiskQ V11+).
 
 Workflow:
   1. Shallow-clone ggml-org/llama.cpp for convert_hf_to_gguf.py + gguf-py (no C++ build needed).
-  2. Download meta-models/Muse-Glimmer-1.5-30B via hf_xet, convert to BF16 GGUF + BF16 mmproj,
+  2. Download meta-models/Muse-Glimmer-1.5-30B via aria2c, convert to BF16 GGUF + BF16 mmproj,
      immediately delete raw .safetensors shards to keep >140 GB free Colab disk.
   3. Run 1-prompt BF16 parity check ("The capital of France is" -> "Paris").
-  4. Upload mmproj to Google Drive via pure REST API (zero /content/drive FUSE) with SHA-256 verify.
-  5. Build leak-free F07 FP32 teacher caches & 52-layer exact KL-Fisher sensitivity table.
-  6. For each tier (descending from IQ4): Stage 1 -> Stage 2 (40 steps) -> 4-domain KL eval ->
-     resumable Drive REST API upload + SHA-256 verify -> update Drive state.json -> clean local GGUF.
-  7. Zero slow LLM benchmark suites on Colab — test locally once downloaded from Drive!
+  4. Upload mmproj to Hugging Face (`--hf-repo`) or Google Drive REST API with SHA-256 verify.
+  5. Build leak-free F07 FP32 teacher caches (with V11+ tail16 + reasoning chat) & 52-layer
+     exact measured KL-Fisher sensitivity table.
+  6. For each tier (descending from Q5_K_XL): Stage 1 (EB shrinkage + channel smoothing) ->
+     Stage 2 (tail16 + reasoning chat + val-gated discrete code flips) -> S1 vs S2 KL guard ->
+     KL cliff gate -> non-blocking Direct-to-HF (or Drive) upload with SHA-256 verify.
 """
 from __future__ import annotations
 
@@ -107,6 +108,8 @@ def save_drive_state(backend: GoogleDriveRestBackend, folder_id: str, state: dic
 
 
 def upload_and_verify(backend: GoogleDriveRestBackend, folder_id: str, local_path: Path) -> dict:
+    from colab_drive_uploader import compute_file_sha256
+
     name = local_path.name
     print(f"[Drive] Computing SHA-256 for {name} ({local_path.stat().st_size / 1e9:.3f} GB)...", flush=True)
     local_sha, local_size = compute_file_sha256(local_path)
@@ -136,12 +139,13 @@ def main():
     ap.add_argument("--llama-dir", type=Path, default=Path("/content/llama.cpp"))
     ap.add_argument("--drive-folder", type=str, default="MyDrive/Models/Muse-Glimmer-1.5-Colab")
     ap.add_argument("--tiers", nargs="+", default=["Q5_K_XL", "Q5_K_M", "Q4_K", "IQ4_XS"])
-    ap.add_argument("--stage2-steps", type=int, default=40)
+    ap.add_argument("--stage2-steps", "--steps", dest="stage2_steps", type=int, default=40)
     ap.add_argument("--hf-repo", type=str, default=None, help="Direct Hugging Face target repo (e.g. 0xref/Muse-Glimmer-1.5-30B-FiskQ-GGUF)")
     ap.add_argument("--public", action="store_true", help="Create HF repo as public (default: private)")
     ap.add_argument("--max-kl", type=float, default=0.10, help="Auto KL gate: skip HF upload if mean_kl exceeds this (0 to disable)")
     ap.add_argument("--stop-on-cliff", action="store_true", help="Stop walking down tiers once a tier exceeds --max-kl")
     ap.add_argument("--cleanup-prev", action="store_true", help="Clean previous Cascade/NemoChonk /content workspaces to free Colab disk")
+    ap.add_argument("--rebuild-existing", action="store_true", help="Rebuild & re-upload tiers even if already present on HF/Drive or locally")
     ap.add_argument("--keep-local", action="store_true", help="Do not delete local finished GGUF after upload")
     args = ap.parse_args()
 
@@ -170,7 +174,7 @@ def main():
         from fiskq.hf_factory import DirectHFUploader
         hf_uploader = DirectHFUploader(args.hf_repo, private=(not args.public))
         hf_files = hf_uploader.list_files()
-        done = [t for t in args.tiers if f"Muse-Glimmer-1.5-30B-FiskQ-{t}.gguf" in hf_files]
+        done = [] if args.rebuild_existing else [t for t in args.tiers if f"Muse-Glimmer-1.5-30B-FiskQ-{t}.gguf" in hf_files]
         print(f"[HF] Already uploaded tiers: {done}", flush=True)
         pending = [t for t in args.tiers if t not in done]
     else:
@@ -179,7 +183,7 @@ def main():
         folder_id = backend.ensure_folder_path(args.drive_folder)
         state = load_drive_state(backend, folder_id)
         print(f"[Drive] Connected to {args.drive_folder} (id={folder_id}) | done_tiers={list(state.get('completed_tiers', {}).keys())}", flush=True)
-        pending = [t for t in args.tiers if t not in state.get("completed_tiers", {})]
+        pending = list(args.tiers) if args.rebuild_existing else [t for t in args.tiers if t not in state.get("completed_tiers", {})]
 
     if not pending:
         print("[Sweep] All requested Muse-Glimmer-1.5 tiers are already uploaded!", flush=True)
@@ -213,6 +217,14 @@ def main():
         print(f"[Sweep:Glimmer1.5] Building tier={tier} (Stage 1 -> Stage 2 -> KL -> {'Direct HF' if hf_uploader else 'Drive'})", flush=True)
         print(f"==========================================================================", flush=True)
 
+        if args.rebuild_existing:
+            for stale in (
+                out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}-S1.gguf",
+                out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}-S2.gguf",
+                out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}.gguf",
+            ):
+                if stale.exists():
+                    stale.unlink()
         s1_gguf = g15.run_stage1_tier(tier, alloc_paths[tier], bf16_gguf, cache_dir, out_dir)
         s1_eval = g15.evaluate_gguf_kl(s1_gguf, cache_dir)
         final_gguf = out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}.gguf"

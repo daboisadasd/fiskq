@@ -122,11 +122,14 @@ class DriveUploader:
         return resp
 
 
-def ensure_bf16_gguf(hf_dir: Path, prep_dir: Path, cleanup_muse: bool = False) -> Path:
-    if cleanup_muse:
-        for p in (Path("/content/prep_glimmer15"), Path("/content/out_glimmer15"), Path("/content/hf_glimmer15")):
+def ensure_bf16_gguf(hf_dir: Path, prep_dir: Path, cleanup_prev: bool = False) -> Path:
+    if cleanup_prev:
+        for p in (
+            Path("/content/prep_glimmer15"), Path("/content/out_glimmer15"), Path("/content/hf_glimmer15"),
+            Path("/content/prep_nemochonk"), Path("/content/out_nemochonk"),
+        ):
             if p.exists():
-                print(f"[Cleanup] Removing old Muse workspace {p} to free Colab disk...", flush=True)
+                print(f"[Cleanup] Removing old workspace {p} to free Colab disk...", flush=True)
                 shutil.rmtree(p, ignore_errors=True)
 
     if not LLAMA_DIR.exists():
@@ -165,15 +168,15 @@ def ensure_bf16_gguf(hf_dir: Path, prep_dir: Path, cleanup_muse: bool = False) -
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tiers", nargs="+", default=DEFAULT_TIERS)
-    ap.add_argument("--steps", type=int, default=30)
-    ap.add_argument("--cleanup-muse", action="store_true")
+    ap.add_argument("--steps", type=int, default=45)
+    ap.add_argument("--cleanup-muse", "--cleanup-prev", dest="cleanup_prev", action="store_true")
     ap.add_argument("--bench-after", action="store_true", help="Run 16-stream AIME26 + GPQA immediately while uploads run in background!")
     ap.add_argument("--hf-repo", type=str, default=None, help="Direct Hugging Face target repo (e.g. 0xref/Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-GGUF)")
     ap.add_argument("--public", action="store_true", help="Create HF repo as public (default: private)")
     ap.add_argument("--max-kl", type=float, default=0.12, help="Auto KL gate: skip HF upload if mean_kl exceeds this (0 to disable)")
     ap.add_argument("--stop-on-cliff", action="store_true", help="Stop walking down tiers once a tier exceeds --max-kl")
     ap.add_argument("--keep-local", action="store_true", help="Keep local finished GGUFs after HF upload")
-    ap.add_argument("--rebuild-existing", action="store_true", help="Rebuild even if final local GGUF already exists in /content/out_cascade3")
+    ap.add_argument("--rebuild-existing", action="store_true", help="Rebuild & re-upload tiers even if already present on HF/Drive or locally")
     ap.add_argument("--no-drive", action="store_true")
     args = ap.parse_args()
 
@@ -198,18 +201,21 @@ def main():
     uploader = DriveUploader(DRIVE_FOLDER_PATH) if use_drive else None
 
     done_tiers: set[str] = set()
-    if hf_uploader is not None:
-        hf_files = hf_uploader.list_files()
-        for t in args.tiers:
-            if f"Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-{t}.gguf" in hf_files:
-                done_tiers.add(t)
-        print(f"[HF] Already uploaded tiers: {sorted(done_tiers)}", flush=True)
-    elif uploader is not None:
-        files = uploader.list_files()
-        for t in args.tiers:
-            if f"Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-{t}.gguf" in files:
-                done_tiers.add(t)
-        print(f"[Drive] Connected to MyDrive/{DRIVE_FOLDER_PATH} (id={uploader.folder_id}) | done_tiers={sorted(done_tiers)}", flush=True)
+    if not args.rebuild_existing:
+        if hf_uploader is not None:
+            hf_files = hf_uploader.list_files()
+            for t in args.tiers:
+                if f"Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-{t}.gguf" in hf_files:
+                    done_tiers.add(t)
+            print(f"[HF] Already uploaded tiers: {sorted(done_tiers)}", flush=True)
+        elif uploader is not None:
+            files = uploader.list_files()
+            for t in args.tiers:
+                if f"Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-{t}.gguf" in files:
+                    done_tiers.add(t)
+            print(f"[Drive] Connected to MyDrive/{DRIVE_FOLDER_PATH} (id={uploader.folder_id}) | done_tiers={sorted(done_tiers)}", flush=True)
+    else:
+        print("[Sweep] --rebuild-existing active: rebuilding requested tiers from scratch!", flush=True)
 
     pending = [t for t in args.tiers if t not in done_tiers]
     print(f"[Sweep] Pending tiers (descending): {pending}", flush=True)
@@ -217,7 +223,7 @@ def main():
         print("[Sweep] All requested Cascade-3 tiers already uploaded!", flush=True)
         return
 
-    bf16_gguf = ensure_bf16_gguf(hf_dir, prep_dir, cleanup_muse=args.cleanup_muse)
+    bf16_gguf = ensure_bf16_gguf(hf_dir, prep_dir, cleanup_prev=args.cleanup_prev)
 
     import cascade3_fiskq as c3
 

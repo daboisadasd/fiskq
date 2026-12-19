@@ -369,22 +369,20 @@ def run_nemochonk_stage1(
                 blk_raw[gn_u] = ru.cpu(); w_q["ffn_up.weight"] = Wuq.to(torch.bfloat16)
 
                 inter_d = w_fp["ffn_down.weight"].shape[1]
-                H_d = torch.zeros((inter_d, inter_d), device=dev, dtype=torch.float32)
-                H_dfq = torch.zeros((inter_d, inter_d), device=dev, dtype=torch.float32)
+                acc_d = v11.SplitHessianAccumulator(inter_d, dev)
                 for s0 in range(0, n_seq, bs):
                     s1 = min(s0 + bs, n_seq)
                     hf = wide_read(S_mid_fp[s0:s1].to(dev), w_fp["hc_ffn_read.weight"], w_fp["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
                     hq = wide_read(S_mid_q[s0:s1].to(dev), w_q["hc_ffn_read.weight"], w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
-                    af = softcap_squared_relu(F.linear(hf, w_fp["ffn_up.weight"]), gg.relu_clamp).float()
-                    aq = softcap_squared_relu(F.linear(hq, w_q["ffn_up.weight"]), gg.relu_clamp).float()
-                    H_d.addmm_(aq.T, aq, alpha=1.0 / N_tok)
-                    H_dfq.addmm_(af.T, aq, alpha=1.0 / N_tok)
-                Hr_d, Hd_d = _reg_hessian(H_d, 0.01)
+                    af = softcap_squared_relu(F.linear(hf, w_fp["ffn_up.weight"]), gg.relu_clamp)
+                    aq = softcap_squared_relu(F.linear(hq, w_q["ffn_up.weight"]), gg.relu_clamp)
+                    acc_d.update(aq, af, is_second_half=(s0 >= half_seq))
+                Hr_d, Hd_d, Heff_d, _ = acc_d.finalize(gptaq_beta=gptaq_beta)
                 gn_d = f"blk.{il}.ffn_down.weight"; fmt_d = alloc[gn_d]
                 Wd = w_fp["ffn_down.weight"].float()
-                rd, Wdq = eng.quantize_cd_vp(fmt_d, Wd, Hr_d, Hd_d, sweeps=_sweeps_for(fmt_d), HW_target=torch.matmul(Wd, (1.0 - gptaq_beta) * Hr_d + gptaq_beta * H_dfq))
+                rd, Wdq = eng.quantize_cd_vp(fmt_d, Wd, Hr_d, Hd_d, sweeps=_sweeps_for(fmt_d), HW_target=torch.matmul(Wd, Heff_d))
                 blk_raw[gn_d] = rd.cpu(); w_q["ffn_down.weight"] = Wdq.to(torch.bfloat16)
-                del H_d, H_dfq, Hr_d, Hd_d
+                del acc_d, Hr_d, Hd_d, Heff_d
             else:
                 # 3a. Shared expert (ffn_up_shexp + ffn_down_shexp)
                 gn_su = f"blk.{il}.ffn_up_shexp.weight"; fmt_su = alloc[gn_su]
@@ -393,22 +391,20 @@ def run_nemochonk_stage1(
                 blk_raw[gn_su] = rsu.cpu(); w_q["ffn_up_shexp.weight"] = Wsuq.to(torch.bfloat16)
 
                 inter_sh = w_fp["ffn_down_shexp.weight"].shape[1]
-                H_sd = torch.zeros((inter_sh, inter_sh), device=dev, dtype=torch.float32)
-                H_sdfq = torch.zeros((inter_sh, inter_sh), device=dev, dtype=torch.float32)
+                acc_sd = v11.SplitHessianAccumulator(inter_sh, dev)
                 for s0 in range(0, n_seq, bs):
                     s1 = min(s0 + bs, n_seq)
                     hf = wide_read(S_mid_fp[s0:s1].to(dev), w_fp["hc_ffn_read.weight"], w_fp["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
                     hq = wide_read(S_mid_q[s0:s1].to(dev), w_q["hc_ffn_read.weight"], w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
-                    af = softcap_squared_relu(F.linear(hf, w_fp["ffn_up_shexp.weight"]), gg.relu_clamp).float()
-                    aq = softcap_squared_relu(F.linear(hq, w_q["ffn_up_shexp.weight"]), gg.relu_clamp).float()
-                    H_sd.addmm_(aq.T, aq, alpha=1.0 / N_tok)
-                    H_sdfq.addmm_(af.T, aq, alpha=1.0 / N_tok)
-                Hr_sd, Hd_sd = _reg_hessian(H_sd, 0.01)
+                    af = softcap_squared_relu(F.linear(hf, w_fp["ffn_up_shexp.weight"]), gg.relu_clamp)
+                    aq = softcap_squared_relu(F.linear(hq, w_q["ffn_up_shexp.weight"]), gg.relu_clamp)
+                    acc_sd.update(aq, af, is_second_half=(s0 >= half_seq))
+                Hr_sd, Hd_sd, Heff_sd, _ = acc_sd.finalize(gptaq_beta=gptaq_beta)
                 gn_sd = f"blk.{il}.ffn_down_shexp.weight"; fmt_sd = alloc[gn_sd]
                 Wsd = w_fp["ffn_down_shexp.weight"].float()
-                rsd, Wsdq = eng.quantize_cd_vp(fmt_sd, Wsd, Hr_sd, Hd_sd, sweeps=_sweeps_for(fmt_sd), HW_target=torch.matmul(Wsd, (1.0 - gptaq_beta) * Hr_sd + gptaq_beta * H_sdfq))
+                rsd, Wsdq = eng.quantize_cd_vp(fmt_sd, Wsd, Hr_sd, Hd_sd, sweeps=_sweeps_for(fmt_sd), HW_target=torch.matmul(Wsd, Heff_sd))
                 blk_raw[gn_sd] = rsd.cpu(); w_q["ffn_down_shexp.weight"] = Wsdq.to(torch.bfloat16)
-                del H_sd, H_sdfq, Hr_sd, Hd_sd
+                del acc_sd, Hr_sd, Hd_sd, Heff_sd
 
                 # 3b. Latent down projection (Split-Half EB + Offline Channel Smoothing on ffn_pre_exp_norm!)
                 acc_sc = v11.SplitHessianAccumulator(D, dev)
@@ -520,20 +516,20 @@ def run_nemochonk_stage1(
                     yf = F.linear(af, W_dn_cpu[ei].to(dev)).float() * wts
                     lat_fp_acc.index_add_(0, toks, yf.cpu())
 
-                H_lu = torch.zeros((lat, lat), device=dev, dtype=torch.float32)
-                H_lufq = torch.zeros((lat, lat), device=dev, dtype=torch.float32)
+                acc_lu = v11.SplitHessianAccumulator(lat, dev)
                 rn_w = w_fp["ffn_routed_norm.weight"]
+                half_tok = N_tok // 2
                 for t0_i in range(0, N_tok, 8192):
                     t1_i = min(t0_i + 8192, N_tok)
-                    lf = rms_norm(lat_fp_acc[t0_i:t1_i].to(dev, dtype=torch.bfloat16), rn_w, gg.rms_eps).float()
-                    lq = rms_norm(lat_q_acc[t0_i:t1_i].to(dev, dtype=torch.bfloat16), rn_w, gg.rms_eps).float()
-                    H_lu.addmm_(lq.T, lq, alpha=1.0 / N_tok)
-                    H_lufq.addmm_(lf.T, lq, alpha=1.0 / N_tok)
-                Hr_lu, Hd_lu = _reg_hessian(H_lu, 0.01)
+                    lf = rms_norm(lat_fp_acc[t0_i:t1_i].to(dev, dtype=torch.bfloat16), rn_w, gg.rms_eps)
+                    lq = rms_norm(lat_q_acc[t0_i:t1_i].to(dev, dtype=torch.bfloat16), rn_w, gg.rms_eps)
+                    acc_lu.update(lq, lf, is_second_half=(t0_i >= half_tok))
+                Hr_lu, Hd_lu, Heff_lu, _ = acc_lu.finalize(gptaq_beta=gptaq_beta)
                 gn_lu = f"blk.{il}.ffn_latent_up.weight"; fmt_lu = alloc[gn_lu]
                 Wlu = w_fp["ffn_latent_up.weight"].float()
-                rlu, Wluq = eng.quantize_cd_vp(fmt_lu, Wlu, Hr_lu, Hd_lu, sweeps=_sweeps_for(fmt_lu), HW_target=torch.matmul(Wlu, (1.0 - gptaq_beta) * Hr_lu + gptaq_beta * H_lufq))
+                rlu, Wluq = eng.quantize_cd_vp(fmt_lu, Wlu, Hr_lu, Hd_lu, sweeps=_sweeps_for(fmt_lu), HW_target=torch.matmul(Wlu, Heff_lu))
                 blk_raw[gn_lu] = rlu.cpu(); w_q["ffn_latent_up.weight"] = Wluq.to(torch.bfloat16)
+                del acc_lu, Hr_lu, Hd_lu, Heff_lu
 
                 # Advance S_fp and S_q directly using precomputed lat_fp_acc / lat_q_acc + shared expert (saves a full 512-expert pass!)
                 for s0 in range(0, n_seq, bs):

@@ -191,6 +191,7 @@ def main():
     ap.add_argument("--max-kl", type=float, default=0.14, help="Auto KL gate: skip HF upload if mean_kl exceeds this (0 to disable)")
     ap.add_argument("--stop-on-cliff", action="store_true", help="Stop walking down tiers once a tier exceeds --max-kl")
     ap.add_argument("--keep-local", action="store_true", help="Keep local finished GGUF after upload")
+    ap.add_argument("--rebuild-existing", action="store_true", help="Rebuild & re-upload tiers even if already present on HF/Drive or locally")
     ap.add_argument("--no-drive", action="store_true")
     args = ap.parse_args()
 
@@ -221,18 +222,21 @@ def main():
     use_drive = (not args.no_drive) and (hf_uploader is None)
     uploader = DriveUploader(DRIVE_FOLDER_PATH) if use_drive else None
     done_tiers: set[str] = set()
-    if hf_uploader is not None:
-        hf_files = hf_uploader.list_files()
-        for t in args.tiers:
-            if f"NemoChonk-Nano-95B-A7B-FiskQ-{t}.gguf" in hf_files:
-                done_tiers.add(t)
-        print(f"[HF] Already uploaded tiers: {sorted(done_tiers)}", flush=True)
-    elif uploader is not None:
-        files = uploader.list_files()
-        for t in args.tiers:
-            if f"NemoChonk-Nano-95B-A7B-FiskQ-{t}.gguf" in files:
-                done_tiers.add(t)
-        print(f"[Drive] Connected to MyDrive/{DRIVE_FOLDER_PATH} (id={uploader.folder_id}) | done_tiers={sorted(done_tiers)}", flush=True)
+    if not args.rebuild_existing:
+        if hf_uploader is not None:
+            hf_files = hf_uploader.list_files()
+            for t in args.tiers:
+                if f"NemoChonk-Nano-95B-A7B-FiskQ-{t}.gguf" in hf_files:
+                    done_tiers.add(t)
+            print(f"[HF] Already uploaded tiers: {sorted(done_tiers)}", flush=True)
+        elif uploader is not None:
+            files = uploader.list_files()
+            for t in args.tiers:
+                if f"NemoChonk-Nano-95B-A7B-FiskQ-{t}.gguf" in files:
+                    done_tiers.add(t)
+            print(f"[Drive] Connected to MyDrive/{DRIVE_FOLDER_PATH} (id={uploader.folder_id}) | done_tiers={sorted(done_tiers)}", flush=True)
+    else:
+        print("[Sweep] --rebuild-existing active: rebuilding requested tiers from scratch!", flush=True)
 
     pending = [t for t in args.tiers if t not in done_tiers]
     print(f"[Sweep] Pending tiers (descending): {pending}", flush=True)
@@ -290,6 +294,17 @@ def main():
         print(f"[Sweep:NemoChonk] Building tier={t} (Stage 1 -> Stage 2 -> 5-Domain KL -> {'Direct HF' if hf_uploader else 'Bg Drive'})", flush=True)
         print("=" * 78, flush=True)
 
+        if args.rebuild_existing:
+            for stale in (
+                out_dir / f"NemoChonk-Nano-95B-A7B-FiskQ-{t}-S1.gguf",
+                out_dir / f"NemoChonk-Nano-95B-A7B-FiskQ-{t}-S2.gguf",
+                out_dir / f"NemoChonk-Nano-95B-A7B-FiskQ-{t}.gguf",
+            ):
+                if stale.exists():
+                    stale.unlink()
+            stale_ckpt = out_dir / f"ckpt_{t}"
+            if stale_ckpt.exists():
+                shutil.rmtree(stale_ckpt, ignore_errors=True)
         s1_gguf = ns1.run_nemochonk_stage1(
             tier_name=t,
             alloc_path=alloc_paths[t],

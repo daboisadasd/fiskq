@@ -6,4 +6,5 @@ datasets>=3.0.0
 numpy>=1.26.0
 psutil>=6.0.0
 sentencepiece>=0.2.0
+protobuf>=4.25.0
 tiktoken>=0.8.0

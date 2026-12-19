@@ -35,8 +35,16 @@ from datasets import load_dataset
 from transformers import AutoTokenizer
 
 BASE_DIR = Path(__file__).resolve().parent
-for p in (str(BASE_DIR), str(BASE_DIR / "engine"), str(BASE_DIR / "llama.cpp" / "gguf-py")):
-    if p not in sys.path:
+CODE_DIR = BASE_DIR.parents[1] / "code" if len(BASE_DIR.parents) >= 2 else BASE_DIR
+for p in (
+    str(BASE_DIR),
+    str(CODE_DIR),
+    str(CODE_DIR / "fiskq" / "engine"),
+    str(BASE_DIR / "engine"),
+    str(BASE_DIR / "llama.cpp" / "gguf-py"),
+    "/content/llama.cpp/gguf-py",
+):
+    if p not in sys.path and Path(p).exists():
         sys.path.insert(0, p)
 
 import gguf
