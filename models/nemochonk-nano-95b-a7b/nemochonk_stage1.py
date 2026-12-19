@@ -1,0 +1,610 @@
+"""
+Resumable Single-GPU Stage 1 Sequential Hessian CD-VP Quantizer
+for NemoChonk-Nano-95B-A7B-Preview.
+
+Checkpoints every completed block to disk so stopping/resuming loses zero layers.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+import build_qwen38_iq3xxs_gguf as bld
+import build_qwen38_v3_sm120 as b3
+import sm120_gguf_qwen4_formats as q4f
+bld.GGML_TYPE_SPEC[39] = (32, 17)  # GGML_TYPE_MXFP4 (untouched MTP blk.40 experts)
+b3.bld.GGML_TYPE_SPEC[39] = (32, 17)  # Same for AsyncGGUFWriter's imported bld module
+from nemochonk_model import (
+    NemoChonkGGUF,
+    forward_block,
+    gdn_l2_norm,
+    load_block_weights,
+    rms_norm,
+    run_dense_ffn,
+    run_dsa_mqa_block,
+    run_gdp_block,
+    softcap_squared_relu,
+    wide_read,
+    wide_write,
+)
+
+torch.set_float32_matmul_precision("high")
+QK_K = 256
+
+DEFAULT_GGUF = Path(os.environ.get("NEMOCHONK_MXFP4_GGUF", "/content/prep_nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"))
+DEFAULT_CACHE_DIR = Path(os.environ.get("NEMOCHONK_CACHE_DIR", "/content/caches_nemochonk"))
+DEFAULT_ALLOC_DIR = Path(os.environ.get("NEMOCHONK_ALLOC_DIR", "/content/nemochonk/allocs"))
+DEFAULT_OUT_DIR = Path(os.environ.get("NEMOCHONK_OUT_DIR", "/content/out_nemochonk"))
+
+
+def _sweeps_for(fmt: str) -> int:
+    if fmt in ("IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S"):
+        return 6
+    if fmt in ("IQ3_XXS", "IQ3_S", "Q2_K", "Q3_K"):
+        return 4
+    return 2
+
+
+def _reg_hessian(H: torch.Tensor, damp: float = 0.01) -> tuple[torch.Tensor, torch.Tensor]:
+    diag = H.diag().clone()
+    mean_d = diag.mean().clamp(min=1e-8)
+    Hr = H.clone()
+    Hr.diagonal().add_(damp * mean_d)
+    return Hr, Hr.diag().clamp(min=1e-12)
+
+
+@torch.no_grad()
+def quantize_nemochonk_experts_slice_local(
+    eng: q4f.SM120Qwen4FormatEngine,
+    W_up_slice: torch.Tensor,       # [n_slice, 4096, 768] BF16 CPU/GPU
+    W_dn_slice: torch.Tensor,       # [n_slice, 768, 4096] BF16 CPU/GPU
+    zq_all: torch.Tensor,           # [N_tok, 768] BF16 CPU
+    zf_all: torch.Tensor,           # [N_tok, 768] BF16 CPU
+    H_shared: torch.Tensor,         # [768, 768] FP32
+    H_fq_shared: torch.Tensor,      # [768, 768] FP32
+    sorted_tok_slice: torch.Tensor, # 1D int64 CPU
+    local_offsets: list[int],       # len = n_slice + 1
+    fmt_up: str,
+    fmt_dn: str,
+    gptaq_beta: float = 0.25,
+    tau_eb: float = 256.0,
+    relu_clamp: float = 16.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Exact V11 Hessian CD-VP + GPTAQ + H37 softcap-Squared-ReLU activation caching
+    for NemoChonk routed experts on a single GPU.
+    Returns (raw_up_u8_cpu, raw_dn_u8_cpu, W_up_q_bf16_cpu, W_dn_q_bf16_cpu).
+    """
+    dev = eng.device
+    n_slice, inter, lat = W_up_slice.shape
+    H_sh_g = H_shared.to(dev, dtype=torch.float32)
+    H_fq_g = H_fq_shared.to(dev, dtype=torch.float32)
+
+    raw_up = torch.empty((n_slice, inter, lat // QK_K, q4f.FORMAT_META_QWEN4[fmt_up]["bytes"]), dtype=torch.uint8)
+    raw_dn = torch.empty((n_slice, lat, inter // QK_K, q4f.FORMAT_META_QWEN4[fmt_dn]["bytes"]), dtype=torch.uint8)
+    Wu_q_out = torch.empty((n_slice, inter, lat), dtype=torch.bfloat16)
+    Wd_q_out = torch.empty((n_slice, lat, inter), dtype=torch.bfloat16)
+
+    sw_u = _sweeps_for(fmt_up)
+    sw_d = _sweeps_for(fmt_dn)
+
+    for i in range(n_slice):
+        p0, p1 = local_offsets[i], local_offsets[i + 1]
+        n_e = p1 - p0
+        if n_e >= 8:
+            toks = sorted_tok_slice[p0:p1]
+            zq = zq_all.index_select(0, toks).to(dev, non_blocking=True)
+            zf = zf_all.index_select(0, toks).to(dev, non_blocking=True)
+            zqf = zq.float(); zff = zf.float()
+            H_e = torch.matmul(zqf.T, zqf) / n_e
+            H_efq = torch.matmul(zff.T, zqf) / n_e
+            w_eb = n_e / (n_e + tau_eb)
+            Hb = w_eb * H_e + (1.0 - w_eb) * H_sh_g
+            Hfqb = w_eb * H_efq + (1.0 - w_eb) * H_fq_g
+        else:
+            zq = None; zf = None
+            Hb = H_sh_g; Hfqb = H_fq_g
+
+        Hr_u, Hd_u = _reg_hessian(Hb, 0.015)
+        Heff_u = (1.0 - gptaq_beta) * Hr_u + gptaq_beta * Hfqb
+
+        Wu = W_up_slice[i].to(dev, dtype=torch.float32)
+        ru, Wuq = eng.quantize_cd_vp(fmt_up, Wu, Hr_u, Hd_u, sweeps=sw_u, HW_target=torch.matmul(Wu, Heff_u))
+        raw_up[i].copy_(ru.cpu())
+        Wuq_bf = Wuq.to(torch.bfloat16)
+        Wu_q_out[i].copy_(Wuq_bf.cpu())
+
+        # Exact H37 softcap-Squared-ReLU activation Hessian for down_exps ([4096, 4096])!
+        if n_e >= 8:
+            # Chunk if n_e is very large to keep VRAM < 10 GiB
+            H_d = torch.zeros((inter, inter), device=dev, dtype=torch.float32)
+            H_dfq = torch.zeros((inter, inter), device=dev, dtype=torch.float32)
+            Wu_bf = Wu.to(torch.bfloat16)
+            for c0 in range(0, n_e, 2048):
+                c1 = min(c0 + 2048, n_e)
+                aq = softcap_squared_relu(F.linear(zq[c0:c1], Wuq_bf), relu_clamp).float()
+                af = softcap_squared_relu(F.linear(zf[c0:c1], Wu_bf), relu_clamp).float()
+                H_d.addmm_(aq.T, aq, alpha=1.0 / n_e)
+                H_dfq.addmm_(af.T, aq, alpha=1.0 / n_e)
+            Hr_d, Hd_d = _reg_hessian(H_d, 0.02)
+            Heff_d = (1.0 - gptaq_beta) * Hr_d + gptaq_beta * H_dfq
+        else:
+            Hr_d = torch.eye(inter, device=dev, dtype=torch.float32)
+            Hd_d = torch.ones(inter, device=dev, dtype=torch.float32)
+            Heff_d = Hr_d
+
+        Wd = W_dn_slice[i].to(dev, dtype=torch.float32)
+        rd, Wdq = eng.quantize_cd_vp(fmt_dn, Wd, Hr_d, Hd_d, sweeps=sw_d, HW_target=torch.matmul(Wd, Heff_d))
+        raw_dn[i].copy_(rd.cpu())
+        Wd_q_out[i].copy_(Wdq.to(torch.bfloat16).cpu())
+
+    return raw_up, raw_dn, Wu_q_out, Wd_q_out
+
+
+# ---------------------------------------------------------------------------
+# Full 40-Block Resumable Stage 1 Runner
+# ---------------------------------------------------------------------------
+
+@torch.no_grad()
+def run_nemochonk_stage1(
+    tier_name: str,
+    alloc_path: Path,
+    gguf_path: Path = DEFAULT_GGUF,
+    cache_dir: Path = DEFAULT_CACHE_DIR,
+    out_dir: Path = DEFAULT_OUT_DIR,
+    n_calib_seqs: int = 512,
+    gptaq_beta: float = 0.25,
+) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_gguf = out_dir / f"NemoChonk-Nano-95B-A7B-FiskQ-{tier_name}-S1.gguf"
+    if out_gguf.exists() and out_gguf.stat().st_size > 20_000_000_000:
+        print(f"[NemoChonk S1:{tier_name}] Reusing existing {out_gguf}", flush=True)
+        return out_gguf
+
+    ckpt_dir = out_dir / f"ckpt_{tier_name}"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    alloc = json.loads(alloc_path.read_text(encoding="utf-8"))["alloc"]
+    calib = torch.load(cache_dir / "calib_nemochonk_multidomain_640x512.pt", map_location="cpu", weights_only=True)[:n_calib_seqs]
+    n_seq, seq_len = calib.shape
+    N_tok = n_seq * seq_len
+
+    dev = torch.device("cuda")
+    eng = q4f.SM120Qwen4FormatEngine(dev)
+    gg = NemoChonkGGUF(gguf_path, format_engine=eng)
+
+    # Resume state if checkpoint exists!
+    state_pt = ckpt_dir / "running_streams.pt"
+    start_il = 0
+    if state_pt.exists():
+        st = torch.load(state_pt, map_location="cpu", weights_only=False)
+        start_il = int(st["next_il"])
+        S_fp = st["S_fp"]
+        S_q = st["S_q"]
+        print(f"[NemoChonk S1:{tier_name}] RESUMING from block {start_il:02d}/{gg.n_trunk}!", flush=True)
+    else:
+        tok_embd = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
+        e0 = tok_embd[calib]  # [n_seq, 512, 3072]
+        S_fp = e0.unsqueeze(-2).expand(-1, -1, gg.n_stream, -1).contiguous()
+        S_q = S_fp.clone()
+        # Quantize token_embd -> Q6_K and cache to ckpt_dir
+        emb_ckpt = ckpt_dir / "token_embd.pt"
+        if not emb_ckpt.exists():
+            print(f"[NemoChonk S1:{tier_name}] Packing token_embd.weight -> {alloc['token_embd.weight']}...", flush=True)
+            chunks = []
+            for r0 in range(0, tok_embd.shape[0], 8192):
+                r1 = min(r0 + 8192, tok_embd.shape[0])
+                rc, _ = eng.quantize_imatrix_fast(alloc["token_embd.weight"], tok_embd[r0:r1].to(dev, dtype=torch.float32), None)
+                chunks.append(rc.cpu())
+            torch.save(torch.cat(chunks, dim=0), emb_ckpt)
+            del chunks
+        del tok_embd, e0
+
+    bs = 16
+    t_all = time.time()
+    D = gg.n_embd
+
+    for il in range(start_il, gg.n_trunk):
+        t_l = time.time()
+        blk_ckpt = ckpt_dir / f"blk_{il:02d}.pt"
+        # Load non-expert block weights on GPU (~150 MB); load huge 6.4 GB MoE experts straight to CPU!
+        w_fp = {}
+        pfx_b = f"blk.{il}."
+        for tname in gg.tensors:
+            if tname.startswith(pfx_b):
+                sub = tname[len(pfx_b):]
+                is_exp_t = sub in ("ffn_up_exps.weight", "ffn_down_exps.weight")
+                dt = torch.float32 if (len(gg.tensors[tname].shape_pt) <= 1 or sub.startswith("hc_") or sub.endswith(".bias") or sub == "ssm_a.weight") else torch.bfloat16
+                if is_exp_t:
+                    # Dequantize MXFP4 on GPU in 64-expert chunks straight into pinned/CPU BF16 (peak ~0.4 GB VRAM!)
+                    sh_e = gg.tensors[tname].shape_pt
+                    buf_cpu = torch.empty(sh_e, dtype=torch.bfloat16)
+                    for e0_c in range(0, sh_e[0], 64):
+                        e1_c = min(e0_c + 64, sh_e[0])
+                        buf_cpu[e0_c:e1_c].copy_(gg.load_expert_slice(tname, e0_c, e1_c, device=dev, dtype=torch.bfloat16).cpu())
+                    w_fp[sub] = buf_cpu
+                else:
+                    w_fp[sub] = gg.load_tensor(tname, device=dev, dtype=dt)
+        w_q = {k: (None if k in ("ffn_up_exps.weight", "ffn_down_exps.weight") else v.clone()) for k, v in w_fp.items()}
+        blk_raw: dict[str, torch.Tensor] = {}
+
+        is_gdp = (gg.n_kv_heads_arr[il] == 0)
+        has_moe = ("ffn_up_exps.weight" in w_fp)
+        has_ffn = ("ffn_norm.weight" in w_fp)
+
+        # --- Step 1: Mixer input projections (shared input Hessian on `cur`) ---
+        H_a = torch.zeros((D, D), device=dev, dtype=torch.float32)
+        H_afq = torch.zeros((D, D), device=dev, dtype=torch.float32)
+        for s0 in range(0, n_seq, bs):
+            s1 = min(s0 + bs, n_seq)
+            cf = wide_read(S_fp[s0:s1].to(dev), w_fp["hc_attn_read.weight"], w_fp["attn_norm.weight"], gg.rms_eps).reshape(-1, D).float()
+            cq = wide_read(S_q[s0:s1].to(dev), w_q["hc_attn_read.weight"], w_q["attn_norm.weight"], gg.rms_eps).reshape(-1, D).float()
+            H_a.addmm_(cq.T, cq, alpha=1.0 / N_tok)
+            H_afq.addmm_(cf.T, cq, alpha=1.0 / N_tok)
+        Hr_a, Hd_a = _reg_hessian(H_a, 0.01)
+        Heff_a = (1.0 - gptaq_beta) * Hr_a + gptaq_beta * H_afq
+        in_projs = ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight") if is_gdp else ("attn_q.weight", "attn_k.weight", "attn_v.weight")
+        for sfx in in_projs:
+            gn = f"blk.{il}.{sfx}"
+            if gn not in alloc:
+                continue
+            fmt = alloc[gn]
+            W = w_fp[sfx].float()
+            raw, Wq = eng.quantize_cd_vp(fmt, W, Hr_a, Hd_a, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W, Heff_a))
+            blk_raw[gn] = raw.cpu()
+            w_q[sfx] = Wq.to(torch.bfloat16)
+        del H_a, H_afq, Hr_a, Hd_a, Heff_a
+
+        # --- Step 2: Mixer output projection (attn_output.weight) ---
+        o_in = w_fp["attn_output.weight"].shape[1]
+        H_o = torch.zeros((o_in, o_in), device=dev, dtype=torch.float32)
+        H_ofq = torch.zeros((o_in, o_in), device=dev, dtype=torch.float32)
+
+        # Helper to compute mixer pre-wo activation cleanly
+        def mixer_pre_o(S_chunk, ww):
+            x = wide_read(S_chunk, ww["hc_attn_read.weight"], ww["attn_norm.weight"], gg.rms_eps)
+            B0, T0, _ = x.shape
+            if is_gdp:
+                # Re-use run_gdp_block up to wo by temporarily replacing wo with identity!
+                # Faster: call run_gdp_block logic directly
+                h, d, v, r = gg.ssm_n_group, gg.ssm_d_state, gg.ssm_d_inner // gg.ssm_n_group, gg.ssm_householder
+                qkv = torch.cat([F.linear(x, ww["attn_q.weight"]), F.linear(x, ww["attn_k.weight"]), F.linear(x, ww["attn_v.weight"])], dim=-1)
+                cw = ww["ssm_conv1d.weight"].float()
+                mixed = F.silu(F.conv1d(F.pad(qkv.float().transpose(1, 2), (cw.shape[1] - 1, 0)), cw.unsqueeze(1), groups=cw.shape[0])).transpose(1, 2)
+                cq, ck, cv = h * d, h * d * r, h * v * r
+                q = gdn_l2_norm(mixed[:, :, :cq].view(B0, T0, 1, h, d), 1e-6)
+                k = gdn_l2_norm(mixed[:, :, cq : cq + ck].view(B0, T0, r, h, d), 1e-6)
+                val = mixed[:, :, cq + ck : cq + ck + cv].view(B0, T0, r, h, v)
+                beta = torch.sigmoid(F.linear(x.float(), ww["ssm_beta.weight"].float())).view(B0, T0, r, h)
+                g = F.softplus(F.linear(x.float(), ww["ssm_alpha.weight"].float()) + ww["ssm_dt.bias"].float()) * ww["ssm_a.weight"].float()
+                if gg.ssm_decay_min < 0.0:
+                    g = g.clamp(min=gg.ssm_decay_min, max=0.0)
+                q_pad = torch.zeros((B0, T0, r, h, d), device=dev, dtype=torch.float32); q_pad[:, :, r - 1] = q[:, :, 0]
+                g_pad = torch.zeros((B0, T0, r, h), device=dev, dtype=torch.float32); g_pad[:, :, 0] = g
+                v_pad = F.pad(val.float(), (0, d - v))
+                import sm120_deltanet
+                out_seq, _ = sm120_deltanet.fast_chunk_gated_delta_rule(
+                    q_pad.reshape(B0, T0 * r, h, d), k.reshape(B0, T0 * r, h, d), v_pad.reshape(B0, T0 * r, h, d),
+                    g_pad.reshape(B0, T0 * r, h), beta.reshape(B0, T0 * r, h),
+                    chunk_size=64, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=False,
+                )
+                out = out_seq.view(B0, T0, r, h, d)[:, :, r - 1, :, :v].reshape(B0, T0, h * v)
+                out = out * F.silu(F.linear(x.float(), ww["attn_gate.weight"].float()))
+                out = out.view(B0, T0, h, v)
+                out = out * torch.rsqrt(out.pow(2).mean(dim=-1, keepdim=True) + gg.rms_eps)
+                return (out.view(B0, T0, h * v) * ww["ssm_norm.weight"].float()).reshape(-1, o_in)
+            else:
+                q = F.linear(x, ww["attn_q.weight"]).view(B0, T0, gg.n_heads, gg.head_dim).transpose(1, 2)
+                k = F.linear(x, ww["attn_k.weight"]).view(B0, T0, 1, gg.head_dim).transpose(1, 2).expand(B0, gg.n_heads, T0, gg.head_dim)
+                v = F.linear(x, ww["attn_v.weight"]).view(B0, T0, 1, gg.head_dim).transpose(1, 2).expand(B0, gg.n_heads, T0, gg.head_dim)
+                ao = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=gg.head_dim ** -0.5)
+                return ao.transpose(1, 2).contiguous().reshape(-1, o_in).float()
+
+        for s0 in range(0, n_seq, bs):
+            s1 = min(s0 + bs, n_seq)
+            af = mixer_pre_o(S_fp[s0:s1].to(dev), w_fp)
+            aq = mixer_pre_o(S_q[s0:s1].to(dev), w_q)
+            H_o.addmm_(aq.T, aq, alpha=1.0 / N_tok)
+            H_ofq.addmm_(af.T, aq, alpha=1.0 / N_tok)
+        Hr_o, Hd_o = _reg_hessian(H_o, 0.01)
+        Heff_o = (1.0 - gptaq_beta) * Hr_o + gptaq_beta * H_ofq
+        gn_o = f"blk.{il}.attn_output.weight"
+        fmt_o = alloc[gn_o]
+        W_o = w_fp["attn_output.weight"].float()
+        raw_o, Woq = eng.quantize_cd_vp(fmt_o, W_o, Hr_o, Hd_o, sweeps=_sweeps_for(fmt_o), HW_target=torch.matmul(W_o, Heff_o))
+        blk_raw[gn_o] = raw_o.cpu()
+        w_q["attn_output.weight"] = Woq.to(torch.bfloat16)
+        del H_o, H_ofq, Hr_o, Hd_o, Heff_o
+
+        # Compute post-mixer streams S_mid_fp and S_mid_q (+ pre-mixer shortcut if MoE!)
+        # Note: in nemochonk.cpp line 255: shortcut is read BEFORE mixer write!
+        if has_ffn:
+            # Save shortcut before updating S_fp/S_q if MoE!
+            S_mid_fp = torch.empty_like(S_fp)
+            S_mid_q = torch.empty_like(S_q)
+            for s0 in range(0, n_seq, bs):
+                s1 = min(s0 + bs, n_seq)
+                sf0 = S_fp[s0:s1].to(dev); sq0 = S_q[s0:s1].to(dev)
+                yf = F.linear(mixer_pre_o(sf0, w_fp).to(torch.bfloat16).view(s1 - s0, seq_len, o_in), w_fp["attn_output.weight"])
+                yq = F.linear(mixer_pre_o(sq0, w_q).to(torch.bfloat16).view(s1 - s0, seq_len, o_in), w_q["attn_output.weight"])
+                S_mid_fp[s0:s1].copy_(wide_write(sf0, w_fp["hc_attn_mix.weight"], w_fp["hc_attn_write.weight"], yf).cpu())
+                S_mid_q[s0:s1].copy_(wide_write(sq0, w_q["hc_attn_mix.weight"], w_q["hc_attn_write.weight"], yq).cpu())
+
+            # FFN input Hessian (on S_mid)
+            H_f = torch.zeros((D, D), device=dev, dtype=torch.float32)
+            H_ffq = torch.zeros((D, D), device=dev, dtype=torch.float32)
+            for s0 in range(0, n_seq, bs):
+                s1 = min(s0 + bs, n_seq)
+                hf = wide_read(S_mid_fp[s0:s1].to(dev), w_fp["hc_ffn_read.weight"], w_fp["ffn_norm.weight"], gg.rms_eps).reshape(-1, D).float()
+                hq = wide_read(S_mid_q[s0:s1].to(dev), w_q["hc_ffn_read.weight"], w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D).float()
+                H_f.addmm_(hq.T, hq, alpha=1.0 / N_tok)
+                H_ffq.addmm_(hf.T, hq, alpha=1.0 / N_tok)
+            Hr_f, Hd_f = _reg_hessian(H_f, 0.01)
+            Heff_f = (1.0 - gptaq_beta) * Hr_f + gptaq_beta * H_ffq
+
+            if not has_moe:
+                # Dense FFN (blk.00, 01, 38, 39): 2-matrix softcap squared-relu!
+                gn_u = f"blk.{il}.ffn_up.weight"; fmt_u = alloc[gn_u]
+                Wu = w_fp["ffn_up.weight"].float()
+                ru, Wuq = eng.quantize_cd_vp(fmt_u, Wu, Hr_f, Hd_f, sweeps=_sweeps_for(fmt_u), HW_target=torch.matmul(Wu, Heff_f))
+                blk_raw[gn_u] = ru.cpu(); w_q["ffn_up.weight"] = Wuq.to(torch.bfloat16)
+
+                inter_d = w_fp["ffn_down.weight"].shape[1]
+                H_d = torch.zeros((inter_d, inter_d), device=dev, dtype=torch.float32)
+                H_dfq = torch.zeros((inter_d, inter_d), device=dev, dtype=torch.float32)
+                for s0 in range(0, n_seq, bs):
+                    s1 = min(s0 + bs, n_seq)
+                    hf = wide_read(S_mid_fp[s0:s1].to(dev), w_fp["hc_ffn_read.weight"], w_fp["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
+                    hq = wide_read(S_mid_q[s0:s1].to(dev), w_q["hc_ffn_read.weight"], w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
+                    af = softcap_squared_relu(F.linear(hf, w_fp["ffn_up.weight"]), gg.relu_clamp).float()
+                    aq = softcap_squared_relu(F.linear(hq, w_q["ffn_up.weight"]), gg.relu_clamp).float()
+                    H_d.addmm_(aq.T, aq, alpha=1.0 / N_tok)
+                    H_dfq.addmm_(af.T, aq, alpha=1.0 / N_tok)
+                Hr_d, Hd_d = _reg_hessian(H_d, 0.01)
+                gn_d = f"blk.{il}.ffn_down.weight"; fmt_d = alloc[gn_d]
+                Wd = w_fp["ffn_down.weight"].float()
+                rd, Wdq = eng.quantize_cd_vp(fmt_d, Wd, Hr_d, Hd_d, sweeps=_sweeps_for(fmt_d), HW_target=torch.matmul(Wd, (1.0 - gptaq_beta) * Hr_d + gptaq_beta * H_dfq))
+                blk_raw[gn_d] = rd.cpu(); w_q["ffn_down.weight"] = Wdq.to(torch.bfloat16)
+                del H_d, H_dfq, Hr_d, Hd_d
+            else:
+                # 3a. Shared expert (ffn_up_shexp + ffn_down_shexp)
+                gn_su = f"blk.{il}.ffn_up_shexp.weight"; fmt_su = alloc[gn_su]
+                Wsu = w_fp["ffn_up_shexp.weight"].float()
+                rsu, Wsuq = eng.quantize_cd_vp(fmt_su, Wsu, Hr_f, Hd_f, sweeps=_sweeps_for(fmt_su), HW_target=torch.matmul(Wsu, Heff_f))
+                blk_raw[gn_su] = rsu.cpu(); w_q["ffn_up_shexp.weight"] = Wsuq.to(torch.bfloat16)
+
+                inter_sh = w_fp["ffn_down_shexp.weight"].shape[1]
+                H_sd = torch.zeros((inter_sh, inter_sh), device=dev, dtype=torch.float32)
+                H_sdfq = torch.zeros((inter_sh, inter_sh), device=dev, dtype=torch.float32)
+                for s0 in range(0, n_seq, bs):
+                    s1 = min(s0 + bs, n_seq)
+                    hf = wide_read(S_mid_fp[s0:s1].to(dev), w_fp["hc_ffn_read.weight"], w_fp["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
+                    hq = wide_read(S_mid_q[s0:s1].to(dev), w_q["hc_ffn_read.weight"], w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
+                    af = softcap_squared_relu(F.linear(hf, w_fp["ffn_up_shexp.weight"]), gg.relu_clamp).float()
+                    aq = softcap_squared_relu(F.linear(hq, w_q["ffn_up_shexp.weight"]), gg.relu_clamp).float()
+                    H_sd.addmm_(aq.T, aq, alpha=1.0 / N_tok)
+                    H_sdfq.addmm_(af.T, aq, alpha=1.0 / N_tok)
+                Hr_sd, Hd_sd = _reg_hessian(H_sd, 0.01)
+                gn_sd = f"blk.{il}.ffn_down_shexp.weight"; fmt_sd = alloc[gn_sd]
+                Wsd = w_fp["ffn_down_shexp.weight"].float()
+                rsd, Wsdq = eng.quantize_cd_vp(fmt_sd, Wsd, Hr_sd, Hd_sd, sweeps=_sweeps_for(fmt_sd), HW_target=torch.matmul(Wsd, (1.0 - gptaq_beta) * Hr_sd + gptaq_beta * H_sdfq))
+                blk_raw[gn_sd] = rsd.cpu(); w_q["ffn_down_shexp.weight"] = Wsdq.to(torch.bfloat16)
+                del H_sd, H_sdfq, Hr_sd, Hd_sd
+
+                # 3b. Latent down projection (input = shortcut read from pre-mixer S_fp/S_q!)
+                H_sc = torch.zeros((D, D), device=dev, dtype=torch.float32)
+                H_scfq = torch.zeros((D, D), device=dev, dtype=torch.float32)
+                for s0 in range(0, n_seq, bs):
+                    s1 = min(s0 + bs, n_seq)
+                    rf = wide_read(S_fp[s0:s1].to(dev), w_fp["hc_moe_read.weight"], w_fp["ffn_pre_exp_norm.weight"], gg.rms_eps).reshape(-1, D).float()
+                    rq = wide_read(S_q[s0:s1].to(dev), w_q["hc_moe_read.weight"], w_q["ffn_pre_exp_norm.weight"], gg.rms_eps).reshape(-1, D).float()
+                    H_sc.addmm_(rq.T, rq, alpha=1.0 / N_tok)
+                    H_scfq.addmm_(rf.T, rq, alpha=1.0 / N_tok)
+                Hr_sc, Hd_sc = _reg_hessian(H_sc, 0.01)
+                gn_ld = f"blk.{il}.ffn_latent_down.weight"; fmt_ld = alloc[gn_ld]
+                Wld = w_fp["ffn_latent_down.weight"].float()
+                rld, Wldq = eng.quantize_cd_vp(fmt_ld, Wld, Hr_sc, Hd_sc, sweeps=_sweeps_for(fmt_ld), HW_target=torch.matmul(Wld, (1.0 - gptaq_beta) * Hr_sc + gptaq_beta * H_scfq))
+                blk_raw[gn_ld] = rld.cpu(); w_q["ffn_latent_down.weight"] = Wldq.to(torch.bfloat16)
+                del H_sc, H_scfq, Hr_sc, Hd_sc
+
+                # 3c. Gather latent inputs (768-dim: only 390 MB CPU!) & routing for all 512 experts
+                lat = gg.moe_latent
+                zq_all = torch.empty((N_tok, lat), dtype=torch.bfloat16)
+                zf_all = torch.empty((N_tok, lat), dtype=torch.bfloat16)
+                top_idx_all = torch.empty((N_tok, gg.n_expert_used), dtype=torch.int32)
+                top_w_all = torch.empty((N_tok, gg.n_expert_used), dtype=torch.float32)
+                H_lat = torch.zeros((lat, lat), device=dev, dtype=torch.float32)
+                H_lat_fq = torch.zeros((lat, lat), device=dev, dtype=torch.float32)
+
+                gate_w = w_q["ffn_gate_inp.weight"].float()
+                bias_e = w_q["exp_probs_b.bias"].float()
+                for s0 in range(0, n_seq, bs):
+                    s1 = min(s0 + bs, n_seq)
+                    t0_i, t1_i = s0 * seq_len, s1 * seq_len
+                    rf = wide_read(S_fp[s0:s1].to(dev), w_fp["hc_moe_read.weight"], w_fp["ffn_pre_exp_norm.weight"], gg.rms_eps).reshape(-1, D)
+                    rq = wide_read(S_q[s0:s1].to(dev), w_q["hc_moe_read.weight"], w_q["ffn_pre_exp_norm.weight"], gg.rms_eps).reshape(-1, D)
+                    zf = F.linear(rf, w_fp["ffn_latent_down.weight"])
+                    zq = F.linear(rq, w_q["ffn_latent_down.weight"])
+                    zf_all[t0_i:t1_i].copy_(zf.cpu()); zq_all[t0_i:t1_i].copy_(zq.cpu())
+                    H_lat.addmm_(zq.float().T, zq.float(), alpha=1.0 / N_tok)
+                    H_lat_fq.addmm_(zf.float().T, zq.float(), alpha=1.0 / N_tok)
+                    probs = torch.sigmoid(F.linear(rq.float(), gate_w))
+                    sel = probs + bias_e
+                    ti = torch.topk(sel, k=gg.n_expert_used, dim=-1, sorted=False).indices
+                    tw = probs.gather(1, ti)
+                    if gg.weights_norm:
+                        tw = tw / tw.sum(dim=-1, keepdim=True).clamp(min=1e-20)
+                    tw = tw * gg.routed_scale
+                    top_idx_all[t0_i:t1_i].copy_(ti.to(torch.int32).cpu())
+                    top_w_all[t0_i:t1_i].copy_(tw.cpu())
+
+                flat_e = top_idx_all.reshape(-1)
+                flat_t = torch.arange(N_tok, dtype=torch.int32).unsqueeze(1).expand(N_tok, gg.n_expert_used).reshape(-1)
+                order = torch.argsort(flat_e)
+                e_sorted = flat_e[order]
+                t_sorted = flat_t[order].long()
+                counts = torch.bincount(e_sorted, minlength=gg.n_expert).tolist()
+                offsets = [0]
+                for c in counts:
+                    offsets.append(offsets[-1] + c)
+
+                fmt_eu = alloc[f"blk.{il}.ffn_up_exps.weight"]
+                fmt_ed = alloc[f"blk.{il}.ffn_down_exps.weight"]
+                W_up_cpu = w_fp["ffn_up_exps.weight"]
+                W_dn_cpu = w_fp["ffn_down_exps.weight"]
+                torch.cuda.empty_cache()
+
+                # 3d. Quantize all routed experts on local GPU
+                t_exp = time.time()
+                raw_up_all, raw_dn_all, Wuq_all, Wdq_all = quantize_nemochonk_experts_slice_local(
+                    eng,
+                    W_up_cpu, W_dn_cpu,
+                    zq_all, zf_all, H_lat, H_lat_fq,
+                    t_sorted, offsets,
+                    fmt_eu, fmt_ed, gptaq_beta=gptaq_beta, relu_clamp=gg.relu_clamp,
+                )
+
+                blk_raw[f"blk.{il}.ffn_up_exps.weight"] = raw_up_all
+                blk_raw[f"blk.{il}.ffn_down_exps.weight"] = raw_dn_all
+                print(f"    [MoE L{il:02d}] 512 experts ({fmt_eu}/{fmt_ed}) in {time.time()-t_exp:.1f}s ({'dual-GPU' if remote_cli else 'local'})", flush=True)
+
+                # 3e. Quantize ffn_latent_up using exact routed output Hessian (post-ffn_routed_norm)!
+                # Compute routed_acc for both FP and Q cleanly chunked on GPU
+                lat_fp_acc = torch.zeros((N_tok, lat), dtype=torch.float32)
+                lat_q_acc = torch.zeros((N_tok, lat), dtype=torch.float32)
+                flat_w = top_w_all.reshape(-1)[order]
+                for ei in range(gg.n_expert):
+                    p0, p1 = offsets[ei], offsets[ei + 1]
+                    if p0 == p1:
+                        continue
+                    toks = t_sorted[p0:p1]
+                    wts = flat_w[p0:p1].to(dev).unsqueeze(-1)
+                    # Q expert
+                    zq = zq_all.index_select(0, toks).to(dev)
+                    aq = softcap_squared_relu(F.linear(zq, Wuq_all[ei].to(dev)), gg.relu_clamp)
+                    yq = F.linear(aq, Wdq_all[ei].to(dev)).float() * wts
+                    lat_q_acc.index_add_(0, toks, yq.cpu())
+                    # FP expert
+                    zf = zf_all.index_select(0, toks).to(dev)
+                    af = softcap_squared_relu(F.linear(zf, W_up_cpu[ei].to(dev)), gg.relu_clamp)
+                    yf = F.linear(af, W_dn_cpu[ei].to(dev)).float() * wts
+                    lat_fp_acc.index_add_(0, toks, yf.cpu())
+
+                H_lu = torch.zeros((lat, lat), device=dev, dtype=torch.float32)
+                H_lufq = torch.zeros((lat, lat), device=dev, dtype=torch.float32)
+                rn_w = w_fp["ffn_routed_norm.weight"]
+                for t0_i in range(0, N_tok, 8192):
+                    t1_i = min(t0_i + 8192, N_tok)
+                    lf = rms_norm(lat_fp_acc[t0_i:t1_i].to(dev, dtype=torch.bfloat16), rn_w, gg.rms_eps).float()
+                    lq = rms_norm(lat_q_acc[t0_i:t1_i].to(dev, dtype=torch.bfloat16), rn_w, gg.rms_eps).float()
+                    H_lu.addmm_(lq.T, lq, alpha=1.0 / N_tok)
+                    H_lufq.addmm_(lf.T, lq, alpha=1.0 / N_tok)
+                Hr_lu, Hd_lu = _reg_hessian(H_lu, 0.01)
+                gn_lu = f"blk.{il}.ffn_latent_up.weight"; fmt_lu = alloc[gn_lu]
+                Wlu = w_fp["ffn_latent_up.weight"].float()
+                rlu, Wluq = eng.quantize_cd_vp(fmt_lu, Wlu, Hr_lu, Hd_lu, sweeps=_sweeps_for(fmt_lu), HW_target=torch.matmul(Wlu, (1.0 - gptaq_beta) * Hr_lu + gptaq_beta * H_lufq))
+                blk_raw[gn_lu] = rlu.cpu(); w_q["ffn_latent_up.weight"] = Wluq.to(torch.bfloat16)
+
+                # Advance S_fp and S_q directly using precomputed lat_fp_acc / lat_q_acc + shared expert (saves a full 512-expert pass!)
+                for s0 in range(0, n_seq, bs):
+                    s1 = min(s0 + bs, n_seq)
+                    t0_i, t1_i = s0 * seq_len, s1 * seq_len
+                    smf = S_mid_fp[s0:s1].to(dev); smq = S_mid_q[s0:s1].to(dev)
+                    hf = wide_read(smf, w_fp["hc_ffn_read.weight"], w_fp["ffn_norm.weight"], gg.rms_eps)
+                    hq = wide_read(smq, w_q["hc_ffn_read.weight"], w_q["ffn_norm.weight"], gg.rms_eps)
+                    sh_f = F.linear(softcap_squared_relu(F.linear(hf, w_fp["ffn_up_shexp.weight"]), gg.relu_clamp), w_fp["ffn_down_shexp.weight"])
+                    sh_q = F.linear(softcap_squared_relu(F.linear(hq, w_q["ffn_up_shexp.weight"]), gg.relu_clamp), w_q["ffn_down_shexp.weight"])
+                    rt_f = F.linear(rms_norm(lat_fp_acc[t0_i:t1_i].to(dev, dtype=torch.bfloat16), rn_w, gg.rms_eps), w_fp["ffn_latent_up.weight"]).view(s1 - s0, seq_len, D)
+                    rt_q = F.linear(rms_norm(lat_q_acc[t0_i:t1_i].to(dev, dtype=torch.bfloat16), rn_w, gg.rms_eps), w_q["ffn_latent_up.weight"]).view(s1 - s0, seq_len, D)
+                    S_fp[s0:s1].copy_(wide_write(smf, w_fp["hc_ffn_mix.weight"], w_fp["hc_ffn_write.weight"], sh_f + rt_f).cpu())
+                    S_q[s0:s1].copy_(wide_write(smq, w_q["hc_ffn_mix.weight"], w_q["hc_ffn_write.weight"], sh_q + rt_q).cpu())
+                del lat_fp_acc, lat_q_acc, zq_all, zf_all, top_idx_all, top_w_all, Wuq_all, Wdq_all, W_up_cpu, W_dn_cpu
+
+            if not has_moe:
+                for s0 in range(0, n_seq, bs):
+                    s1 = min(s0 + bs, n_seq)
+                    smf = S_mid_fp[s0:s1].to(dev); smq = S_mid_q[s0:s1].to(dev)
+                    yf = run_dense_ffn(wide_read(smf, w_fp["hc_ffn_read.weight"], w_fp["ffn_norm.weight"], gg.rms_eps), w_fp, gg.relu_clamp)
+                    yq = run_dense_ffn(wide_read(smq, w_q["hc_ffn_read.weight"], w_q["ffn_norm.weight"], gg.rms_eps), w_q, gg.relu_clamp)
+                    S_fp[s0:s1].copy_(wide_write(smf, w_fp["hc_ffn_mix.weight"], w_fp["hc_ffn_write.weight"], yf).cpu())
+                    S_q[s0:s1].copy_(wide_write(smq, w_q["hc_ffn_mix.weight"], w_q["hc_ffn_write.weight"], yq).cpu())
+            del S_mid_fp, S_mid_q, H_f, H_ffq, Hr_f, Hd_f, Heff_f
+        else:
+            # Mixer-only block (blk.02, 06, 11, 16, 21, 26, 31, 35)
+            for s0 in range(0, n_seq, bs):
+                s1 = min(s0 + bs, n_seq)
+                sf0 = S_fp[s0:s1].to(dev); sq0 = S_q[s0:s1].to(dev)
+                yf = F.linear(mixer_pre_o(sf0, w_fp).to(torch.bfloat16).view(s1 - s0, seq_len, o_in), w_fp["attn_output.weight"])
+                yq = F.linear(mixer_pre_o(sq0, w_q).to(torch.bfloat16).view(s1 - s0, seq_len, o_in), w_q["attn_output.weight"])
+                S_fp[s0:s1].copy_(wide_write(sf0, w_fp["hc_attn_mix.weight"], w_fp["hc_attn_write.weight"], yf).cpu())
+                S_q[s0:s1].copy_(wide_write(sq0, w_q["hc_attn_mix.weight"], w_q["hc_attn_write.weight"], yq).cpu())
+
+        # Atomic per-block checkpoint so pausing/restarting NEVER loses progress!
+        tmp_blk = blk_ckpt.with_suffix(".pt.tmp")
+        torch.save(blk_raw, tmp_blk)
+        os.replace(tmp_blk, blk_ckpt)
+        tmp_st = state_pt.with_suffix(".pt.tmp")
+        torch.save({"next_il": il + 1, "S_fp": S_fp, "S_q": S_q}, tmp_st)
+        os.replace(tmp_st, state_pt)
+
+        del w_fp, w_q, blk_raw
+        torch.cuda.empty_cache()
+        print(f"  [NemoChonk S1:{tier_name}] Block {il:02d}/{gg.n_trunk-1} ({'GDP' if is_gdp else 'DSA'}{'+MoE' if has_moe else ('+Dense' if has_ffn else '')}) in {time.time()-t_l:.1f}s | elapsed={(time.time()-t_all)/60:.1f}m", flush=True)
+
+    # Quantize output.weight with final post-norm imatrix Hessian
+    hc_head = gg.load_tensor("hc_head_read.weight", device=dev, dtype=torch.float32)
+    out_norm = gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32)
+    Hd_lm = torch.zeros(D, device=dev, dtype=torch.float32)
+    for s0 in range(0, n_seq, bs):
+        s1 = min(s0 + bs, n_seq)
+        hq = wide_read(S_q[s0:s1].to(dev), hc_head, out_norm, gg.rms_eps).reshape(-1, D).float()
+        Hd_lm.add_(hq.pow(2).sum(dim=0), alpha=1.0 / N_tok)
+    out_w_cpu = gg.load_tensor("output.weight", device="cpu", dtype=torch.bfloat16)
+    fmt_lm = alloc["output.weight"]
+    lm_chunks = []
+    for r0 in range(0, out_w_cpu.shape[0], 8192):
+        r1 = min(r0 + 8192, out_w_cpu.shape[0])
+        rc, _ = eng.quantize_imatrix_fast(fmt_lm, out_w_cpu[r0:r1].to(dev, dtype=torch.float32), Hd_lm)
+        lm_chunks.append(rc.cpu())
+    raw_lm = torch.cat(lm_chunks, dim=0)
+    del lm_chunks, out_w_cpu, S_fp, S_q
+
+    # Assemble final stock GGUF cleanly from per-block checkpoints!
+    print(f"[NemoChonk S1:{tier_name}] Assembling final GGUF -> {out_gguf}...", flush=True)
+    replace_types = {k: q4f.FORMAT_META_QWEN4[f]["id"] for k, f in alloc.items()}
+    staging = out_gguf.with_suffix(".gguf.partial")
+    if staging.exists():
+        staging.unlink()
+    writer = b3.AsyncGGUFWriter(str(gguf_path), str(staging), replace_types)
+    writer.write_tensor("token_embd.weight", torch.load(ckpt_dir / "token_embd.pt", map_location="cpu", weights_only=True))
+    for il in range(gg.n_trunk):
+        blk_raw = torch.load(ckpt_dir / f"blk_{il:02d}.pt", map_location="cpu", weights_only=True)
+        for gn, raw in blk_raw.items():
+            writer.write_tensor(gn, raw)
+        del blk_raw
+    writer.write_tensor("output.weight", raw_lm)
+    writer.close()
+    os.replace(staging, out_gguf)
+    gg.close()
+    print(f"[NemoChonk S1:{tier_name}] COMPLETE: {out_gguf} ({out_gguf.stat().st_size/1e9:.3f} GB) in {(time.time()-t_all)/60:.1f} min!", flush=True)
+    return out_gguf
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tier", default="IQ3_XXS")
+    ap.add_argument("--alloc-json", type=Path, default=None)
+    ap.add_argument("--n-calib-seqs", type=int, default=512)
+    args = ap.parse_args()
+    ap_path = args.alloc_json or (DEFAULT_ALLOC_DIR / f"nemochonk_alloc_{args.tier}.json")
+    run_nemochonk_stage1(
+        args.tier, ap_path,
+        n_calib_seqs=args.n_calib_seqs,
+    )

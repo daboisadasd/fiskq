@@ -1,0 +1,345 @@
+"""
+Turnkey Google Colab Blackwell (95 GiB) Sweep for mistralai/NemoChonk-Nano-95B-A7B-Preview (FiskQ).
+
+Reuses our pre-computed exact 40-block KL-Fisher sensitivity table (148 KB -> saves 67 min!),
+downloads ggml-org/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf (59.9 GB) + tekken.json, builds
+leak-free F07 teacher caches (~2.5 min), and sweeps descending tiers:
+    IQ3_S (43.0 GB) -> Q3_K (42.5 GB) -> IQ3_XXS (37.0 GB) -> IQ2_S (31.5 GB) -> IQ2_XXS (27.5 GB)
+
+For each tier:
+  1. Stage 1 Sequential Hessian CD-VP + GPTAQ + 5-domain held-out KL eval
+  2. Delete Stage 1 per-block checkpoints immediately (reclaims ~40 GB Colab disk)
+  3. Stage 2 End-to-End KL Recovery (GPU-resident raw_u8 in 95 GiB VRAM -> ~10-15 min!) + 5-domain KL eval
+  4. Auto-select strictly lower Mean KL between Stage 1 and Stage 2 (never regresses!)
+  5. Upload + SHA-256 verify to MyDrive/Models/NemoChonk-Nano-95B-A7B-Colab, delete local GGUFs
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import gc
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+LLAMA_DIR = Path("/content/llama.cpp")
+for p in (str(BASE_DIR), str(BASE_DIR / "engine"), str(LLAMA_DIR / "gguf-py")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+DEFAULT_TIERS = ["IQ3_S", "Q3_K", "IQ2_S", "IQ2_XXS"]
+DRIVE_FOLDER_PATH = "Models/NemoChonk-Nano-95B-A7B-Colab"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(16 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class DriveUploader:
+    """Resumable Google Drive uploader with SHA-256 verification (ADC subprocess-safe)."""
+
+    SCOPES = ["https://www.googleapis.com/auth/drive"]
+
+    def __init__(self, folder_path: str = DRIVE_FOLDER_PATH):
+        import google.auth
+        from googleapiclient.discovery import build
+
+        creds, _ = google.auth.default(scopes=self.SCOPES)
+        self.svc = build("drive", "v3", credentials=creds, cache_discovery=False)
+        self.folder_id = self._ensure_folder_path(folder_path)
+        self.folder_path = folder_path
+
+    def _ensure_folder_path(self, folder_path: str) -> str:
+        parent = "root"
+        for part in [p for p in folder_path.split("/") if p]:
+            q = f"name='{part}' and '{parent}' in parents and mimeType='application/vnd.google-apps.folder' and trashed=false"
+            res = self.svc.files().list(q=q, fields="files(id,name)").execute().get("files", [])
+            if res:
+                parent = res[0]["id"]
+            else:
+                meta = {"name": part, "mimeType": "application/vnd.google-apps.folder", "parents": [parent]}
+                parent = self.svc.files().create(body=meta, fields="id").execute()["id"]
+        return parent
+
+    def list_files(self) -> dict[str, dict]:
+        out = {}
+        page_token = None
+        while True:
+            res = self.svc.files().list(
+                q=f"'{self.folder_id}' in parents and trashed=false",
+                fields="nextPageToken,files(id,name,size,sha256Checksum)",
+                pageSize=200,
+                pageToken=page_token,
+            ).execute()
+            for f in res.get("files", []):
+                out[f["name"]] = f
+            page_token = res.get("nextPageToken")
+            if not page_token:
+                break
+        return out
+
+    def upload_and_verify(self, local_path: Path, remote_name: str | None = None) -> dict:
+        from googleapiclient.http import MediaFileUpload
+
+        name = remote_name or local_path.name
+        size_b = local_path.stat().st_size
+        print(f"[Drive] Computing SHA-256 for {name} ({size_b/1e9:.3f} GB)...", flush=True)
+        local_sha = sha256_file(local_path)
+
+        existing = self.list_files()
+        if name in existing and existing[name].get("sha256Checksum") == local_sha:
+            print(f"[Drive] Already uploaded & SHA-256 verified: {name}", flush=True)
+            return existing[name]
+
+        media = MediaFileUpload(str(local_path), resumable=True, chunksize=64 * 1024 * 1024)
+        if name in existing:
+            req = self.svc.files().update(fileId=existing[name]["id"], media_body=media, fields="id,name,size,sha256Checksum")
+        else:
+            req = self.svc.files().create(
+                body={"name": name, "parents": [self.folder_id]},
+                media_body=media,
+                fields="id,name,size,sha256Checksum",
+            )
+
+        t0 = time.time()
+        last_pct = -10
+        resp = None
+        while resp is None:
+            status, resp = req.next_chunk()
+            if status is not None:
+                pct = int(status.progress() * 100)
+                if pct >= last_pct + 10:
+                    print(f"  [Drive Upload] {name}: {pct}%", flush=True)
+                    last_pct = pct
+
+        remote_sha = resp.get("sha256Checksum")
+        if remote_sha and remote_sha != local_sha:
+            raise RuntimeError(f"Drive SHA-256 mismatch for {name}: local={local_sha} remote={remote_sha}")
+        dt = max(1e-3, time.time() - t0)
+        print(f"[Drive] VERIFIED {name} ({size_b/1e9:.3f} GB) in {dt/60:.1f}m ({size_b/dt/1e6:.1f} MB/s) | sha256={local_sha[:16]}...", flush=True)
+        return resp
+
+
+def ensure_prereqs(prep_dir: Path, cleanup_muse: bool = False):
+    if cleanup_muse:
+        for p in (Path("/content/prep_glimmer15"), Path("/content/out_glimmer15")):
+            if p.exists():
+                print(f"[Cleanup] Removing old Muse workspace {p} to free Colab disk...", flush=True)
+                shutil.rmtree(p, ignore_errors=True)
+
+    if not LLAMA_DIR.exists():
+        print("[Prep] Cloning llama.cpp...", flush=True)
+        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/ggml-org/llama.cpp.git", str(LLAMA_DIR)], check=True)
+    else:
+        print(f"[Prep] Reusing existing llama.cpp at {LLAMA_DIR}", flush=True)
+
+    # Ensure tiktoken is installed (needed by Mistral Tekken v15 tokenizer)
+    try:
+        import tiktoken  # noqa: F401
+    except ImportError:
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "tiktoken"], check=True)
+
+    prep_dir.mkdir(parents=True, exist_ok=True)
+    from huggingface_hub import hf_hub_download
+
+    mxfp4_path = prep_dir / "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"
+    if not mxfp4_path.exists():
+        print("[Prep] Downloading ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF -> MXFP4 (~59.9 GB)...", flush=True)
+        dl = hf_hub_download(
+            repo_id="ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+            filename="NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+            local_dir=str(prep_dir),
+        )
+        assert Path(dl).exists()
+    else:
+        print(f"[Prep] Reusing existing {mxfp4_path} ({mxfp4_path.stat().st_size/1e9:.2f} GB)", flush=True)
+
+    tekken_path = prep_dir / "tekken.json"
+    if not tekken_path.exists():
+        print("[Prep] Downloading mistralai/NemoChonk-Nano-95B-A7B-Preview tekken.json...", flush=True)
+        hf_hub_download(
+            repo_id="mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            filename="tekken.json",
+            local_dir=str(prep_dir),
+        )
+
+    return mxfp4_path, prep_dir
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tiers", nargs="+", default=DEFAULT_TIERS)
+    ap.add_argument("--steps", type=int, default=30, help="Stage 2 steps (default 30)")
+    ap.add_argument("--n-calib-seqs", type=int, default=512)
+    ap.add_argument("--cleanup-muse", action="store_true", help="Remove /content/prep_glimmer15 to free 56 GB disk")
+    ap.add_argument("--no-drive", action="store_true")
+    args = ap.parse_args()
+
+    prep_dir = Path("/content/prep_nemochonk")
+    cache_dir = Path("/content/caches_nemochonk")
+    out_dir = Path("/content/out_nemochonk")
+    alloc_dir = BASE_DIR / "allocs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    os.environ["NEMOCHONK_MXFP4_GGUF"] = str(prep_dir / "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf")
+    os.environ["NEMOCHONK_MODEL_DIR"] = str(prep_dir)
+    os.environ["NEMOCHONK_CACHE_DIR"] = str(cache_dir)
+    os.environ["NEMOCHONK_ALLOC_DIR"] = str(alloc_dir)
+    os.environ["NEMOCHONK_OUT_DIR"] = str(out_dir)
+
+    mxfp4_gguf, model_dir = ensure_prereqs(prep_dir, cleanup_muse=args.cleanup_muse)
+
+    import torch
+    props = torch.cuda.get_device_properties(0)
+    print(f"[NemoChonk] GPU={props.name} (sm_{props.major}{props.minor}, {props.total_memory/1024**3:.1f} GiB)", flush=True)
+
+    uploader = None if args.no_drive else DriveUploader(DRIVE_FOLDER_PATH)
+    done_tiers: set[str] = set()
+    if uploader is not None:
+        files = uploader.list_files()
+        for t in args.tiers:
+            fname = f"NemoChonk-Nano-95B-A7B-FiskQ-{t}.gguf"
+            if fname in files:
+                done_tiers.add(t)
+        print(f"[Drive] Connected to MyDrive/{DRIVE_FOLDER_PATH} (id={uploader.folder_id}) | done_tiers={sorted(done_tiers)}", flush=True)
+
+    pending = [t for t in args.tiers if t not in done_tiers]
+    print(f"[Sweep] Pending tiers (descending): {pending}", flush=True)
+    if not pending:
+        print("[Sweep] All requested NemoChonk tiers are already verified on Google Drive!", flush=True)
+        return
+
+    import nemochonk_teacher as nt
+    import nemochonk_allocator as na
+    import nemochonk_stage1 as ns1
+    import nemochonk_stage2 as ns2
+    import nemochonk_eval as ne
+
+    # 1. Build F07 FP32 teacher caches + 640x512 calib (~2.5 min on 95 GiB Blackwell!)
+    nt.build_all_teacher_caches(gguf_path=mxfp4_gguf, model_dir=model_dir, cache_dir=cache_dir)
+
+    # 2. Load pre-computed exact 40-block KL-Fisher sensitivity table (saves 67 min!) & solve exact MCKP
+    sens_path = alloc_dir / "nemochonk_sensitivity_table.json"
+    assert sens_path.exists(), f"Missing bundled sensitivity table: {sens_path}"
+    tbl = json.loads(sens_path.read_text(encoding="utf-8"))
+    print(f"[NemoChonk Alloc] Reusing bundled exact 40-block KL-Fisher table ({len(tbl['tensors'])} tensors)!", flush=True)
+
+    alloc_paths: dict[str, Path] = {}
+    for t in pending:
+        cfg = na.NEMOCHONK_TIERS[t]
+        alloc_paths[t] = na.solve_mckp_tier(sens_path, t, cfg["target_gb"], k_only=cfg["k_only"], out_dir=alloc_dir)
+
+    summary_path = out_dir / "nemochonk_colab_summary.json"
+    summary: list[dict] = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else []
+
+    # Background Drive upload thread so GPU never idles waiting on Drive uploads!
+    upload_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    upload_futs: list[tuple[Path, concurrent.futures.Future]] = []
+
+    def _bg_upload(file_path: Path, remote_name: str, sum_snap: Path, alloc_p: Path):
+        if uploader is None:
+            return
+        uploader.upload_and_verify(file_path, remote_name=remote_name)
+        uploader.upload_and_verify(sum_snap, remote_name="nemochonk_colab_summary.json")
+        uploader.upload_and_verify(alloc_p, remote_name=alloc_p.name)
+
+    # 3. Sweep each tier: Stage 1 -> Eval -> Cleanup ckpt -> Stage 2 (GPU-resident!) -> Eval -> Auto-pick best -> Bg Drive
+    for t in pending:
+        # Smart disk guard: keep local winners for benchmarking, only evict finished & uploaded ones if free disk < 75 GB
+        while shutil.disk_usage("/content").free < 75e9 and upload_futs:
+            old_path, old_fut = upload_futs.pop(0)
+            old_fut.result()
+            if old_path.exists():
+                old_path.unlink()
+                print(f"[Cleanup] Freed disk before tier {t} (verified on Drive): {old_path.name}", flush=True)
+
+        print("\n" + "=" * 78, flush=True)
+        print(f"[Sweep:NemoChonk] Building tier={t} (Stage 1 -> Stage 2 -> 5-Domain KL -> Bg Drive)", flush=True)
+        print("=" * 78, flush=True)
+
+        s1_gguf = ns1.run_nemochonk_stage1(
+            tier_name=t,
+            alloc_path=alloc_paths[t],
+            gguf_path=mxfp4_gguf,
+            cache_dir=cache_dir,
+            out_dir=out_dir,
+            remote_addr=None,
+            n_calib_seqs=args.n_calib_seqs,
+        )
+        # Reclaim ~30-45 GB checkpoint directory immediately after S1 assembly!
+        ckpt_dir = out_dir / f"ckpt_{t}"
+        if ckpt_dir.exists():
+            shutil.rmtree(ckpt_dir, ignore_errors=True)
+            print(f"[Cleanup] Deleted Stage 1 block checkpoints: {ckpt_dir}", flush=True)
+
+        gc.collect()
+        torch.cuda.empty_cache()
+        ev_s1 = ne.evaluate_nemochonk_gguf(s1_gguf, cache_dir=cache_dir)
+
+        gc.collect()
+        torch.cuda.empty_cache()
+        s2_gguf = ns2.run_nemochonk_stage2(s1_gguf, steps=args.steps, cache_dir=cache_dir)
+        gc.collect()
+        torch.cuda.empty_cache()
+        ev_s2 = ne.evaluate_nemochonk_gguf(s2_gguf, cache_dir=cache_dir)
+
+        final_name = f"NemoChonk-Nano-95B-A7B-FiskQ-{t}.gguf"
+        final_local = out_dir / final_name
+
+        # Auto-pick strictly lower Mean KL (prevents any Stage 2 regression!)
+        if ev_s2["mean_kl"] <= ev_s1["mean_kl"]:
+            winner_ev, winner_stage = ev_s2, "S2"
+            if s1_gguf.exists() and s1_gguf != final_local:
+                s1_gguf.unlink()
+            if s2_gguf != final_local:
+                os.replace(s2_gguf, final_local)
+        else:
+            print(f"[Sweep:{t}] Stage 1 KL ({ev_s1['mean_kl']:.5f}) beat Stage 2 ({ev_s2['mean_kl']:.5f}) -> keeping S1!", flush=True)
+            winner_ev, winner_stage = ev_s1, "S1"
+            if s2_gguf.exists() and s2_gguf != final_local:
+                s2_gguf.unlink()
+            if s1_gguf != final_local:
+                os.replace(s1_gguf, final_local)
+
+        rec = {
+            "tier": t,
+            "file": final_name,
+            "selected_stage": winner_stage,
+            "s1_eval": ev_s1,
+            "s2_eval": ev_s2,
+            "selected_eval": winner_ev,
+        }
+        summary.append(rec)
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+
+        free_gb = shutil.disk_usage("/content").free / 1e9
+        print(f"[Sweep:{t}] Kept locally at {final_local} (Colab free disk: {free_gb:.1f} GB) | queued background Drive upload!", flush=True)
+        if uploader is not None:
+            sum_snap = out_dir / f"nemochonk_colab_summary_{t}.json"
+            shutil.copy2(summary_path, sum_snap)
+            upload_futs.append((final_local, upload_exec.submit(_bg_upload, final_local, final_name, sum_snap, alloc_paths[t])))
+
+        gc.collect()
+        torch.cuda.empty_cache()
+
+    if upload_futs:
+        print(f"\n[Drive] Waiting for {len(upload_futs)} background Drive upload(s) to finish verifying...", flush=True)
+        for _, fut in upload_futs:
+            fut.result()
+    upload_exec.shutdown(wait=True)
+    print("\n[Sweep:NemoChonk] ALL TIERS COMPLETE & VERIFIED ON GOOGLE DRIVE!", flush=True)
+
+
+if __name__ == "__main__":
+    main()
