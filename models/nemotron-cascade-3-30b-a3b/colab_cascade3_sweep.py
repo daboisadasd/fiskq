@@ -278,7 +278,7 @@ def main():
         import colab_cascade3_bench as c3b
         srv_bin = c3b.ensure_llama_server()
         for t in pending:
-            c3b.run_suite_for_tier(srv_bin, t, ["aime26", "gpqa"], concurrency=16, max_tokens=32768, cleanup_after=False)
+            c3b.run_suite_for_tier(srv_bin, t, ["aime26", "gpqa"], concurrency=8, max_tokens=98304, cleanup_after=False)
 
     if upload_futs:
         print(f"\n[Drive] Waiting for {len(upload_futs)} background Drive upload(s) to finish verifying...", flush=True)

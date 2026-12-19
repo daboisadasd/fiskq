@@ -204,7 +204,7 @@ def run_suite_for_tier(srv_bin: Path, tier: str, tasks: list[str], concurrency: 
     else:
         local_gguf = download_from_drive(fname, bench_local)
 
-    ctx_total = concurrency * min(max_tokens + 2048, 32768)
+    ctx_total = concurrency * (max_tokens + 2048)
     port = 8092
     log_path = Path(f"/content/llama_srv_cascade3_{tier}.log")
     log_f = open(log_path, "w")
@@ -300,8 +300,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tiers", nargs="+", default=["Q4_NL"])
     ap.add_argument("--tasks", nargs="+", default=["aime26", "gpqa"])
-    ap.add_argument("--concurrency", type=int, default=16)
-    ap.add_argument("--max-tokens", type=int, default=32768)
+    ap.add_argument("--concurrency", type=int, default=8)
+    ap.add_argument("--max-tokens", type=int, default=98304)
     ap.add_argument("--cleanup-after", action="store_true", help="Delete local GGUF after benchmark finishes")
     args = ap.parse_args()
 
