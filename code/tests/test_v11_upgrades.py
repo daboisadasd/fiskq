@@ -46,10 +46,13 @@ def main():
     acc.apply_channel_scale(s)
     H_r, H_d, H_eff, eb_alpha = acc.finalize(gptaq_beta=0.25)
     H_dir = ((x * norm_new[None, :]).T @ (x * norm_new[None, :])) / 128.0
-    exp_diag = H_dir.diagonal() + 1e-4 * H_dir.diagonal().mean()
+    exp_diag = H_dir.diagonal() + 0.01 * H_dir.diagonal().mean()
     rel_err = ((H_r.diagonal() - exp_diag).abs() / exp_diag.clamp_min(1e-6)).max().item()
     assert rel_err < 1e-5, f"EB Hessian diag mismatch: {rel_err}"
-    print(f"[PASS 1] Channel Smoothing + EB Shrinkage: alpha={alpha}, err_ratio={ratio:.3f}, max_diff={max_diff:.2e}")
+    # Critical invariant: when X_q == X_fp, Delta == 0 -> H_eff == H_r identically!
+    eff_diff = (H_eff - H_r).abs().max().item()
+    assert eff_diff < 1e-5, f"GPTAQ H_eff != H_r when X_q == X_fp: {eff_diff}"
+    print(f"[PASS 1] Channel Smoothing + EB Shrinkage: alpha={alpha}, err_ratio={ratio:.3f}, max_diff={max_diff:.2e}, eff_diff={eff_diff:.2e}")
 
     # 2. 16-Bucket Conditional Tail KL exact parity with V8.5
     B, V = 12, 256
@@ -90,11 +93,26 @@ def main():
 
         for fmt in ("Q4_K", "Q5_K", "Q6_K", "IQ4_XS"):
             raw, wq = eng.quantize_imatrix_fast(fmt, W_test, torch.ones(256, device=dev))
-            raw_f, nf = v11.proximal_code_flips_any(fmt, raw, wq.float() - W_tgt, wq.float() - W_tgt, max_flips_per_block=2, mu_scale=0.5)
+            raw_f, nf = v11.proximal_code_flips_any(fmt, raw, wq.float() - W_tgt, wq.float() - W_tgt, max_flips_per_block=2, mu_scale=0.5, min_rel_gain=1e-4)
             assert nf > 0
             wq_new = eng.unpack_scaled_bf16_any(fmt, raw_f)[0].float()
             assert (wq_new - W_tgt).square().mean() < (wq.float() - W_tgt).square().mean()
             print(f"[PASS 5:{fmt:6s}] QK_K=256 proximal flips ({nf}) strictly reduced MSE!")
+
+        # 6. Regression guard: collinear domain-split activations through Q6_K/Q5_K _quantize_projection!
+        dc = 1024
+        X1 = (torch.randn(1024, 32, device=dev) @ torch.randn(32, dc, device=dev) + 0.05 * torch.randn(1024, dc, device=dev)).relu()
+        X2 = (torch.randn(1024, 32, device=dev) @ torch.randn(32, dc, device=dev) + 0.05 * torch.randn(1024, dc, device=dev)).relu()
+        Xc = torch.cat([X1, X2], dim=0)
+        Wc = torch.randn(128, dc, device=dev) * 0.02
+        ac = v11.SplitHessianAccumulator(dc, dev)
+        ac.update(X1, X1, False)
+        ac.update(X2, X2, True)
+        Hrc, Hdc, Heffc, _ = ac.finalize(gptaq_beta=0.25)
+        _, Wq6 = eng.quantize_cd_vp("Q6_K", Wc, Hrc, Hdc, sweeps=2, HW_target=Wc @ Heffc)
+        rel6 = ((Wc - Wq6) @ Xc.T).pow(2).mean().item() / (Wc @ Xc.T).pow(2).mean().item()
+        assert rel6 < 2e-4, f"Q6_K projection error regression: {rel6}"
+        print(f"[PASS 6] Collinear Q6_K projection guard: rel_err={rel6:.6f} (< 2e-4)!")
 
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 

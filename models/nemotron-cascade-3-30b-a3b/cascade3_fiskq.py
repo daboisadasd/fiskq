@@ -854,7 +854,7 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
             s1 = min(s0 + bs, n_seq)
             xf = rms_norm(X_fp[s0:s1].to(dev), an, gg.rms_eps).reshape(-1, D)
             xq = rms_norm(X_q[s0:s1].to(dev), an, gg.rms_eps).reshape(-1, D)
-            acc_in.update(xq, xf, is_second_half=(s0 >= half_seq))
+            acc_in.update(xq, xf, is_second_half=((s0 // bs) % 2 == 1))
 
         # V11+ Upgrade 1: Offline Lossless RMSNorm Channel Smoothing on attn_norm boundary!
         if lt == "M":
@@ -923,7 +923,7 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
                 s1 = min(s0 + bs, n_seq)
                 yf = pre_ssm_out(X_fp[s0:s1].to(dev), w_fp)
                 yq = pre_ssm_out(X_q[s0:s1].to(dev), w_q)
-                acc_o.update(yq, yf, is_second_half=(s0 >= half_seq))
+                acc_o.update(yq, yf, is_second_half=((s0 // bs) % 2 == 1))
             s_o, a_o, _ = v11.select_rmsnorm_smooth_scale(acc_o.act_var(), [w_fp["ssm_out.weight"]])
             if a_o > 0.0:
                 sn_new, [wo_sm] = v11.apply_smooth_to_weights_and_norm(w_fp["ssm_norm.weight"], s_o, [w_fp["ssm_out.weight"]])
@@ -956,7 +956,7 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
                     return F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=(nh != nkv)).transpose(1, 2).reshape(-1, o_dim)
                 yf = pre_o(X_fp[s0:s1].to(dev), w_fp)
                 yq = pre_o(X_q[s0:s1].to(dev), w_q)
-                acc_o.update(yq, yf, is_second_half=(s0 >= half_seq))
+                acc_o.update(yq, yf, is_second_half=((s0 // bs) % 2 == 1))
             H_o_r, _, _, _ = acc_o.finalize(gptaq_beta=0.25)
             gn_o = f"blk.{il}.attn_output.weight"
             raw_o, wq_o = quantize_hessian_cdvp_qk32(alloc[gn_o], w_fp["attn_output.weight"], H_o_r, acc_o.h_fq_norm(), gptaq_beta=0.25)
@@ -986,7 +986,7 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
                 all_xn_q[p0:p1].copy_(xq.cpu())
                 af = F.relu(F.linear(xf, w_fp["ffn_up_shexp.weight"])).pow(2)
                 aq = F.relu(F.linear(xq, w_q["ffn_up_shexp.weight"])).pow(2)
-                acc_sd.update(aq, af, is_second_half=(s0 >= half_seq))
+                acc_sd.update(aq, af, is_second_half=((s0 // bs) % 2 == 1))
                 sel = torch.sigmoid(F.linear(xq.float(), gate_w)) + ep_b
                 tok_e_list.append(torch.topk(sel, k=gg.n_expert_used, dim=-1).indices.cpu())
 
@@ -1322,7 +1322,7 @@ def run_stage2(
             pfx = f"blk.{il}."
             for sub in QUANT_NONEXP_SFX:
                 tn = pfx + sub
-                if tn in gpu_raw and id_to_fmt[gg.tensors[tn].qtype] in ("IQ4_NL", "Q5_0", "Q8_0"):
+                if tn in gpu_raw and id_to_fmt[gg.tensors[tn].qtype] in ("IQ4_NL", "Q5_0"):
                     flip_targets.append((tn, id_to_fmt[gg.tensors[tn].qtype], gg.tensors[tn].shape_pt))
 
         @torch.no_grad()
@@ -1406,7 +1406,7 @@ def run_stage2(
             if ga is None or gb is None:
                 continue
             r_in = gpu_raw[tn].view(sh[0], sh[1] // QK32, QK32_META[fmt]["bytes"])
-            r_out, nf = v11.proximal_code_flips_any(fmt, r_in, ga, gb, max_flips_per_block=1, mu_scale=1.5)
+            r_out, nf = v11.proximal_code_flips_any(fmt, r_in, ga, gb, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
             if nf > 0:
                 gpu_raw[tn] = r_out.reshape_as(gpu_raw[tn])
                 tot_flips += nf

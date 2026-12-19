@@ -247,7 +247,7 @@ def run_nemochonk_stage1(
             s1 = min(s0 + bs, n_seq)
             cf = wide_read(S_fp[s0:s1].to(dev), w_fp["hc_attn_read.weight"], w_fp["attn_norm.weight"], gg.rms_eps).reshape(-1, D)
             cq = wide_read(S_q[s0:s1].to(dev), w_q["hc_attn_read.weight"], w_q["attn_norm.weight"], gg.rms_eps).reshape(-1, D)
-            acc_a.update(cq, cf, is_second_half=(s0 >= half_seq))
+            acc_a.update(cq, cf, is_second_half=((s0 // bs) % 2 == 1))
         Hr_a, Hd_a, Heff_a, _ = acc_a.finalize(gptaq_beta=gptaq_beta)
         in_projs = ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight") if is_gdp else ("attn_q.weight", "attn_k.weight", "attn_v.weight")
         for sfx in in_projs:
@@ -309,7 +309,7 @@ def run_nemochonk_stage1(
             s1 = min(s0 + bs, n_seq)
             af = mixer_pre_o(S_fp[s0:s1].to(dev), w_fp)
             aq = mixer_pre_o(S_q[s0:s1].to(dev), w_q)
-            acc_o.update(aq, af, is_second_half=(s0 >= half_seq))
+            acc_o.update(aq, af, is_second_half=((s0 // bs) % 2 == 1))
         if is_gdp and "ssm_norm.weight" in w_fp:
             s_o, a_o, _ = v11.select_rmsnorm_smooth_scale(acc_o.act_var(), [w_fp["attn_output.weight"]])
             if a_o > 0.0:
@@ -348,7 +348,7 @@ def run_nemochonk_stage1(
                 s1 = min(s0 + bs, n_seq)
                 hf = wide_read(S_mid_fp[s0:s1].to(dev), w_fp["hc_ffn_read.weight"], w_fp["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
                 hq = wide_read(S_mid_q[s0:s1].to(dev), w_q["hc_ffn_read.weight"], w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
-                acc_f.update(hq, hf, is_second_half=(s0 >= half_seq))
+                acc_f.update(hq, hf, is_second_half=((s0 // bs) % 2 == 1))
             ffn_up_key = "ffn_up_shexp.weight" if has_moe else "ffn_up.weight"
             s_f, a_f, _ = v11.select_rmsnorm_smooth_scale(acc_f.act_var(), [w_fp[ffn_up_key]])
             if a_f > 0.0:
@@ -376,7 +376,7 @@ def run_nemochonk_stage1(
                     hq = wide_read(S_mid_q[s0:s1].to(dev), w_q["hc_ffn_read.weight"], w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
                     af = softcap_squared_relu(F.linear(hf, w_fp["ffn_up.weight"]), gg.relu_clamp)
                     aq = softcap_squared_relu(F.linear(hq, w_q["ffn_up.weight"]), gg.relu_clamp)
-                    acc_d.update(aq, af, is_second_half=(s0 >= half_seq))
+                    acc_d.update(aq, af, is_second_half=((s0 // bs) % 2 == 1))
                 Hr_d, Hd_d, Heff_d, _ = acc_d.finalize(gptaq_beta=gptaq_beta)
                 gn_d = f"blk.{il}.ffn_down.weight"; fmt_d = alloc[gn_d]
                 Wd = w_fp["ffn_down.weight"].float()
@@ -398,7 +398,7 @@ def run_nemochonk_stage1(
                     hq = wide_read(S_mid_q[s0:s1].to(dev), w_q["hc_ffn_read.weight"], w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
                     af = softcap_squared_relu(F.linear(hf, w_fp["ffn_up_shexp.weight"]), gg.relu_clamp)
                     aq = softcap_squared_relu(F.linear(hq, w_q["ffn_up_shexp.weight"]), gg.relu_clamp)
-                    acc_sd.update(aq, af, is_second_half=(s0 >= half_seq))
+                    acc_sd.update(aq, af, is_second_half=((s0 // bs) % 2 == 1))
                 Hr_sd, Hd_sd, Heff_sd, _ = acc_sd.finalize(gptaq_beta=gptaq_beta)
                 gn_sd = f"blk.{il}.ffn_down_shexp.weight"; fmt_sd = alloc[gn_sd]
                 Wsd = w_fp["ffn_down_shexp.weight"].float()
@@ -412,7 +412,7 @@ def run_nemochonk_stage1(
                     s1 = min(s0 + bs, n_seq)
                     rf = wide_read(S_fp[s0:s1].to(dev), w_fp["hc_moe_read.weight"], w_fp["ffn_pre_exp_norm.weight"], gg.rms_eps).reshape(-1, D)
                     rq = wide_read(S_q[s0:s1].to(dev), w_q["hc_moe_read.weight"], w_q["ffn_pre_exp_norm.weight"], gg.rms_eps).reshape(-1, D)
-                    acc_sc.update(rq, rf, is_second_half=(s0 >= half_seq))
+                    acc_sc.update(rq, rf, is_second_half=((s0 // bs) % 2 == 1))
                 s_sc, a_sc, _ = v11.select_rmsnorm_smooth_scale(acc_sc.act_var(), [w_fp["ffn_latent_down.weight"]])
                 if a_sc > 0.0:
                     pen_new, [wld_sm, wgi_sm] = v11.apply_smooth_to_weights_and_norm(
@@ -523,7 +523,7 @@ def run_nemochonk_stage1(
                     t1_i = min(t0_i + 8192, N_tok)
                     lf = rms_norm(lat_fp_acc[t0_i:t1_i].to(dev, dtype=torch.bfloat16), rn_w, gg.rms_eps)
                     lq = rms_norm(lat_q_acc[t0_i:t1_i].to(dev, dtype=torch.bfloat16), rn_w, gg.rms_eps)
-                    acc_lu.update(lq, lf, is_second_half=(t0_i >= half_tok))
+                    acc_lu.update(lq, lf, is_second_half=((t0_i // 8192) % 2 == 1))
                 Hr_lu, Hd_lu, Heff_lu, _ = acc_lu.finalize(gptaq_beta=gptaq_beta)
                 gn_lu = f"blk.{il}.ffn_latent_up.weight"; fmt_lu = alloc[gn_lu]
                 Wlu = w_fp["ffn_latent_up.weight"].float()

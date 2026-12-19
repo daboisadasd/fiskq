@@ -241,24 +241,32 @@ class SplitHessianAccumulator:
         self,
         *,
         gptaq_beta: float = 0.25,
-        min_damp: float = 1e-4,
+        min_damp: float = 0.01,
         fallback_damp: float = 0.01,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
         """
-        Returns normalized (H_reg, H_diag, H_eff, shrink_alpha) where:
-          H_reg = EB-shrunk normalized covariance + tiny diagonal floor
-          H_eff = (1 - gptaq_beta) * H_reg + gptaq_beta * (H_fq / n_tot)
+        Gold Qwen4-matched Empirical-Bayes + GPTAQ H_eff solver:
+          1. Computes split-half correlation-space EB shrinkage `alpha` on (H_a, H_b).
+          2. Forms raw GPTAQ residual `Delta = H_fq/n_tot - H_qq` BEFORE shrinking.
+          3. Shrinks off-diagonals of BOTH `H_qq` AND `Delta` by the EXACT same `(1 - alpha)`
+             and adds diagonal floor `min_damp * mean(H_diag)`.
+          4. Sets `H_eff = H_reg + gptaq_beta * Delta_shrunk` so when `X_q == X_fp`
+             we have `Delta == 0` -> `H_eff == H_reg` identically (zero `_quantize_projection`
+             triangular-solve amplification on Q5_K/Q6_K!).
         """
         n_tot = max(1, self.n_a + self.n_b)
         inv_n = 1.0 / float(n_tot)
         H_full = (self.H_a + self.H_b) * inv_n
         H_diag = H_full.diagonal().clone()
 
+        has_fq = (gptaq_beta > 0.0 and self.H_fq.abs().max().item() > 0.0)
+        Delta = (self.H_fq * inv_n - H_full) if has_fq else None
+
         if self.n_a >= 32 and self.n_b >= 32:
             inv_sqrt = H_diag.clamp_min(1e-12).rsqrt()
             diff = (self.H_a * (1.0 / float(self.n_a))) - (self.H_b * (1.0 / float(self.n_b)))
             diff.mul_(inv_sqrt[:, None]).mul_(inv_sqrt[None, :])
-            off_var2 = 0.25 * float((diff * diff).sum().item() - (diff.diagonal() ** 2).sum().item())
+            off_var2 = 0.25 * max(0.0, float((diff * diff).sum().item() - (diff.diagonal() ** 2).sum().item()))
             del diff
 
             off_tot2 = 0.0
@@ -267,7 +275,7 @@ class SplitHessianAccumulator:
                 blk = H_full[r0:r1] * inv_sqrt[r0:r1, None] * inv_sqrt[None, :]
                 off_tot2 += float((blk * blk).sum().item())
             diag_hat = H_diag * (inv_sqrt * inv_sqrt)
-            off_tot2 -= float((diag_hat * diag_hat).sum().item())
+            off_tot2 = max(0.0, off_tot2 - float((diag_hat * diag_hat).sum().item()))
 
             alpha = max(0.0, min(1.0, off_var2 / max(off_tot2, 1e-12)))
             H_full.mul_(1.0 - alpha)
@@ -280,9 +288,12 @@ class SplitHessianAccumulator:
             H_full.diagonal().add_(damp)
 
         H_diag_reg = H_full.diagonal().clamp_min(1e-12).clone()
-        H_fq_norm = self.H_fq * inv_n
-        if gptaq_beta > 0.0 and self.H_fq.abs().max().item() > 0.0:
-            H_eff = (1.0 - gptaq_beta) * H_full + gptaq_beta * H_fq_norm
+        if Delta is not None:
+            d_diag = Delta.diagonal().clone()
+            Delta.mul_(1.0 - alpha)
+            Delta.diagonal().copy_(d_diag)
+            H_eff = H_full + gptaq_beta * Delta
+            del Delta, d_diag
         else:
             H_eff = H_full
         return H_full, H_diag_reg, H_eff, alpha
@@ -581,8 +592,8 @@ def proximal_code_flips_qk32(
     gb: torch.Tensor,
     s_d: torch.Tensor | None = None,
     max_flips_per_block: int = 1,
-    mu_scale: float = 1.5,
-    min_rel_gain: float = 1e-4,
+    mu_scale: float = 3.0,
+    min_rel_gain: float = 1e-2,
 ) -> tuple[torch.Tensor, int]:
     """
     2-fold consensus proximal gradient discrete code flips (`q -> q +- 1`) for QK=32 formats
@@ -655,12 +666,12 @@ def proximal_code_flips_any(
     *,
     s_d: torch.Tensor | None = None,
     W_cur: torch.Tensor | None = None,
-    max_flips_per_block: int = 2,
-    mu_scale: float = 1.5,
-    min_rel_gain: float = 1e-4,
+    max_flips_per_block: int = 1,
+    mu_scale: float = 3.0,
+    min_rel_gain: float = 1e-2,
 ) -> tuple[torch.Tensor, int]:
     """
-    Unified 2-fold consensus discrete code flip dispatcher across ALL supported GGML formats:
+    Unified 2-fold consensus discrete code flip dispatcher across compressed GGML formats:
       - QK=32:   IQ4_NL, Q5_0, Q8_0
       - QK_K=256 scalar: Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS
       - QK_K=256 sign:   IQ3_S, IQ2_S (requires W_cur)
@@ -668,7 +679,7 @@ def proximal_code_flips_any(
     if fmt in ("IQ4_NL", "Q5_0", "Q8_0"):
         return proximal_code_flips_qk32(
             fmt, raw_u8, ga, gb, s_d=s_d,
-            max_flips_per_block=max(1, min(max_flips_per_block, 2)),
+            max_flips_per_block=max(1, min(max_flips_per_block, 1)),
             mu_scale=mu_scale, min_rel_gain=min_rel_gain,
         )
     import qwen4_v9_codes as v9c

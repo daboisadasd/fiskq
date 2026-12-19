@@ -796,7 +796,7 @@ def run_stage1_tier(
             s1 = min(s0 + bs, n_seq)
             xf = rms_norm(X_fp[s0:s1].to(dev), w_fp["attn_norm.weight"], gg.rms_eps).reshape(-1, D)
             xq = rms_norm(X_q[s0:s1].to(dev), w_fp["attn_norm.weight"], gg.rms_eps).reshape(-1, D)
-            acc_attn.update(xq, xf, is_second_half=(s0 >= half_seq))
+            acc_attn.update(xq, xf, is_second_half=((s0 // bs) % 2 == 1))
         s_a, a_a, _ = v11.select_rmsnorm_smooth_scale(
             acc_attn.act_var(),
             [w_fp["attn_q.weight"], w_fp["attn_k.weight"], w_fp["attn_v.weight"], w_fp["attn_gate.weight"]],
@@ -840,7 +840,7 @@ def run_stage1_tier(
             s1 = min(s0 + bs, n_seq)
             af = _attn_pre_o(X_fp[s0:s1].to(dev), w_fp).reshape(-1, Do)
             aq = _attn_pre_o(X_q[s0:s1].to(dev), w_q).reshape(-1, Do)
-            acc_o.update(aq, af, is_second_half=(s0 >= half_seq))
+            acc_o.update(aq, af, is_second_half=((s0 // bs) % 2 == 1))
         Hr_o, Hd_o, Heff_o, _ = acc_o.finalize(gptaq_beta=0.25)
         q_linear("attn_output.weight", Hr_o, Hd_o, Heff_o)
         del acc_o, Hr_o, Hd_o, Heff_o
@@ -863,7 +863,7 @@ def run_stage1_tier(
             s1 = min(s0 + bs, n_seq)
             hf = rms_norm(F_fp[s0:s1].to(dev), w_fp["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
             hq = rms_norm(F_q[s0:s1].to(dev), w_fp["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
-            acc_ff.update(hq, hf, is_second_half=(s0 >= half_seq))
+            acc_ff.update(hq, hf, is_second_half=((s0 // bs) % 2 == 1))
         s_f, a_f, _ = v11.select_rmsnorm_smooth_scale(acc_ff.act_var(), [w_fp["ffn_gate.weight"], w_fp["ffn_up.weight"]])
         if a_f > 0.0:
             fn_new, [wfg_s, wfu_s] = v11.apply_smooth_to_weights_and_norm(w_fp["ffn_norm.weight"], s_f, [w_fp["ffn_gate.weight"], w_fp["ffn_up.weight"]])
@@ -885,7 +885,7 @@ def run_stage1_tier(
             hq = rms_norm(F_q[s0:s1].to(dev), w_q["ffn_norm.weight"], gg.rms_eps)
             sf = (F.silu(F.linear(hf, w_fp["ffn_gate.weight"])) * F.linear(hf, w_fp["ffn_up.weight"])).reshape(-1, Di)
             sq = (F.silu(F.linear(hq, w_q["ffn_gate.weight"])) * F.linear(hq, w_q["ffn_up.weight"])).reshape(-1, Di)
-            acc_dn.update(sq, sf, is_second_half=(s0 >= half_seq))
+            acc_dn.update(sq, sf, is_second_half=((s0 // bs) % 2 == 1))
         Hr_d, Hd_d, Heff_d, _ = acc_dn.finalize(gptaq_beta=0.25)
         q_linear("ffn_down.weight", Hr_d, Hd_d, Heff_d)
         del acc_dn, Hr_d, Hd_d, Heff_d
@@ -1208,7 +1208,7 @@ def run_stage2_tier(
     if code_flips:
         t_cf = time.time()
         val_d = torch.load(cache_dir / "teacher_glimmer15_f07_val.pt", map_location="cpu", weights_only=False)
-        supported_cf = {"Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_XS", "Q8_0"}
+        supported_cf = {"Q3_K", "Q4_K", "Q5_K", "IQ4_XS"}
         flip_wraps = [
             wrap for ld in layers_meta for wrap in ld["quant"].values()
             if wrap.fmt in supported_cf
@@ -1291,7 +1291,7 @@ def run_stage2_tier(
                             continue
                         backup_cpu[wrap.name] = wrap.raw_cpu.clone()
                         r_dev = wrap.raw_fast if wrap.on_gpu else wrap.raw_cpu.to(dev)
-                        r_new, nf = v11.proximal_code_flips_any(wrap.fmt, r_dev, ga, gb, max_flips_per_block=2, mu_scale=1.5)
+                        r_new, nf = v11.proximal_code_flips_any(wrap.fmt, r_dev, ga, gb, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
                         if nf > 0:
                             wrap.raw_cpu = r_new.cpu()
                             if wrap.on_gpu: wrap.raw_fast = r_new

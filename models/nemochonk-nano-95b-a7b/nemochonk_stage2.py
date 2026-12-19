@@ -575,7 +575,7 @@ def run_nemochonk_stage2(
                 p_s.fill_(1.0)
 
     # V11+ Upgrade 4: Val-Gated 2-Fold Consensus Discrete Integer Code Flips (q -> q +- 1) on non-expert tensors!
-    supported_cf = {"Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_XS", "Q8_0"}
+    supported_cf = {"Q3_K", "Q4_K", "Q5_K", "IQ4_XS"}
     if code_flips and gpu_raw_cache:
         t_cf = time.time()
         val_d = torch.load(cache_dir / "teacher_nemochonk_f07_val.pt", map_location="cpu", weights_only=False)
@@ -674,7 +674,7 @@ def run_nemochonk_stage2(
                     ga, gb = g_folds[0][tn], g_folds[1][tn]
                     if ga is None or gb is None: continue
                     backup_cf[tn] = folded_nonexp[tn].clone()
-                    r_new, nf = v11.proximal_code_flips_any(fmt, folded_nonexp[tn].to(dev), ga, gb, max_flips_per_block=2, mu_scale=1.5)
+                    r_new, nf = v11.proximal_code_flips_any(fmt, folded_nonexp[tn].to(dev), ga, gb, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
                     if nf > 0:
                         folded_nonexp[tn] = r_new.cpu()
                         gpu_raw_cache[tn] = r_new.reshape(-1)
