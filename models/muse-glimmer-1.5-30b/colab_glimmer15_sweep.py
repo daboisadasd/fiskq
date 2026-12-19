@@ -214,13 +214,24 @@ def main():
         print(f"==========================================================================", flush=True)
 
         s1_gguf = g15.run_stage1_tier(tier, alloc_paths[tier], bf16_gguf, cache_dir, out_dir)
+        s1_eval = g15.evaluate_gguf_kl(s1_gguf, cache_dir)
         final_gguf = out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}.gguf"
-        g15.run_stage2_tier(s1_gguf, cache_dir, out_gguf=final_gguf, steps=args.stage2_steps)
+        s2_tmp = out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}-S2.gguf"
+        g15.run_stage2_tier(s1_gguf, cache_dir, out_gguf=s2_tmp, steps=args.stage2_steps)
+        s2_eval = g15.evaluate_gguf_kl(s2_tmp, cache_dir)
 
-        if s1_gguf.exists() and s1_gguf != final_gguf:
-            s1_gguf.unlink()
-
-        eval_res = g15.evaluate_gguf_kl(final_gguf, cache_dir)
+        if float(s2_eval["mean_kl"]) <= float(s1_eval["mean_kl"]):
+            os.replace(s2_tmp, final_gguf)
+            if s1_gguf.exists():
+                s1_gguf.unlink()
+            eval_res = s2_eval
+            print(f"[Sweep:{tier}] Stage 2 WON ({s1_eval['mean_kl']:.5f} -> {s2_eval['mean_kl']:.5f})", flush=True)
+        else:
+            os.replace(s1_gguf, final_gguf)
+            if s2_tmp.exists():
+                s2_tmp.unlink()
+            eval_res = s1_eval
+            print(f"[Sweep:{tier}] Stage 1 kept ({s1_eval['mean_kl']:.5f} vs S2 {s2_eval['mean_kl']:.5f})", flush=True)
         mean_kl = float(eval_res["mean_kl"])
         if args.max_kl > 0 and mean_kl > args.max_kl:
             print(f"[KL-Gate:{tier}] mean_kl={mean_kl:.5f} > max_kl={args.max_kl:.5f} -> SKIPPING upload!", flush=True)

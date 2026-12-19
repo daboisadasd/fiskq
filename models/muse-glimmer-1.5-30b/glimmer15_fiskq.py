@@ -48,9 +48,10 @@ for p in (str(BASE_DIR), str(CODE_DIR), str(CODE_DIR / "fiskq" / "engine"), str(
 
 from fiskq import v11_upgrades as v11
 
-import colab_runtime as rt
-_GPU_PROFILE = rt.detect_gpu()
-print(f"[Glimmer1.5] GPU={_GPU_PROFILE.name} ({_GPU_PROFILE.sm_arch}, {_GPU_PROFILE.vram_gib:.1f} GiB)", flush=True)
+if torch.cuda.is_available():
+    _cap = torch.cuda.get_device_capability(0)
+    _vram = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
+    print(f"[Glimmer1.5] GPU={torch.cuda.get_device_name(0)} (sm_{_cap[0]}{_cap[1]}, {_vram:.1f} GiB)", flush=True)
 
 import gguf
 import build_qwen38_v3_sm120 as b3
