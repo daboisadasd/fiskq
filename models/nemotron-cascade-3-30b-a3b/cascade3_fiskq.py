@@ -40,6 +40,12 @@ from datasets import load_dataset
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoTokenizer
 
+_THIS_DIR = Path(__file__).resolve().parent
+_CODE_DIR = _THIS_DIR.parents[1] / "code"
+for _p in (str(_THIS_DIR), str(_CODE_DIR)):
+    if Path(_p).exists() and _p not in sys.path:
+        sys.path.insert(0, _p)
+
 from qk32_engine import (
     QK32,
     QK32_META,

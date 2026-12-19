@@ -13,7 +13,12 @@ from __future__ import annotations
 
 import os
 import struct
+import sys
 from pathlib import Path
+
+_CODE_DIR = Path(__file__).resolve().parents[2] / "code"
+if _CODE_DIR.exists() and str(_CODE_DIR) not in sys.path:
+    sys.path.insert(0, str(_CODE_DIR))
 
 import gguf
 import numpy as np
