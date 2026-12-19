@@ -266,17 +266,21 @@ def run_suite_for_tier(srv_bin: Path, tier: str, tasks: list[str], concurrency: 
             rows = []
 
             def solve_gpqa(p):
-                out = chat_complete(url, p["question"], max_tokens=min(max_tokens, 24576))
+                out = chat_complete(url, p["question"], max_tokens=max_tokens)
                 pred = extract_mc_letter(out["content"] or out["reasoning"])
                 ok = (pred == p["gold"])
                 return {**p, "pred": pred, "ok": ok, **out}
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
-                for res in ex.map(solve_gpqa, probs):
+                futs = [ex.submit(solve_gpqa, p) for p in probs]
+                truncs = 0
+                for fut in concurrent.futures.as_completed(futs):
+                    res = fut.result()
                     rows.append(res)
                     passed += int(res["ok"])
+                    truncs += int(res.get("finish_reason") == "length")
                     if len(rows) % 10 == 0 or len(rows) == len(probs):
-                        print(f"  [GPQA:{tier}] {len(rows)}/{len(probs)} | {passed}/{len(rows)} ({100*passed/len(rows):.1f}%)", flush=True)
+                        print(f"  [GPQA:{tier}] {len(rows)}/{len(probs)} | {passed}/{len(rows)} ({100*passed/len(rows):.1f}%) | trunc={truncs}", flush=True)
             results["gpqa_diamond"] = {"passed": passed, "total": len(probs), "pct": round(100.0 * passed / len(probs), 2), "min": round((time.time() - t0) / 60, 1), "rows": rows}
             print(f"[GPQA:{tier}] FINAL: {passed}/{len(probs)} ({results['gpqa_diamond']['pct']}%) in {results['gpqa_diamond']['min']}m", flush=True)
 
