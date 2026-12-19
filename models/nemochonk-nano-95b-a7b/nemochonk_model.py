@@ -93,10 +93,15 @@ def dequant_q8_0_gpu(raw_u8: torch.Tensor, shape_ne_rev: tuple[int, ...], out_dt
     n_blocks = cols // 32
     n_rows = raw_u8.numel() // (n_blocks * 34)
     blk = raw_u8.view(n_rows, n_blocks, 34)
-    d = blk[:, :, :2].contiguous().view(torch.float16).to(torch.float32)  # [n_rows, n_blocks, 1]
-    qs = blk[:, :, 2:].view(torch.int8).to(torch.float32)
-    out = (qs * d).view(*shape_ne_rev)
-    return out.to(out_dtype)
+    out = torch.empty((n_rows, cols), device=raw_u8.device, dtype=out_dtype)
+    row_chunk = 32768
+    for r0 in range(0, n_rows, row_chunk):
+        r1 = min(r0 + row_chunk, n_rows)
+        bc = blk[r0:r1]
+        d = bc[:, :, :2].contiguous().view(torch.float16).to(torch.float32)  # [chunk, n_blocks, 1]
+        qs = bc[:, :, 2:].view(torch.int8).to(torch.float32)
+        out[r0:r1].copy_((qs * d).view(r1 - r0, cols).to(out_dtype))
+    return out.view(*shape_ne_rev)
 
 
 @dataclass
@@ -230,6 +235,9 @@ class NemoChonkGGUF:
             qtype, rel_off = struct.unpack_from("<IQ", mm, off)
             off += 12
             shape_pt = tuple(reversed(ne))
+            # ggml-org GGUFs may pad all tensors to 4D with trailing 1s (leading 1s in PyTorch order)
+            while len(shape_pt) > 1 and shape_pt[0] == 1:
+                shape_pt = shape_pt[1:]
             raw_entries.append((name, shape_pt, qtype, rel_off))
 
         rem = off % alignment

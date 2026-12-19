@@ -473,7 +473,7 @@ def run_nemochonk_stage1(
 
                 blk_raw[f"blk.{il}.ffn_up_exps.weight"] = raw_up_all
                 blk_raw[f"blk.{il}.ffn_down_exps.weight"] = raw_dn_all
-                print(f"    [MoE L{il:02d}] 512 experts ({fmt_eu}/{fmt_ed}) in {time.time()-t_exp:.1f}s ({'dual-GPU' if remote_cli else 'local'})", flush=True)
+                print(f"    [MoE L{il:02d}] 512 experts ({fmt_eu}/{fmt_ed}) in {time.time()-t_exp:.1f}s (local)", flush=True)
 
                 # 3e. Quantize ffn_latent_up using exact routed output Hessian (post-ffn_routed_norm)!
                 # Compute routed_acc for both FP and Q cleanly chunked on GPU

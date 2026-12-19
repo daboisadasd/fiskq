@@ -258,7 +258,9 @@ def main():
     alloc_paths: dict[str, Path] = {}
     for t in pending:
         cfg = na.NEMOCHONK_TIERS[t]
-        alloc_paths[t] = na.solve_mckp_tier(sens_path, t, cfg["target_gb"], k_only=cfg["k_only"], out_dir=alloc_dir)
+        alloc_paths[t] = na.solve_mckp_tier(
+            sens_path, t, cfg["target_gb"], k_only=cfg["k_only"], out_dir=alloc_dir, gguf_path=mxfp4_gguf
+        )
 
     summary_path = out_dir / "nemochonk_colab_summary.json"
     summary: list[dict] = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else []
@@ -274,6 +276,9 @@ def main():
         uploader.upload_and_verify(alloc_p, remote_name=alloc_p.name)
 
     for t in pending:
+        if hf_uploader is not None and shutil.disk_usage("/content").free < 110e9:
+            print(f"[Disk] Free disk {shutil.disk_usage('/content').free/1e9:.1f} GB < 110 GB -> waiting for pending HF uploads to finish & reclaim space...", flush=True)
+            hf_uploader.wait_all()
         while shutil.disk_usage("/content").free < 75e9 and upload_futs:
             old_path, old_fut = upload_futs.pop(0)
             old_fut.result()
@@ -291,7 +296,6 @@ def main():
             gguf_path=mxfp4_gguf,
             cache_dir=cache_dir,
             out_dir=out_dir,
-            remote_addr=None,
             n_calib_seqs=args.n_calib_seqs,
         )
         ckpt_dir = out_dir / f"ckpt_{t}"
