@@ -21,6 +21,7 @@ import build_qwen38_v3_sm120 as b3
 import sm120_gguf_qwen4_formats as q4f
 bld.GGML_TYPE_SPEC[39] = (32, 17)  # GGML_TYPE_MXFP4 (untouched MTP blk.40 experts)
 b3.bld.GGML_TYPE_SPEC[39] = (32, 17)  # Same for AsyncGGUFWriter's imported bld module
+from fiskq import v11_upgrades as v11
 from nemochonk_model import (
     NemoChonkGGUF,
     forward_block,
@@ -239,17 +240,15 @@ def run_nemochonk_stage1(
         has_moe = ("ffn_up_exps.weight" in w_fp)
         has_ffn = ("ffn_norm.weight" in w_fp)
 
-        # --- Step 1: Mixer input projections (shared input Hessian on `cur`) ---
-        H_a = torch.zeros((D, D), device=dev, dtype=torch.float32)
-        H_afq = torch.zeros((D, D), device=dev, dtype=torch.float32)
+        # --- Step 1: Mixer input projections (Split-Half EB Hessian on `cur`) ---
+        half_seq = n_seq // 2
+        acc_a = v11.SplitHessianAccumulator(D, dev)
         for s0 in range(0, n_seq, bs):
             s1 = min(s0 + bs, n_seq)
-            cf = wide_read(S_fp[s0:s1].to(dev), w_fp["hc_attn_read.weight"], w_fp["attn_norm.weight"], gg.rms_eps).reshape(-1, D).float()
-            cq = wide_read(S_q[s0:s1].to(dev), w_q["hc_attn_read.weight"], w_q["attn_norm.weight"], gg.rms_eps).reshape(-1, D).float()
-            H_a.addmm_(cq.T, cq, alpha=1.0 / N_tok)
-            H_afq.addmm_(cf.T, cq, alpha=1.0 / N_tok)
-        Hr_a, Hd_a = _reg_hessian(H_a, 0.01)
-        Heff_a = (1.0 - gptaq_beta) * Hr_a + gptaq_beta * H_afq
+            cf = wide_read(S_fp[s0:s1].to(dev), w_fp["hc_attn_read.weight"], w_fp["attn_norm.weight"], gg.rms_eps).reshape(-1, D)
+            cq = wide_read(S_q[s0:s1].to(dev), w_q["hc_attn_read.weight"], w_q["attn_norm.weight"], gg.rms_eps).reshape(-1, D)
+            acc_a.update(cq, cf, is_second_half=(s0 >= half_seq))
+        Hr_a, Hd_a, Heff_a, _ = acc_a.finalize(gptaq_beta=gptaq_beta)
         in_projs = ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight") if is_gdp else ("attn_q.weight", "attn_k.weight", "attn_v.weight")
         for sfx in in_projs:
             gn = f"blk.{il}.{sfx}"
@@ -260,12 +259,11 @@ def run_nemochonk_stage1(
             raw, Wq = eng.quantize_cd_vp(fmt, W, Hr_a, Hd_a, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W, Heff_a))
             blk_raw[gn] = raw.cpu()
             w_q[sfx] = Wq.to(torch.bfloat16)
-        del H_a, H_afq, Hr_a, Hd_a, Heff_a
+        del acc_a, Hr_a, Hd_a, Heff_a
 
-        # --- Step 2: Mixer output projection (attn_output.weight) ---
+        # --- Step 2: Mixer output projection (Split-Half EB Hessian + Offline Channel Smoothing on GDP ssm_norm!) ---
         o_in = w_fp["attn_output.weight"].shape[1]
-        H_o = torch.zeros((o_in, o_in), device=dev, dtype=torch.float32)
-        H_ofq = torch.zeros((o_in, o_in), device=dev, dtype=torch.float32)
+        acc_o = v11.SplitHessianAccumulator(o_in, dev)
 
         # Helper to compute mixer pre-wo activation cleanly
         def mixer_pre_o(S_chunk, ww):
@@ -311,17 +309,24 @@ def run_nemochonk_stage1(
             s1 = min(s0 + bs, n_seq)
             af = mixer_pre_o(S_fp[s0:s1].to(dev), w_fp)
             aq = mixer_pre_o(S_q[s0:s1].to(dev), w_q)
-            H_o.addmm_(aq.T, aq, alpha=1.0 / N_tok)
-            H_ofq.addmm_(af.T, aq, alpha=1.0 / N_tok)
-        Hr_o, Hd_o = _reg_hessian(H_o, 0.01)
-        Heff_o = (1.0 - gptaq_beta) * Hr_o + gptaq_beta * H_ofq
+            acc_o.update(aq, af, is_second_half=(s0 >= half_seq))
+        if is_gdp and "ssm_norm.weight" in w_fp:
+            s_o, a_o, _ = v11.select_rmsnorm_smooth_scale(acc_o.act_var(), [w_fp["attn_output.weight"]])
+            if a_o > 0.0:
+                sn_new, [wo_sm] = v11.apply_smooth_to_weights_and_norm(w_fp["ssm_norm.weight"], s_o, [w_fp["attn_output.weight"]])
+                w_fp["ssm_norm.weight"] = sn_new; w_q["ssm_norm.weight"] = sn_new
+                w_fp["attn_output.weight"] = wo_sm
+                gn_sn = f"blk.{il}.ssm_norm.weight"
+                blk_raw[gn_sn] = v11.pack_unquantized_u8(sn_new, gg.tensors[gn_sn].qtype)
+                acc_o.apply_channel_scale(s_o)
+        Hr_o, Hd_o, Heff_o, _ = acc_o.finalize(gptaq_beta=gptaq_beta)
         gn_o = f"blk.{il}.attn_output.weight"
         fmt_o = alloc[gn_o]
         W_o = w_fp["attn_output.weight"].float()
         raw_o, Woq = eng.quantize_cd_vp(fmt_o, W_o, Hr_o, Hd_o, sweeps=_sweeps_for(fmt_o), HW_target=torch.matmul(W_o, Heff_o))
         blk_raw[gn_o] = raw_o.cpu()
         w_q["attn_output.weight"] = Woq.to(torch.bfloat16)
-        del H_o, H_ofq, Hr_o, Hd_o, Heff_o
+        del acc_o, Hr_o, Hd_o, Heff_o
 
         # Compute post-mixer streams S_mid_fp and S_mid_q (+ pre-mixer shortcut if MoE!)
         # Note: in nemochonk.cpp line 255: shortcut is read BEFORE mixer write!
@@ -337,17 +342,24 @@ def run_nemochonk_stage1(
                 S_mid_fp[s0:s1].copy_(wide_write(sf0, w_fp["hc_attn_mix.weight"], w_fp["hc_attn_write.weight"], yf).cpu())
                 S_mid_q[s0:s1].copy_(wide_write(sq0, w_q["hc_attn_mix.weight"], w_q["hc_attn_write.weight"], yq).cpu())
 
-            # FFN input Hessian (on S_mid)
-            H_f = torch.zeros((D, D), device=dev, dtype=torch.float32)
-            H_ffq = torch.zeros((D, D), device=dev, dtype=torch.float32)
+            # FFN input Split-Half EB Hessian + Offline Lossless Channel Smoothing on ffn_norm!
+            acc_f = v11.SplitHessianAccumulator(D, dev)
             for s0 in range(0, n_seq, bs):
                 s1 = min(s0 + bs, n_seq)
-                hf = wide_read(S_mid_fp[s0:s1].to(dev), w_fp["hc_ffn_read.weight"], w_fp["ffn_norm.weight"], gg.rms_eps).reshape(-1, D).float()
-                hq = wide_read(S_mid_q[s0:s1].to(dev), w_q["hc_ffn_read.weight"], w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D).float()
-                H_f.addmm_(hq.T, hq, alpha=1.0 / N_tok)
-                H_ffq.addmm_(hf.T, hq, alpha=1.0 / N_tok)
-            Hr_f, Hd_f = _reg_hessian(H_f, 0.01)
-            Heff_f = (1.0 - gptaq_beta) * Hr_f + gptaq_beta * H_ffq
+                hf = wide_read(S_mid_fp[s0:s1].to(dev), w_fp["hc_ffn_read.weight"], w_fp["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
+                hq = wide_read(S_mid_q[s0:s1].to(dev), w_q["hc_ffn_read.weight"], w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
+                acc_f.update(hq, hf, is_second_half=(s0 >= half_seq))
+            ffn_up_key = "ffn_up_shexp.weight" if has_moe else "ffn_up.weight"
+            s_f, a_f, _ = v11.select_rmsnorm_smooth_scale(acc_f.act_var(), [w_fp[ffn_up_key]])
+            if a_f > 0.0:
+                fn_new, [wfu_sm] = v11.apply_smooth_to_weights_and_norm(w_fp["ffn_norm.weight"], s_f, [w_fp[ffn_up_key]])
+                w_fp["ffn_norm.weight"] = fn_new; w_q["ffn_norm.weight"] = fn_new
+                w_fp[ffn_up_key] = wfu_sm
+                gn_fn = f"blk.{il}.ffn_norm.weight"
+                blk_raw[gn_fn] = v11.pack_unquantized_u8(fn_new, gg.tensors[gn_fn].qtype)
+                acc_f.apply_channel_scale(s_f)
+            Hr_f, Hd_f, Heff_f, _ = acc_f.finalize(gptaq_beta=gptaq_beta)
+            del acc_f
 
             if not has_moe:
                 # Dense FFN (blk.00, 01, 38, 39): 2-matrix softcap squared-relu!
@@ -398,21 +410,32 @@ def run_nemochonk_stage1(
                 blk_raw[gn_sd] = rsd.cpu(); w_q["ffn_down_shexp.weight"] = Wsdq.to(torch.bfloat16)
                 del H_sd, H_sdfq, Hr_sd, Hd_sd
 
-                # 3b. Latent down projection (input = shortcut read from pre-mixer S_fp/S_q!)
-                H_sc = torch.zeros((D, D), device=dev, dtype=torch.float32)
-                H_scfq = torch.zeros((D, D), device=dev, dtype=torch.float32)
+                # 3b. Latent down projection (Split-Half EB + Offline Channel Smoothing on ffn_pre_exp_norm!)
+                acc_sc = v11.SplitHessianAccumulator(D, dev)
                 for s0 in range(0, n_seq, bs):
                     s1 = min(s0 + bs, n_seq)
-                    rf = wide_read(S_fp[s0:s1].to(dev), w_fp["hc_moe_read.weight"], w_fp["ffn_pre_exp_norm.weight"], gg.rms_eps).reshape(-1, D).float()
-                    rq = wide_read(S_q[s0:s1].to(dev), w_q["hc_moe_read.weight"], w_q["ffn_pre_exp_norm.weight"], gg.rms_eps).reshape(-1, D).float()
-                    H_sc.addmm_(rq.T, rq, alpha=1.0 / N_tok)
-                    H_scfq.addmm_(rf.T, rq, alpha=1.0 / N_tok)
-                Hr_sc, Hd_sc = _reg_hessian(H_sc, 0.01)
+                    rf = wide_read(S_fp[s0:s1].to(dev), w_fp["hc_moe_read.weight"], w_fp["ffn_pre_exp_norm.weight"], gg.rms_eps).reshape(-1, D)
+                    rq = wide_read(S_q[s0:s1].to(dev), w_q["hc_moe_read.weight"], w_q["ffn_pre_exp_norm.weight"], gg.rms_eps).reshape(-1, D)
+                    acc_sc.update(rq, rf, is_second_half=(s0 >= half_seq))
+                s_sc, a_sc, _ = v11.select_rmsnorm_smooth_scale(acc_sc.act_var(), [w_fp["ffn_latent_down.weight"]])
+                if a_sc > 0.0:
+                    pen_new, [wld_sm, wgi_sm] = v11.apply_smooth_to_weights_and_norm(
+                        w_fp["ffn_pre_exp_norm.weight"], s_sc, [w_fp["ffn_latent_down.weight"], w_fp["ffn_gate_inp.weight"]]
+                    )
+                    w_fp["ffn_pre_exp_norm.weight"] = pen_new; w_q["ffn_pre_exp_norm.weight"] = pen_new
+                    w_fp["ffn_latent_down.weight"] = wld_sm
+                    w_fp["ffn_gate_inp.weight"] = wgi_sm; w_q["ffn_gate_inp.weight"] = wgi_sm
+                    gn_pen = f"blk.{il}.ffn_pre_exp_norm.weight"
+                    gn_gi = f"blk.{il}.ffn_gate_inp.weight"
+                    blk_raw[gn_pen] = v11.pack_unquantized_u8(pen_new, gg.tensors[gn_pen].qtype)
+                    blk_raw[gn_gi] = v11.pack_unquantized_u8(wgi_sm, gg.tensors[gn_gi].qtype)
+                    acc_sc.apply_channel_scale(s_sc)
+                Hr_sc, Hd_sc, Heff_sc, _ = acc_sc.finalize(gptaq_beta=gptaq_beta)
                 gn_ld = f"blk.{il}.ffn_latent_down.weight"; fmt_ld = alloc[gn_ld]
                 Wld = w_fp["ffn_latent_down.weight"].float()
-                rld, Wldq = eng.quantize_cd_vp(fmt_ld, Wld, Hr_sc, Hd_sc, sweeps=_sweeps_for(fmt_ld), HW_target=torch.matmul(Wld, (1.0 - gptaq_beta) * Hr_sc + gptaq_beta * H_scfq))
+                rld, Wldq = eng.quantize_cd_vp(fmt_ld, Wld, Hr_sc, Hd_sc, sweeps=_sweeps_for(fmt_ld), HW_target=torch.matmul(Wld, Heff_sc))
                 blk_raw[gn_ld] = rld.cpu(); w_q["ffn_latent_down.weight"] = Wldq.to(torch.bfloat16)
-                del H_sc, H_scfq, Hr_sc, Hd_sc
+                del acc_sc, Hr_sc, Hd_sc, Heff_sc
 
                 # 3c. Gather latent inputs (768-dim: only 390 MB CPU!) & routing for all 512 experts
                 lat = gg.moe_latent
@@ -535,7 +558,7 @@ def run_nemochonk_stage1(
                     yq = run_dense_ffn(wide_read(smq, w_q["hc_ffn_read.weight"], w_q["ffn_norm.weight"], gg.rms_eps), w_q, gg.relu_clamp)
                     S_fp[s0:s1].copy_(wide_write(smf, w_fp["hc_ffn_mix.weight"], w_fp["hc_ffn_write.weight"], yf).cpu())
                     S_q[s0:s1].copy_(wide_write(smq, w_q["hc_ffn_mix.weight"], w_q["hc_ffn_write.weight"], yq).cpu())
-            del S_mid_fp, S_mid_q, H_f, H_ffq, Hr_f, Hd_f, Heff_f
+            del S_mid_fp, S_mid_q, Hr_f, Hd_f, Heff_f
         else:
             # Mixer-only block (blk.02, 06, 11, 16, 21, 26, 31, 35)
             for s0 in range(0, n_seq, bs):

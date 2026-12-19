@@ -32,6 +32,7 @@ from nemochonk_model import (
     wide_read,
 )
 from nemochonk_tokenizer import NemoChonkTokenizer
+from fiskq import v11_upgrades as v11
 
 DEFAULT_GGUF = Path(os.environ.get("NEMOCHONK_MXFP4_GGUF", "/content/prep_nemochonk/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"))
 DEFAULT_MODEL_DIR = Path(os.environ.get("NEMOCHONK_MODEL_DIR", "/content/prep_nemochonk"))
@@ -184,13 +185,15 @@ def _project_topk(
     out_w_gpu: torch.Tensor,
     k: int = 64,
     chunk_tokens: int = 2048,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact FP32 top-k logprobs (F07 fix) over 262,144 vocab."""
+    with_tail16: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Exact FP32 top-k logprobs (F07 fix) + optional 16-bucket tail over 262,144 vocab."""
     B, T, D = h_pre_lm_cpu.shape
     N = B * T
     h_flat = h_pre_lm_cpu.reshape(N, D)
     top_idx = torch.empty((N, k), dtype=torch.int32)
     top_lp = torch.empty((N, k), dtype=torch.float32)
+    tail16 = torch.empty((N, v11.TAIL_BUCKETS), dtype=torch.float16) if (with_tail16 and out_w_gpu.shape[0] % v11.TAIL_BUCKETS == 0) else None
     out_w_f = out_w_gpu.float()
     for s0 in range(0, N, chunk_tokens):
         s1 = min(s0 + chunk_tokens, N)
@@ -200,7 +203,12 @@ def _project_topk(
         vals, idx = torch.topk(lp, k=k, dim=-1)
         top_idx[s0:s1] = idx.to(torch.int32).cpu()
         top_lp[s0:s1] = vals.cpu()
-    return top_idx.view(B, T, k), top_lp.view(B, T, k)
+        if tail16 is not None:
+            tb = v11.compute_tail16(lp, idx)
+            if tb is not None:
+                tail16[s0:s1] = tb.to(torch.float16).cpu()
+    t16_out = tail16.view(B, T, v11.TAIL_BUCKETS) if tail16 is not None else None
+    return top_idx.view(B, T, k), top_lp.view(B, T, k), t16_out
 
 
 @torch.no_grad()
@@ -326,24 +334,24 @@ def build_all_teacher_caches(
     out_norm = gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32)
     out_w = gg.load_tensor("output.weight", device=dev, dtype=torch.bfloat16)
 
-    def finalize(st_cpu: torch.Tensor, bs: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def finalize(st_cpu: torch.Tensor, bs: int, with_tail16: bool = False):
         B, T, _, D = st_cpu.shape
         h_cpu = torch.empty((B, T, D), dtype=torch.bfloat16)
         for s0 in range(0, B, bs):
             s1 = min(s0 + bs, B)
             sg = st_cpu[s0:s1].to(device=dev)
             h_cpu[s0:s1].copy_(wide_read(sg, hc_head, out_norm, gg.rms_eps).cpu())
-        top_idx, top_lp = _project_topk(h_cpu, out_w, k=topk)
-        return h_cpu, top_idx, top_lp
+        top_idx, top_lp, t16 = _project_topk(h_cpu, out_w, k=topk, with_tail16=with_tail16)
+        return h_cpu, top_idx, top_lp, t16
 
-    print("[Teacher] Projecting LM head (262k vocab FP32) & saving F07 caches...")
-    h_512, idx_512, lp_512 = finalize(st_512, bs=16)
+    print("[Teacher] Projecting LM head (262k vocab FP32 + V11+ tail16) & saving F07 caches...")
+    h_512, idx_512, lp_512, t16_512 = finalize(st_512, bs=16, with_tail16=True)
     del st_512
-    h_lc, idx_lc, lp_lc = finalize(st_lc, bs=4)
+    h_lc, idx_lc, lp_lc, _ = finalize(st_lc, bs=4, with_tail16=False)
     del st_lc
-    h_ctr, idx_ctr, lp_ctr = finalize(st_ctr, bs=8)
+    h_ctr, idx_ctr, lp_ctr, t16_ctr = finalize(st_ctr, bs=8, with_tail16=True)
     del st_ctr
-    h_cva, idx_cva, lp_cva = finalize(st_cva, bs=8)
+    h_cva, idx_cva, lp_cva, _ = finalize(st_cva, bs=8, with_tail16=False)
     del st_cva, out_w, hc_head, out_norm
     gg.close()
 
@@ -390,6 +398,11 @@ def build_all_teacher_caches(
             "h_pre_lm": h_ctr, "top_idx": idx_ctr, "top_lp": lp_ctr,
         },
     }
+    if t16_512 is not None:
+        train_payload["fineweb"]["tail16"] = t16_512[0:48]
+        train_payload["code_math"]["tail16"] = t16_512[48:80]
+    if t16_ctr is not None:
+        train_payload["chat"]["tail16"] = t16_ctr
     torch.save(train_payload, train_path)
     print(f"[Teacher] ALL NemoChonk F07 FP32 caches + F03 640x512 calib ready in {(time.time()-t_start)/60:.2f} min!")
     return {"calib": calib_path, "val": val_path, "train": train_path}
