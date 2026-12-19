@@ -28,12 +28,14 @@ import time
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
+CODE_DIR = BASE_DIR.parent.parent / "code"
+ENGINE_DIR = CODE_DIR / "fiskq" / "engine"
 LLAMA_DIR = Path("/content/llama.cpp")
-for p in (str(BASE_DIR), str(BASE_DIR / "engine"), str(LLAMA_DIR / "gguf-py")):
-    if p not in sys.path:
+for p in (str(BASE_DIR), str(CODE_DIR), str(ENGINE_DIR), str(BASE_DIR / "engine"), str(LLAMA_DIR / "gguf-py")):
+    if Path(p).exists() and p not in sys.path:
         sys.path.insert(0, p)
 
-DEFAULT_TIERS = ["IQ3_S", "Q3_K", "IQ2_S", "IQ2_XXS"]
+DEFAULT_TIERS = ["Q4_K_XL", "IQ4_XS", "IQ3_S", "Q3_K", "IQ3_XXS", "IQ2_S", "IQ2_XXS"]
 DRIVE_FOLDER_PATH = "Models/NemoChonk-Nano-95B-A7B-Colab"
 
 
@@ -130,11 +132,14 @@ class DriveUploader:
         return resp
 
 
-def ensure_prereqs(prep_dir: Path, cleanup_muse: bool = False):
-    if cleanup_muse:
-        for p in (Path("/content/prep_glimmer15"), Path("/content/out_glimmer15")):
+def ensure_prereqs(prep_dir: Path, cleanup_prev: bool = False):
+    if cleanup_prev:
+        for p in (
+            Path("/content/prep_glimmer15"), Path("/content/out_glimmer15"), Path("/content/hf_glimmer15"),
+            Path("/content/prep_cascade3"), Path("/content/out_cascade3"), Path("/content/hf_cascade3"),
+        ):
             if p.exists():
-                print(f"[Cleanup] Removing old Muse workspace {p} to free Colab disk...", flush=True)
+                print(f"[Cleanup] Removing old workspace {p} to free Colab disk...", flush=True)
                 shutil.rmtree(p, ignore_errors=True)
 
     if not LLAMA_DIR.exists():
@@ -143,34 +148,33 @@ def ensure_prereqs(prep_dir: Path, cleanup_muse: bool = False):
     else:
         print(f"[Prep] Reusing existing llama.cpp at {LLAMA_DIR}", flush=True)
 
-    # Ensure tiktoken is installed (needed by Mistral Tekken v15 tokenizer)
     try:
         import tiktoken  # noqa: F401
     except ImportError:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", "tiktoken"], check=True)
 
     prep_dir.mkdir(parents=True, exist_ok=True)
-    from huggingface_hub import hf_hub_download
+    from fiskq.hf_factory import aria2_download_hf
 
     mxfp4_path = prep_dir / "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"
     if not mxfp4_path.exists():
-        print("[Prep] Downloading ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF -> MXFP4 (~59.9 GB)...", flush=True)
-        dl = hf_hub_download(
-            repo_id="ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
-            filename="NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
-            local_dir=str(prep_dir),
+        print("[Prep] Downloading ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF -> MXFP4 (~59.9 GB) via aria2c...", flush=True)
+        aria2_download_hf(
+            "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+            prep_dir,
+            filenames=["NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"],
         )
-        assert Path(dl).exists()
+        assert mxfp4_path.exists()
     else:
         print(f"[Prep] Reusing existing {mxfp4_path} ({mxfp4_path.stat().st_size/1e9:.2f} GB)", flush=True)
 
     tekken_path = prep_dir / "tekken.json"
     if not tekken_path.exists():
         print("[Prep] Downloading mistralai/NemoChonk-Nano-95B-A7B-Preview tekken.json...", flush=True)
-        hf_hub_download(
-            repo_id="mistralai/NemoChonk-Nano-95B-A7B-Preview",
-            filename="tekken.json",
-            local_dir=str(prep_dir),
+        aria2_download_hf(
+            "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            prep_dir,
+            filenames=["tekken.json"],
         )
 
     return mxfp4_path, prep_dir
@@ -181,7 +185,12 @@ def main():
     ap.add_argument("--tiers", nargs="+", default=DEFAULT_TIERS)
     ap.add_argument("--steps", type=int, default=30, help="Stage 2 steps (default 30)")
     ap.add_argument("--n-calib-seqs", type=int, default=512)
-    ap.add_argument("--cleanup-muse", action="store_true", help="Remove /content/prep_glimmer15 to free 56 GB disk")
+    ap.add_argument("--cleanup-muse", "--cleanup-prev", dest="cleanup_prev", action="store_true", help="Remove old Cascade/Muse workspaces to free Colab disk")
+    ap.add_argument("--hf-repo", type=str, default=None, help="Direct Hugging Face target repo (e.g. 0xref/NemoChonk-Nano-95B-A7B-Preview-FiskQ-GGUF)")
+    ap.add_argument("--public", action="store_true", help="Create HF repo as public (default: private)")
+    ap.add_argument("--max-kl", type=float, default=0.14, help="Auto KL gate: skip HF upload if mean_kl exceeds this (0 to disable)")
+    ap.add_argument("--stop-on-cliff", action="store_true", help="Stop walking down tiers once a tier exceeds --max-kl")
+    ap.add_argument("--keep-local", action="store_true", help="Keep local finished GGUF after upload")
     ap.add_argument("--no-drive", action="store_true")
     args = ap.parse_args()
 
@@ -198,26 +207,37 @@ def main():
     os.environ["NEMOCHONK_ALLOC_DIR"] = str(alloc_dir)
     os.environ["NEMOCHONK_OUT_DIR"] = str(out_dir)
 
-    mxfp4_gguf, model_dir = ensure_prereqs(prep_dir, cleanup_muse=args.cleanup_muse)
+    mxfp4_gguf, model_dir = ensure_prereqs(prep_dir, cleanup_prev=args.cleanup_prev)
 
     import torch
     props = torch.cuda.get_device_properties(0)
     print(f"[NemoChonk] GPU={props.name} (sm_{props.major}{props.minor}, {props.total_memory/1024**3:.1f} GiB)", flush=True)
 
-    uploader = None if args.no_drive else DriveUploader(DRIVE_FOLDER_PATH)
+    hf_uploader = None
+    if args.hf_repo:
+        from fiskq.hf_factory import DirectHFUploader
+        hf_uploader = DirectHFUploader(args.hf_repo, private=(not args.public))
+
+    use_drive = (not args.no_drive) and (hf_uploader is None)
+    uploader = DriveUploader(DRIVE_FOLDER_PATH) if use_drive else None
     done_tiers: set[str] = set()
-    if uploader is not None:
+    if hf_uploader is not None:
+        hf_files = hf_uploader.list_files()
+        for t in args.tiers:
+            if f"NemoChonk-Nano-95B-A7B-FiskQ-{t}.gguf" in hf_files:
+                done_tiers.add(t)
+        print(f"[HF] Already uploaded tiers: {sorted(done_tiers)}", flush=True)
+    elif uploader is not None:
         files = uploader.list_files()
         for t in args.tiers:
-            fname = f"NemoChonk-Nano-95B-A7B-FiskQ-{t}.gguf"
-            if fname in files:
+            if f"NemoChonk-Nano-95B-A7B-FiskQ-{t}.gguf" in files:
                 done_tiers.add(t)
         print(f"[Drive] Connected to MyDrive/{DRIVE_FOLDER_PATH} (id={uploader.folder_id}) | done_tiers={sorted(done_tiers)}", flush=True)
 
     pending = [t for t in args.tiers if t not in done_tiers]
     print(f"[Sweep] Pending tiers (descending): {pending}", flush=True)
     if not pending:
-        print("[Sweep] All requested NemoChonk tiers are already verified on Google Drive!", flush=True)
+        print("[Sweep] All requested NemoChonk tiers are already uploaded!", flush=True)
         return
 
     import nemochonk_teacher as nt
@@ -243,7 +263,6 @@ def main():
     summary_path = out_dir / "nemochonk_colab_summary.json"
     summary: list[dict] = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else []
 
-    # Background Drive upload thread so GPU never idles waiting on Drive uploads!
     upload_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     upload_futs: list[tuple[Path, concurrent.futures.Future]] = []
 
@@ -254,18 +273,16 @@ def main():
         uploader.upload_and_verify(sum_snap, remote_name="nemochonk_colab_summary.json")
         uploader.upload_and_verify(alloc_p, remote_name=alloc_p.name)
 
-    # 3. Sweep each tier: Stage 1 -> Eval -> Cleanup ckpt -> Stage 2 (GPU-resident!) -> Eval -> Auto-pick best -> Bg Drive
     for t in pending:
-        # Smart disk guard: keep local winners for benchmarking, only evict finished & uploaded ones if free disk < 75 GB
         while shutil.disk_usage("/content").free < 75e9 and upload_futs:
             old_path, old_fut = upload_futs.pop(0)
             old_fut.result()
             if old_path.exists():
                 old_path.unlink()
-                print(f"[Cleanup] Freed disk before tier {t} (verified on Drive): {old_path.name}", flush=True)
+                print(f"[Cleanup] Freed disk before tier {t}: {old_path.name}", flush=True)
 
         print("\n" + "=" * 78, flush=True)
-        print(f"[Sweep:NemoChonk] Building tier={t} (Stage 1 -> Stage 2 -> 5-Domain KL -> Bg Drive)", flush=True)
+        print(f"[Sweep:NemoChonk] Building tier={t} (Stage 1 -> Stage 2 -> 5-Domain KL -> {'Direct HF' if hf_uploader else 'Bg Drive'})", flush=True)
         print("=" * 78, flush=True)
 
         s1_gguf = ns1.run_nemochonk_stage1(
@@ -277,7 +294,6 @@ def main():
             remote_addr=None,
             n_calib_seqs=args.n_calib_seqs,
         )
-        # Reclaim ~30-45 GB checkpoint directory immediately after S1 assembly!
         ckpt_dir = out_dir / f"ckpt_{t}"
         if ckpt_dir.exists():
             shutil.rmtree(ckpt_dir, ignore_errors=True)
@@ -287,19 +303,21 @@ def main():
         torch.cuda.empty_cache()
         ev_s1 = ne.evaluate_nemochonk_gguf(s1_gguf, cache_dir=cache_dir)
 
-        gc.collect()
-        torch.cuda.empty_cache()
-        s2_gguf = ns2.run_nemochonk_stage2(s1_gguf, steps=args.steps, cache_dir=cache_dir)
-        gc.collect()
-        torch.cuda.empty_cache()
-        ev_s2 = ne.evaluate_nemochonk_gguf(s2_gguf, cache_dir=cache_dir)
+        if args.steps > 0:
+            gc.collect()
+            torch.cuda.empty_cache()
+            s2_gguf = ns2.run_nemochonk_stage2(s1_gguf, steps=args.steps, cache_dir=cache_dir)
+            gc.collect()
+            torch.cuda.empty_cache()
+            ev_s2 = ne.evaluate_nemochonk_gguf(s2_gguf, cache_dir=cache_dir)
+        else:
+            s2_gguf, ev_s2 = s1_gguf, ev_s1
 
         final_name = f"NemoChonk-Nano-95B-A7B-FiskQ-{t}.gguf"
         final_local = out_dir / final_name
 
-        # Auto-pick strictly lower Mean KL (prevents any Stage 2 regression!)
         if ev_s2["mean_kl"] <= ev_s1["mean_kl"]:
-            winner_ev, winner_stage = ev_s2, "S2"
+            winner_ev, winner_stage = ev_s2, ("S2" if args.steps > 0 else "S1")
             if s1_gguf.exists() and s1_gguf != final_local:
                 s1_gguf.unlink()
             if s2_gguf != final_local:
@@ -323,9 +341,30 @@ def main():
         summary.append(rec)
         summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
+        mean_kl = float(winner_ev["mean_kl"])
+        if args.max_kl > 0 and mean_kl > args.max_kl:
+            print(f"[KL-Gate:{t}] mean_kl={mean_kl:.5f} > max_kl={args.max_kl:.5f} -> SKIPPING upload!", flush=True)
+            if not args.keep_local and final_local.exists():
+                final_local.unlink()
+            if args.stop_on_cliff:
+                print(f"[KL-Gate:{t}] --stop-on-cliff active -> stopping descending sweep!", flush=True)
+                break
+            continue
+
         free_gb = shutil.disk_usage("/content").free / 1e9
-        print(f"[Sweep:{t}] Kept locally at {final_local} (Colab free disk: {free_gb:.1f} GB) | queued background Drive upload!", flush=True)
-        if uploader is not None:
+        if hf_uploader is not None:
+            print(f"[Sweep:{t}] Queuing direct HF upload -> {args.hf_repo} (mean_kl={mean_kl:.5f}, free_disk={free_gb:.1f} GB)", flush=True)
+            hf_uploader.submit_tier(
+                final_local,
+                tier=t,
+                eval_dict=winner_ev,
+                alloc_path=alloc_paths[t],
+                remote_name=final_name,
+                delete_after=(not args.keep_local),
+                extra_meta={"selected_stage": winner_stage},
+            )
+        elif uploader is not None:
+            print(f"[Sweep:{t}] Kept locally at {final_local} (Colab free disk: {free_gb:.1f} GB) | queued background Drive upload!", flush=True)
             sum_snap = out_dir / f"nemochonk_colab_summary_{t}.json"
             shutil.copy2(summary_path, sum_snap)
             upload_futs.append((final_local, upload_exec.submit(_bg_upload, final_local, final_name, sum_snap, alloc_paths[t])))
@@ -333,12 +372,14 @@ def main():
         gc.collect()
         torch.cuda.empty_cache()
 
+    if hf_uploader is not None:
+        hf_uploader.wait_all()
     if upload_futs:
         print(f"\n[Drive] Waiting for {len(upload_futs)} background Drive upload(s) to finish verifying...", flush=True)
         for _, fut in upload_futs:
             fut.result()
     upload_exec.shutdown(wait=True)
-    print("\n[Sweep:NemoChonk] ALL TIERS COMPLETE & VERIFIED ON GOOGLE DRIVE!", flush=True)
+    print("\n[Sweep:NemoChonk] ALL TIERS COMPLETE!", flush=True)
 
 
 if __name__ == "__main__":

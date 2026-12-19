@@ -66,12 +66,15 @@ NONEXP_IQ_FORMATS = ["IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 NONEXP_K_FORMATS = ["Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 
 # Default NemoChonk-Nano-95B-A7B target tiers (total GGUF size in GB, including 40 trunk + MTP blk.40)
+# Note: Native source checkpoint is 59.9 GB MXFP4 (~4.25 bpw MoE), so Q4_K_XL (54 GB) is top of the compressed ladder!
 NEMOCHONK_TIERS = {
-    "IQ2_XXS": {"target_gb": 27.50, "k_only": False, "desc": "Fits 32 GB RTX 5090 with massive context"},
-    "IQ2_S":   {"target_gb": 31.50, "k_only": False, "desc": "Fits 32 GB GPU / 36 GB unified memory"},
-    "IQ3_XXS": {"target_gb": 37.00, "k_only": False, "desc": "Matches ggml-org IQ2_M (37.04 GB) head-to-head"},
-    "IQ3_S":   {"target_gb": 43.00, "k_only": False, "desc": "High-accuracy 3.5 bpw tier"},
+    "Q4_K_XL": {"target_gb": 54.00, "k_only": True,  "desc": "Ultra-lossless sub-MXFP4 (Q8_0/Q6_K dense + Q4_K/Q5_K MoE)"},
+    "IQ4_XS":  {"target_gb": 49.50, "k_only": False, "desc": "Near-lossless 4.15 bpw (fits 64 GB Mac / dual-24 GB)"},
+    "IQ3_S":   {"target_gb": 43.00, "k_only": False, "desc": "High-accuracy 3.5 bpw tier (fits 48 GB GPU)"},
     "Q3_K":    {"target_gb": 42.50, "k_only": True,  "desc": "Pure K-quant fast CPU/Metal tier"},
+    "IQ3_XXS": {"target_gb": 37.00, "k_only": False, "desc": "Matches ggml-org IQ2_M (37.04 GB) head-to-head"},
+    "IQ2_S":   {"target_gb": 31.50, "k_only": False, "desc": "Fits 32 GB RTX 5090 / 36 GB unified memory"},
+    "IQ2_XXS": {"target_gb": 27.50, "k_only": False, "desc": "Fits 32 GB RTX 5090 with massive context"},
 }
 
 # Tensors we quantize per block (all have in_dim % 256 == 0)

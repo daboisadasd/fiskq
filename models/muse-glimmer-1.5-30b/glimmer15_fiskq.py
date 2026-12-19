@@ -56,11 +56,13 @@ import sm120_gguf_qwen4_formats as q4f
 torch.set_float32_matmul_precision("high")
 QK_K = 256
 
-# Target tiers for Muse-Glimmer-1.5-30B (~27.7B text trunk = 55.4 GB BF16), descending from IQ4
+# Target tiers for Muse-Glimmer-1.5-30B (~27.7B text trunk = 55.4 GB BF16), descending from Q5_K_XL
 GLIMMER15_TIERS = {
-    "Q4_K":    {"target_gb": 15.65, "k_only": True},   # Pure K-quant matching Meta INT4-Q4_K (15.69 GB)
-    "IQ4_XS":  {"target_gb": 14.90, "k_only": False},  # 4.30 bpw IQ4 sweet spot
-    "IQ3_S":   {"target_gb": 12.60, "k_only": False},  # 3.63 bpw (fits 16 GB GPU + KV cache)
+    "Q5_K_XL": {"target_gb": 20.80, "k_only": True},   # Ultra-lossless ~6.0 bpw (Q8_0/Q6_K/Q5_K, fits 24 GB GPU)
+    "Q5_K_M":  {"target_gb": 18.60, "k_only": True},   # Near-lossless ~5.35 bpw (Q6_K/Q5_K/Q4_K, fits 24 GB GPU)
+    "Q4_K":    {"target_gb": 15.65, "k_only": True},   # Pure K-quant matching Meta INT4-Q4_K (15.69 GB, fits 16 GB GPU!)
+    "IQ4_XS":  {"target_gb": 14.90, "k_only": False},  # 4.30 bpw IQ4 sweet spot (fits 16 GB GPU w/ extra KV headroom)
+    "IQ3_S":   {"target_gb": 12.60, "k_only": False},  # 3.63 bpw
     "IQ3_XXS": {"target_gb": 11.20, "k_only": False},  # 3.23 bpw (fits 12 GB GPU)
     "IQ2_S":   {"target_gb": 9.50,  "k_only": False},  # 2.74 bpw (ultra-compact)
 }

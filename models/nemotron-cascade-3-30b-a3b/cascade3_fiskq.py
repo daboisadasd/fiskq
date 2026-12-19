@@ -61,9 +61,11 @@ torch.set_float32_matmul_precision("high")
 
 # Target tiers for Nemotron-Labs-Cascade-3-30B-A3B (31.58B params, ~63.2 GB BF16)
 CASCADE3_TIERS = {
-    "Q4_NL": {"target_gb": 18.50, "allow_mxfp4": False, "desc": "Lossless 4.7 bpw (IQ4_NL + Q5_0 hot MoE + Q8_0 Mamba/Attn/Embd)"},
-    "Q4_S":  {"target_gb": 17.20, "allow_mxfp4": True,  "desc": "Compact 4.35 bpw (MXFP4 + IQ4_NL Fisher MoE + Q5_0/Q8_0 Mamba/Attn)"},
-    "Q5_0":  {"target_gb": 21.90, "allow_mxfp4": False, "desc": "Ultra-lossless 5.55 bpw (Q5_0 MoE + Q8_0 Mamba/Attn/Embd)"},
+    "Q5_0_XL": {"target_gb": 24.50, "allow_mxfp4": False, "desc": "Max-fidelity 6.2 bpw (Q8_0 Mamba/Attn/Embd/LM + hot MoE, Q5_0 MoE)"},
+    "Q5_0":    {"target_gb": 21.90, "allow_mxfp4": False, "desc": "Ultra-lossless 5.55 bpw (Q5_0 MoE + Q8_0 Mamba/Attn/Embd/LM, fits 24 GB)"},
+    "Q4_NL":   {"target_gb": 18.60, "allow_mxfp4": False, "desc": "Near-lossless 4.71 bpw (IQ4_NL MoE + Q8_0 Embd/LM/hot Mamba/Attn)"},
+    "Q4_S":    {"target_gb": 17.20, "allow_mxfp4": True,  "desc": "Compact 4.35 bpw (MXFP4 + IQ4_NL Fisher MoE + Q5_0/Q8_0 Mamba/Attn)"},
+    "MXFP4_M": {"target_gb": 15.60, "allow_mxfp4": True,  "desc": "16 GB GPU fit 3.95 bpw (MXFP4 MoE + Q5_0/Q8_0 Mamba/Attn/Embd)"},
 }
 
 # Approximate normalized distortion rates per format (refined empirically per tensor by exact Fisher * ||W - W_q||^2)
@@ -707,7 +709,11 @@ def profile_and_solve(bf16_gguf: Path, cache_dir: Path, alloc_dir: Path, tiers: 
         min_u = 0
         for n in names:
             ti = tbl["tensors"][n]
-            fmts = exp_fmts if ti["is_expert"] else nonexp_fmts
+            if n == "output.weight" and not allow_mxfp4:
+                # Pin 131k-vocab LM head to Q8_0 (+132 MB over Q5_0) to protect long-chain reasoning logits!
+                fmts = ["Q8_0"]
+            else:
+                fmts = exp_fmts if ti["is_expert"] else nonexp_fmts
             opts = [(f, ti["nbytes"][f], (ti["nbytes"][f] + unit - 1) // unit, ti["dkl"][f]) for f in fmts]
             min_u += min(o[2] for o in opts)
             items.append((n, opts))
@@ -1057,7 +1063,8 @@ def run_stage2(s1_gguf: Path, cache_dir: Path, steps: int = 30, lr_scale: float 
 
     lm_e = gg.tensors["output.weight"]
     lm_fmt = id_to_fmt.get(lm_e.qtype)
-    lm_s = nn.Parameter(torch.ones((lm_e.shape_pt[0], lm_e.shape_pt[1] // QK32), device=dev, dtype=torch.float32)) if (lm_fmt and QK32_META[lm_fmt]["has_fp16_d"]) else None
+    # Per-row scale ([V, 1]) instead of per-32-block ([V, D//32]): 84x fewer params -> zero overfitting on 40K tokens!
+    lm_s = nn.Parameter(torch.ones((lm_e.shape_pt[0], 1), device=dev, dtype=torch.float32)) if (lm_fmt and QK32_META[lm_fmt]["has_fp16_d"]) else None
     if lm_s is not None:
         scale_params.append(lm_s)
 
@@ -1080,7 +1087,8 @@ def run_stage2(s1_gguf: Path, cache_dir: Path, steps: int = 30, lr_scale: float 
                 lm["down_fmt"] = fmt
                 exp_params.append(p)
             elif sub in QUANT_NONEXP_SFX and fmt and QK32_META[fmt]["has_fp16_d"]:
-                p = nn.Parameter(torch.ones((*e.shape_pt[:-1], e.shape_pt[-1] // QK32), device=dev, dtype=torch.float32))
+                # Per-row output channel scale (folds 1-to-1 into stock GGUF per-32-block FP16 d scales!)
+                p = nn.Parameter(torch.ones((*e.shape_pt[:-1], 1), device=dev, dtype=torch.float32))
                 lm["scales"][sub] = (p, fmt, e.shape_pt)
                 scale_params.append(p)
         layer_meta.append(lm)
@@ -1119,8 +1127,8 @@ def run_stage2(s1_gguf: Path, cache_dir: Path, steps: int = 30, lr_scale: float 
                     p_s, fmt, sh = lm["scales"][sub]
                     with torch.no_grad():
                         w0 = unpack_qk32(fmt, gpu_raw[tname], sh, torch.bfloat16)
-                    s = p_s.clamp(0.5, 2.0).to(torch.bfloat16).unsqueeze(-1)
-                    w[sub] = (w0.view(*sh[:-1], -1, QK32) * s).view(*sh)
+                    s = p_s.clamp(0.5, 2.0).to(torch.bfloat16)
+                    w[sub] = w0 * s
                 elif tname in gpu_raw:
                     with torch.no_grad():
                         w[sub] = unpack_qk32(id_to_fmt[e.qtype], gpu_raw[tname], e.shape_pt, torch.bfloat16)
@@ -1155,7 +1163,7 @@ def run_stage2(s1_gguf: Path, cache_dir: Path, steps: int = 30, lr_scale: float 
             h = rms_norm(x, out_norm_p, gg.rms_eps).reshape(-1, gg.d_model)
             with torch.no_grad():
                 lm_w0 = unpack_qk32(lm_fmt, gpu_raw["output.weight"], lm_e.shape_pt, torch.bfloat16) if lm_fmt else gpu_f32["output.weight"].to(torch.bfloat16)
-            lm_w = (lm_w0.view(lm_e.shape_pt[0], -1, QK32) * lm_s.clamp(0.5, 2.0).to(torch.bfloat16).unsqueeze(-1)).view(*lm_e.shape_pt) if lm_s is not None else lm_w0
+            lm_w = (lm_w0 * lm_s.clamp(0.5, 2.0).to(torch.bfloat16)) if lm_s is not None else lm_w0
 
             ti_f = all_ti[idx].reshape(-1, 64).to(dev, dtype=torch.long)
             tlp_f = all_tlp[idx].reshape(-1, 64).to(dev, dtype=torch.float32)
@@ -1210,14 +1218,16 @@ def run_stage2(s1_gguf: Path, cache_dir: Path, steps: int = 30, lr_scale: float 
 
         write_at("output_norm.weight", pack_cont(out_norm_p, gg.tensors["output_norm.weight"].qtype))
         if lm_s is not None:
-            folded = fold_scales_qk32(gpu_raw["output.weight"].cpu(), lm_fmt, lm_s.detach().clamp(0.5, 2.0).cpu())
+            lm_sb = lm_s.detach().clamp(0.5, 2.0).cpu().expand(lm_e.shape_pt[0], lm_e.shape_pt[1] // QK32)
+            folded = fold_scales_qk32(gpu_raw["output.weight"].cpu(), lm_fmt, lm_sb)
             write_at("output.weight", folded.numpy().tobytes())
         for il, lm in enumerate(layer_meta):
             pfx = f"blk.{il}."
             for sub, p in lm["norms"].items():
                 write_at(pfx + sub, pack_cont(p, gg.tensors[pfx + sub].qtype))
-            for sub, (p_s, fmt, _sh) in lm["scales"].items():
-                folded = fold_scales_qk32(gpu_raw[pfx + sub].cpu(), fmt, p_s.detach().clamp(0.5, 2.0).cpu())
+            for sub, (p_s, fmt, sh) in lm["scales"].items():
+                sb = p_s.detach().clamp(0.5, 2.0).cpu().expand(*sh[:-1], sh[-1] // QK32)
+                folded = fold_scales_qk32(gpu_raw[pfx + sub].cpu(), fmt, sb)
                 write_at(pfx + sub, folded.numpy().tobytes())
             if lm["s_exp"] is not None:
                 tn = pfx + "ffn_down_exps.weight"

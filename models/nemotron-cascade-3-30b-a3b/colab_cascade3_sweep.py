@@ -20,12 +20,13 @@ import time
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
+CODE_DIR = BASE_DIR.parent.parent / "code"
 LLAMA_DIR = Path("/content/llama.cpp")
-for p in (str(BASE_DIR), str(LLAMA_DIR / "gguf-py")):
-    if p not in sys.path:
+for p in (str(BASE_DIR), str(CODE_DIR), str(LLAMA_DIR / "gguf-py")):
+    if Path(p).exists() and p not in sys.path:
         sys.path.insert(0, p)
 
-DEFAULT_TIERS = ["Q4_NL", "Q4_S", "Q5_0"]
+DEFAULT_TIERS = ["Q5_0_XL", "Q5_0", "Q4_NL", "Q4_S", "MXFP4_M"]
 DRIVE_FOLDER_PATH = "Models/Nemotron-Cascade-3-30B-A3B-Colab"
 HF_REPO = "nvidia/Nemotron-Labs-Cascade-3-30B-A3B"
 
@@ -140,9 +141,9 @@ def ensure_bf16_gguf(hf_dir: Path, prep_dir: Path, cleanup_muse: bool = False) -
         print(f"[Prep] Reusing existing {bf16_gguf} ({bf16_gguf.stat().st_size/1e9:.2f} GB)", flush=True)
         return bf16_gguf
 
-    from huggingface_hub import snapshot_download
-    print(f"[Prep] Downloading {HF_REPO} -> {hf_dir}...", flush=True)
-    snapshot_download(repo_id=HF_REPO, local_dir=str(hf_dir))
+    from fiskq.hf_factory import aria2_download_hf
+    print(f"[Prep] Downloading {HF_REPO} -> {hf_dir} (aria2c)...", flush=True)
+    aria2_download_hf(HF_REPO, hf_dir)
 
     tmp_gguf = bf16_gguf.with_suffix(".gguf.tmp")
     if tmp_gguf.exists():
@@ -166,7 +167,13 @@ def main():
     ap.add_argument("--tiers", nargs="+", default=DEFAULT_TIERS)
     ap.add_argument("--steps", type=int, default=30)
     ap.add_argument("--cleanup-muse", action="store_true")
-    ap.add_argument("--bench-after", action="store_true", help="Run 16-stream AIME26 + GPQA immediately while Drive uploads run in background!")
+    ap.add_argument("--bench-after", action="store_true", help="Run 16-stream AIME26 + GPQA immediately while uploads run in background!")
+    ap.add_argument("--hf-repo", type=str, default=None, help="Direct Hugging Face target repo (e.g. 0xref/Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-GGUF)")
+    ap.add_argument("--public", action="store_true", help="Create HF repo as public (default: private)")
+    ap.add_argument("--max-kl", type=float, default=0.12, help="Auto KL gate: skip HF upload if mean_kl exceeds this (0 to disable)")
+    ap.add_argument("--stop-on-cliff", action="store_true", help="Stop walking down tiers once a tier exceeds --max-kl")
+    ap.add_argument("--keep-local", action="store_true", help="Keep local finished GGUFs after HF upload")
+    ap.add_argument("--rebuild-existing", action="store_true", help="Rebuild even if final local GGUF already exists in /content/out_cascade3")
     ap.add_argument("--no-drive", action="store_true")
     args = ap.parse_args()
 
@@ -181,9 +188,23 @@ def main():
     props = torch.cuda.get_device_properties(0)
     print(f"[Cascade3] GPU={props.name} (sm_{props.major}{props.minor}, {props.total_memory/1024**3:.1f} GiB)", flush=True)
 
-    uploader = None if args.no_drive else DriveUploader(DRIVE_FOLDER_PATH)
+    hf_uploader = None
+    if args.hf_repo:
+        from fiskq.hf_factory import DirectHFUploader
+        hf_uploader = DirectHFUploader(args.hf_repo, private=(not args.public))
+
+    # Default to HF-only when --hf-repo is passed unless user explicitly wants Drive too
+    use_drive = (not args.no_drive) and (hf_uploader is None)
+    uploader = DriveUploader(DRIVE_FOLDER_PATH) if use_drive else None
+
     done_tiers: set[str] = set()
-    if uploader is not None:
+    if hf_uploader is not None:
+        hf_files = hf_uploader.list_files()
+        for t in args.tiers:
+            if f"Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-{t}.gguf" in hf_files:
+                done_tiers.add(t)
+        print(f"[HF] Already uploaded tiers: {sorted(done_tiers)}", flush=True)
+    elif uploader is not None:
         files = uploader.list_files()
         for t in args.tiers:
             if f"Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-{t}.gguf" in files:
@@ -191,9 +212,9 @@ def main():
         print(f"[Drive] Connected to MyDrive/{DRIVE_FOLDER_PATH} (id={uploader.folder_id}) | done_tiers={sorted(done_tiers)}", flush=True)
 
     pending = [t for t in args.tiers if t not in done_tiers]
-    print(f"[Sweep] Pending tiers: {pending}", flush=True)
+    print(f"[Sweep] Pending tiers (descending): {pending}", flush=True)
     if not pending:
-        print("[Sweep] All requested Cascade-3 tiers already verified on Google Drive!", flush=True)
+        print("[Sweep] All requested Cascade-3 tiers already uploaded!", flush=True)
         return
 
     bf16_gguf = ensure_bf16_gguf(hf_dir, prep_dir, cleanup_muse=args.cleanup_muse)
@@ -210,7 +231,7 @@ def main():
     summary_path = out_dir / "cascade3_colab_summary.json"
     summary: list[dict] = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else []
 
-    # Background Drive upload worker so GPU NEVER sits idle waiting on 30 MB/s uploads!
+    # Background Drive upload worker (legacy mode when --hf-repo is not used)
     upload_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     upload_futs: list[concurrent.futures.Future] = []
 
@@ -222,35 +243,44 @@ def main():
         uploader.upload_and_verify(alloc_p, remote_name=alloc_p.name)
 
     for t in pending:
-        print("\n" + "=" * 78, flush=True)
-        print(f"[Sweep:Cascade3] Building tier={t} (Stage 1 -> Stage 2 -> 4-Domain KL -> Bg Drive)", flush=True)
-        print("=" * 78, flush=True)
-
-        s1_gguf = c3.run_stage1_tier(t, alloc_paths[t], bf16_gguf, cache_dir, out_dir)
-        gc.collect(); torch.cuda.empty_cache()
-        ev_s1 = c3.evaluate_gguf_kl(s1_gguf, cache_dir)
-
-        gc.collect(); torch.cuda.empty_cache()
-        s2_gguf = c3.run_stage2(s1_gguf, cache_dir, steps=args.steps)
-        gc.collect(); torch.cuda.empty_cache()
-        ev_s2 = c3.evaluate_gguf_kl(s2_gguf, cache_dir)
-
         final_name = f"Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-{t}.gguf"
         final_local = out_dir / final_name
 
-        if ev_s2["mean_kl"] <= ev_s1["mean_kl"]:
-            winner_ev, winner_stage = ev_s2, "S2"
-            if s1_gguf.exists() and s1_gguf != final_local:
-                s1_gguf.unlink()
-            if s2_gguf != final_local:
-                os.replace(s2_gguf, final_local)
+        print("\n" + "=" * 78, flush=True)
+        print(f"[Sweep:Cascade3] Tier={t} (Stage 1 -> Stage 2 -> 4-Domain KL -> {'Direct HF' if hf_uploader else 'Bg Drive'})", flush=True)
+        print("=" * 78, flush=True)
+
+        if final_local.exists() and not args.rebuild_existing:
+            print(f"[Sweep:{t}] Reusing existing local build {final_local} ({final_local.stat().st_size/1e9:.3f} GB)!", flush=True)
+            winner_ev = c3.evaluate_gguf_kl(final_local, cache_dir)
+            ev_s1 = ev_s2 = winner_ev
+            winner_stage = "REUSED"
         else:
-            print(f"[Sweep:{t}] Stage 1 KL ({ev_s1['mean_kl']:.5f}) beat Stage 2 ({ev_s2['mean_kl']:.5f}) -> keeping S1!", flush=True)
-            winner_ev, winner_stage = ev_s1, "S1"
-            if s2_gguf.exists() and s2_gguf != final_local:
-                s2_gguf.unlink()
-            if s1_gguf != final_local:
-                os.replace(s1_gguf, final_local)
+            s1_gguf = c3.run_stage1_tier(t, alloc_paths[t], bf16_gguf, cache_dir, out_dir)
+            gc.collect(); torch.cuda.empty_cache()
+            ev_s1 = c3.evaluate_gguf_kl(s1_gguf, cache_dir)
+
+            if args.steps > 0:
+                gc.collect(); torch.cuda.empty_cache()
+                s2_gguf = c3.run_stage2(s1_gguf, cache_dir, steps=args.steps)
+                gc.collect(); torch.cuda.empty_cache()
+                ev_s2 = c3.evaluate_gguf_kl(s2_gguf, cache_dir)
+            else:
+                s2_gguf, ev_s2 = s1_gguf, ev_s1
+
+            if ev_s2["mean_kl"] <= ev_s1["mean_kl"]:
+                winner_ev, winner_stage = ev_s2, ("S2" if args.steps > 0 else "S1")
+                if s1_gguf.exists() and s1_gguf != final_local:
+                    s1_gguf.unlink()
+                if s2_gguf != final_local:
+                    os.replace(s2_gguf, final_local)
+            else:
+                print(f"[Sweep:{t}] Stage 1 KL ({ev_s1['mean_kl']:.5f}) beat Stage 2 ({ev_s2['mean_kl']:.5f}) -> keeping S1!", flush=True)
+                winner_ev, winner_stage = ev_s1, "S1"
+                if s2_gguf.exists() and s2_gguf != final_local:
+                    s2_gguf.unlink()
+                if s1_gguf != final_local:
+                    os.replace(s1_gguf, final_local)
 
         rec = {
             "tier": t,
@@ -263,10 +293,31 @@ def main():
         summary.append(rec)
         summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
-        # Keep final_local on disk so Cell 2 benchmarks it immediately with ZERO re-download!
+        mean_kl = float(winner_ev["mean_kl"])
+        if args.max_kl > 0 and mean_kl > args.max_kl:
+            print(f"[KL-Gate:{t}] mean_kl={mean_kl:.5f} > max_kl={args.max_kl:.5f} -> SKIPPING upload!", flush=True)
+            if not args.keep_local and final_local.exists():
+                final_local.unlink()
+            if args.stop_on_cliff:
+                print(f"[KL-Gate:{t}] --stop-on-cliff active -> stopping descending sweep!", flush=True)
+                break
+            continue
+
         free_gb = shutil.disk_usage("/content").free / 1e9
-        print(f"[Sweep:{t}] Kept locally at {final_local} (Colab free disk: {free_gb:.1f} GB) | queued background Drive upload!", flush=True)
-        if uploader is not None:
+        if hf_uploader is not None:
+            del_after = (not args.keep_local) and (not args.bench_after)
+            print(f"[Sweep:{t}] Queuing direct HF upload -> {args.hf_repo} (mean_kl={mean_kl:.5f}, free_disk={free_gb:.1f} GB)", flush=True)
+            hf_uploader.submit_tier(
+                final_local,
+                tier=t,
+                eval_dict=winner_ev,
+                alloc_path=alloc_paths[t],
+                remote_name=final_name,
+                delete_after=del_after,
+                extra_meta={"selected_stage": winner_stage},
+            )
+        elif uploader is not None:
+            print(f"[Sweep:{t}] Kept locally at {final_local} (Colab free disk: {free_gb:.1f} GB) | queued background Drive upload!", flush=True)
             sum_snap = out_dir / f"cascade3_colab_summary_{t}.json"
             shutil.copy2(summary_path, sum_snap)
             upload_futs.append(upload_exec.submit(_bg_upload, final_local, final_name, sum_snap, alloc_paths[t]))
@@ -274,18 +325,20 @@ def main():
         gc.collect(); torch.cuda.empty_cache()
 
     if args.bench_after and pending:
-        print(f"\n[Cascade3] Launching 16-stream AIME26 + GPQA on {pending} IMMEDIATELY while Drive uploads finish in background!", flush=True)
+        print(f"\n[Cascade3] Launching 16-stream AIME26 + GPQA on {pending} IMMEDIATELY while uploads finish in background!", flush=True)
         import colab_cascade3_bench as c3b
         srv_bin = c3b.ensure_llama_server()
         for t in pending:
             c3b.run_suite_for_tier(srv_bin, t, ["aime26", "gpqa"], concurrency=8, max_tokens=98304, cleanup_after=False)
 
+    if hf_uploader is not None:
+        hf_uploader.wait_all()
     if upload_futs:
         print(f"\n[Drive] Waiting for {len(upload_futs)} background Drive upload(s) to finish verifying...", flush=True)
         for fut in upload_futs:
             fut.result()
     upload_exec.shutdown(wait=True)
-    print("\n[Sweep:Cascade3] ALL TIERS COMPLETE (KEPT LOCALLY FOR BENCH + VERIFIED ON DRIVE)!", flush=True)
+    print("\n[Sweep:Cascade3] ALL TIERS COMPLETE!", flush=True)
 
 
 if __name__ == "__main__":
