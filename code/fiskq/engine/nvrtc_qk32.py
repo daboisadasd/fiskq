@@ -370,17 +370,28 @@ extern "C" __global__ void unpack_qk32_bf16(
     out[(long long)warp_id * 32 + lane] = f32_to_bf16(val);
 }
 
-// Single-Block Hessian CD Update Kernel: updates 1 single 32-col block b across ALL rows R simultaneously!
-// Computes W_tgt = Wq_b - EH_b * inv_hd_b, re-quantizes in registers, outputs raw_b & dW_b!
+// Exact Gauss-Seidel Single-Block Hessian CD-VP Kernel (unconditionally stable for ANY correlated H > 0!):
+//   - Loads H_bb = H[c0:c1, c0:c1] (32x32 = 4 KB) ONCE into shared memory.
+//   - For each row r (1 warp = 32 lanes):
+//       1. Runs exact 1-column-at-a-time Gauss-Seidel CD over k = 0..31 updating residual `eh` in registers
+//          using s_Hbb[k][lane] — strictly decreases the exact quadratic loss at every single column!
+//       2. Refits optimal block scale d via closed-form Hessian-weighted projection and guards acceptance
+//          against the exact quadratic delta `2*dW^T*eh_0 + dW^T*H_bb*dW <= 0` (guaranteed monotonic!).
 extern "C" __global__ void cdvp_block_step_qk32(
     const float* __restrict__ Wq,     // [R, C]
     const float* __restrict__ EH,     // [R, C]
-    const float* __restrict__ h_diag, // [C]
+    const float* __restrict__ H_bb,   // [32, 32] exact diagonal block H[c0:c1, c0:c1]
     uint8_t* __restrict__ raw_all,    // [R, nb, bpb]
-    float* __restrict__ Wq_out,       // [R, C] (updated in place for cols [b*32..(b+1)*32))
+    float* __restrict__ Wq_out,       // [R, C]
     float* __restrict__ dW_block,     // [R, 32]
-    int R, int C, int b, int fmt_code, int n_iter
+    int R, int C, int b, int fmt_code, int n_inner
 ) {
+    __shared__ float s_H[32][32];
+    for (int i = threadIdx.x; i < 1024; i += blockDim.x) {
+        s_H[i >> 5][i & 31] = H_bb[i];
+    }
+    __syncthreads();
+
     const int nb = C >> 5;
     const int r = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
@@ -388,80 +399,159 @@ extern "C" __global__ void cdvp_block_step_qk32(
 
     const int col = (b << 5) + lane;
     const long long idx_rc = (long long)r * C + col;
-    const float hw = fmaxf(h_diag[col], 1e-12f);
-    const float w_old = Wq[idx_rc];
-    const float wf = w_old - EH[idx_rc] / hw;
-    const float amax = warp_max(fabsf(wf));
+    const float h_kk = fmaxf(s_H[lane][lane], 1e-12f);
+    const float w_orig = Wq[idx_rc];
+    const float eh_orig = EH[idx_rc];
 
-    float w_new = 0.0f;
+    // Read current block scale & codes so we start from the exact valid grid point
     const long long warp_blk = (long long)r * nb + b;
+    float w_cur = w_orig;
+    float eh_cur = eh_orig;
 
-    if (fmt_code == 1) { // IQ4_NL
-        float d = fmaxf(amax / 118.0f, 1e-12f);
-        uint8_t idx = 0;
-        for (int it = 0; it < n_iter; ++it) {
-            idx = nearest_lut16(wf / d, K_IQ4NL);
-            float q = K_IQ4NL[idx];
-            float num = warp_sum(hw * wf * q);
-            float den = fmaxf(warp_sum(hw * q * q), 1e-12f);
-            float dn = fminf(fmaxf(num / den, -65504.0f), 65504.0f);
-            if (fabsf(dn) > 1e-12f) d = dn;
-        }
-        uint16_t db = (amax > 0.0f) ? f32_to_f16(d) : (uint16_t)0;
-        float df = f16_to_f32(db);
-        float safe_d = (fabsf(df) > 1e-12f) ? df : 1.0f;
-        idx = nearest_lut16(wf / safe_d, K_IQ4NL);
-        w_new = K_IQ4NL[idx] * df;
-        uint8_t* dst = raw_all + warp_blk * 18;
-        if (lane == 0) {
-            dst[0] = (uint8_t)(db & 0xFF); dst[1] = (uint8_t)(db >> 8);
-        }
-        uint8_t hi = (uint8_t)__shfl_down_sync(0xffffffffu, (int)idx, 16);
-        if (lane < 16) dst[2 + lane] = (idx & 0x0F) | ((hi & 0x0F) << 4);
-    } else if (fmt_code == 0) { // MXFP4
-        float e_base = fminf(fmaxf(floorf(log2f(fmaxf(amax / 12.0f, ldexpf(1.0f, -127))) + 128.5f), 1.0f), 254.0f);
-        float best_err = 1e38f; uint8_t best_e = (uint8_t)e_base; uint8_t best_idx = 0;
-        #pragma unroll
-        for (int de = -1; de <= 1; ++de) {
-            float ec = fminf(fmaxf(e_base + (float)de, 1.0f), 254.0f);
-            float df = exp2f(ec - 128.0f);
-            uint8_t idx = nearest_lut16(wf / df, K_MXFP4);
-            float diff = wf - K_MXFP4[idx] * df;
-            float err = warp_sum(hw * diff * diff);
-            if (err < best_err) { best_err = err; best_e = (uint8_t)ec; best_idx = idx; }
-        }
-        if (amax == 0.0f) best_e = 0;
-        w_new = K_MXFP4[best_idx] * exp2f((float)best_e - 128.0f);
-        uint8_t* dst = raw_all + warp_blk * 17;
-        if (lane == 0) dst[0] = best_e;
-        uint8_t hi = (uint8_t)__shfl_down_sync(0xffffffffu, (int)best_idx, 16);
-        if (lane < 16) dst[1 + lane] = (best_idx & 0x0F) | ((hi & 0x0F) << 4);
-    } else { // Q5_0
-        float d = fmaxf(amax / 15.5f, 1e-12f);
-        for (int it = 0; it < n_iter; ++it) {
-            float qs = fminf(fmaxf(rintf(wf / d), -16.0f), 15.0f);
-            float num = warp_sum(hw * wf * qs);
-            float den = fmaxf(warp_sum(hw * qs * qs), 1e-12f);
-            if (amax > 0.0f) d = fminf(fmaxf(fabsf(num / den), 1e-12f), 65504.0f);
-        }
-        uint16_t db = (amax > 0.0f) ? f32_to_f16(d) : (uint16_t)0;
-        float df = f16_to_f32(db);
-        int qs_i = (df > 0.0f) ? (int)fminf(fmaxf(rintf(wf / df), -16.0f), 15.0f) : 0;
-        int q5 = qs_i + 16;
-        w_new = (float)qs_i * df;
-        uint32_t qh = __ballot_sync(0xffffffffu, (q5 & 16) != 0);
-        uint8_t* dst = raw_all + warp_blk * 22;
-        if (lane == 0) {
-            dst[0] = (uint8_t)(db & 0xFF); dst[1] = (uint8_t)(db >> 8);
-            dst[2] = (uint8_t)(qh & 0xFF); dst[3] = (uint8_t)((qh >> 8) & 0xFF);
-            dst[4] = (uint8_t)((qh >> 16) & 0xFF); dst[5] = (uint8_t)((qh >> 24) & 0xFF);
-        }
-        int hi = __shfl_down_sync(0xffffffffu, q5, 16);
-        if (lane < 16) dst[6 + lane] = (uint8_t)((q5 & 0x0F) | ((hi & 0x0F) << 4));
+    // Step 1: Exact 1-column-at-a-time Gauss-Seidel CD in continuous space (or direct grid CD!)
+    // Direct grid CD holding current block scale d fixed, then exact scale refit with monotonic guard!
+    float d_cur = 1.0f;
+    uint8_t e_cur = 128;
+    if (fmt_code == 1) {
+        const uint8_t* src = raw_all + warp_blk * 18;
+        uint16_t db = (uint16_t)src[0] | ((uint16_t)src[1] << 8);
+        d_cur = f16_to_f32(db);
+    } else if (fmt_code == 0) {
+        const uint8_t* src = raw_all + warp_blk * 17;
+        e_cur = src[0];
+        d_cur = exp2f((float)e_cur - 128.0f);
+    } else {
+        const uint8_t* src = raw_all + warp_blk * 22;
+        uint16_t db = (uint16_t)src[0] | ((uint16_t)src[1] << 8);
+        d_cur = f16_to_f32(db);
     }
 
-    Wq_out[idx_rc] = w_new;
-    dW_block[(long long)r * 32 + lane] = w_new - w_old;
+    float best_w = w_orig;
+    float best_delta_loss = 0.0f; // relative to w_orig
+    uint16_t best_d16 = 0;
+    uint8_t best_e8 = e_cur;
+    uint8_t best_code = 0;
+    bool improved = false;
+
+    // Helper: run 1-col-at-a-time Gauss-Seidel grid CD for a fixed scale df (guaranteed monotonic!)
+    if (fabsf(d_cur) > 1e-12f) {
+        float w_gs = w_orig;
+        float eh_gs = eh_orig;
+        uint8_t code_gs = 0;
+        // Initialize code_gs from current grid
+        if (fmt_code == 1) code_gs = nearest_lut16(w_gs / d_cur, K_IQ4NL);
+        else if (fmt_code == 0) code_gs = nearest_lut16(w_gs / d_cur, K_MXFP4);
+        else code_gs = (uint8_t)((int)fminf(fmaxf(rintf(w_gs / d_cur), -16.0f), 15.0f) + 16);
+
+        for (int it = 0; it < n_inner; ++it) {
+            for (int k = 0; k < 32; ++k) {
+                float w_k = __shfl_sync(0xffffffffu, w_gs, k);
+                float eh_k = __shfl_sync(0xffffffffu, eh_gs, k);
+                float h_k = fmaxf(s_H[k][k], 1e-12f);
+                float w_tgt = w_k - eh_k / h_k;
+
+                float w_new_k = w_k;
+                uint8_t c_new_k = 0;
+                if (fmt_code == 1) {
+                    c_new_k = nearest_lut16(w_tgt / d_cur, K_IQ4NL);
+                    w_new_k = K_IQ4NL[c_new_k] * d_cur;
+                } else if (fmt_code == 0) {
+                    c_new_k = nearest_lut16(w_tgt / d_cur, K_MXFP4);
+                    w_new_k = K_MXFP4[c_new_k] * d_cur;
+                } else {
+                    int qi = (int)fminf(fmaxf(rintf(w_tgt / d_cur), -16.0f), 15.0f);
+                    c_new_k = (uint8_t)(qi + 16);
+                    w_new_k = (float)qi * d_cur;
+                }
+                float dw = w_new_k - w_k;
+                if (dw != 0.0f) {
+                    if (lane == k) {
+                        w_gs = w_new_k;
+                        code_gs = c_new_k;
+                    }
+                    eh_gs += dw * s_H[k][lane];
+                }
+            }
+        }
+        // Exact quadratic objective delta: 2 * sum(dW * eh_orig) + sum(dW * (H_bb @ dW))
+        // Note: eh_gs = eh_orig + H_bb @ dW -> dW^T (eh_orig + eh_gs) = 2 dW^T eh_orig + dW^T H_bb dW!
+        float dW_gs = w_gs - w_orig;
+        float delta_gs = warp_sum(dW_gs * (eh_orig + eh_gs));
+        if (delta_gs < best_delta_loss - 1e-12f) {
+            best_delta_loss = delta_gs;
+            best_w = w_gs;
+            best_code = code_gs;
+            best_d16 = f32_to_f16(d_cur);
+            best_e8 = e_cur;
+            improved = true;
+        }
+
+        // Step 2: Exact optimal FP16 scale refit on the Gauss-Seidel codes (IQ4_NL / Q5_0)!
+        // Minimizes (q*d - w_orig)^T H_bb (q*d - w_orig) + 2*(q*d - w_orig)^T eh_orig over scalar d:
+        //   d* = (q^T (H_bb w_orig - eh_orig)) / (q^T H_bb q)
+        if (fmt_code == 1 || fmt_code == 2) {
+            float q_val = (fmt_code == 1) ? K_IQ4NL[code_gs] : (float)((int)code_gs - 16);
+            // Compute Hq = H_bb @ q and Hw = H_bb @ w_orig in registers via 32-step warp broadcast
+            float Hq_lane = 0.0f;
+            float Hw_lane = 0.0f;
+            for (int k = 0; k < 32; ++k) {
+                float qk = __shfl_sync(0xffffffffu, q_val, k);
+                float wk = __shfl_sync(0xffffffffu, w_orig, k);
+                float hkl = s_H[k][lane];
+                Hq_lane += qk * hkl;
+                Hw_lane += wk * hkl;
+            }
+            float num = warp_sum(q_val * (Hw_lane - eh_orig));
+            float den = warp_sum(q_val * Hq_lane);
+            if (den > 1e-12f) {
+                float d_opt = fminf(fmaxf(num / den, -65504.0f), 65504.0f);
+                uint16_t d16_opt = f32_to_f16(d_opt);
+                float df_opt = f16_to_f32(d16_opt);
+                float w_opt = q_val * df_opt;
+                float dW_opt = w_opt - w_orig;
+                // Compute H_bb @ dW_opt = df_opt * Hq_lane - Hw_lane
+                float eh_opt = eh_orig + (df_opt * Hq_lane - Hw_lane);
+                float delta_opt = warp_sum(dW_opt * (eh_orig + eh_opt));
+                if (delta_opt < best_delta_loss - 1e-12f) {
+                    best_delta_loss = delta_opt;
+                    best_w = w_opt;
+                    best_code = code_gs;
+                    best_d16 = d16_opt;
+                    improved = true;
+                }
+            }
+        }
+    }
+
+    if (improved) {
+        if (fmt_code == 1) {
+            uint8_t* dst = raw_all + warp_blk * 18;
+            if (lane == 0) {
+                dst[0] = (uint8_t)(best_d16 & 0xFF); dst[1] = (uint8_t)(best_d16 >> 8);
+            }
+            uint8_t hi = (uint8_t)__shfl_down_sync(0xffffffffu, (int)best_code, 16);
+            if (lane < 16) dst[2 + lane] = (best_code & 0x0F) | ((hi & 0x0F) << 4);
+        } else if (fmt_code == 0) {
+            uint8_t* dst = raw_all + warp_blk * 17;
+            if (lane == 0) dst[0] = best_e8;
+            uint8_t hi = (uint8_t)__shfl_down_sync(0xffffffffu, (int)best_code, 16);
+            if (lane < 16) dst[1 + lane] = (best_code & 0x0F) | ((hi & 0x0F) << 4);
+        } else {
+            uint32_t qh = __ballot_sync(0xffffffffu, (best_code & 16) != 0);
+            uint8_t* dst = raw_all + warp_blk * 22;
+            if (lane == 0) {
+                dst[0] = (uint8_t)(best_d16 & 0xFF); dst[1] = (uint8_t)(best_d16 >> 8);
+                dst[2] = (uint8_t)(qh & 0xFF); dst[3] = (uint8_t)((qh >> 8) & 0xFF);
+                dst[4] = (uint8_t)((qh >> 16) & 0xFF); dst[5] = (uint8_t)((qh >> 24) & 0xFF);
+            }
+            int hi = __shfl_down_sync(0xffffffffu, (int)best_code, 16);
+            if (lane < 16) dst[6 + lane] = (uint8_t)((best_code & 0x0F) | ((hi & 0x0F) << 4));
+        }
+        Wq_out[idx_rc] = best_w;
+        dW_block[(long long)r * 32 + lane] = best_w - w_orig;
+    } else {
+        dW_block[(long long)r * 32 + lane] = 0.0f;
+    }
 }
 """
 
@@ -623,14 +713,17 @@ class NVRTCQK32Engine:
 
         pWq = ctypes.c_uint64(Wq.data_ptr())
         pEH = ctypes.c_uint64(EH.data_ptr())
-        pHd = ctypes.c_uint64(h_diag.data_ptr())
         pRaw = ctypes.c_uint64(raw.data_ptr())
         pDw = ctypes.c_uint64(dW_blk.data_ptr())
         cR, cC, cFc, cIt = ctypes.c_int(R), ctypes.c_int(C), ctypes.c_int(fcode), ctypes.c_int(2)
 
+        # Pre-slice contiguous [nb, 32, 32] exact diagonal blocks of H once!
+        H_blks = [H_f[b * QK32 : (b + 1) * QK32, b * QK32 : (b + 1) * QK32].contiguous() for b in range(nb)]
+
         for _ in range(n_sw):
             for b in range(nb):
-                self._launch("cdvp_block_step_qk32", grid, 128, [pWq, pEH, pHd, pRaw, pWq, pDw, cR, cC, ctypes.c_int(b), cFc, cIt], stream)
+                pHbb = ctypes.c_uint64(H_blks[b].data_ptr())
+                self._launch("cdvp_block_step_qk32", grid, 128, [pWq, pEH, pHbb, pRaw, pWq, pDw, cR, cC, ctypes.c_int(b), cFc, cIt], stream)
                 c0 = b * QK32
                 EH.addmm_(dW_blk, H_f[c0 : c0 + QK32, :])
 
