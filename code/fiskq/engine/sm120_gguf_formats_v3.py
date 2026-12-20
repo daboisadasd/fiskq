@@ -19,19 +19,52 @@ SUB_SIZE = 16
 FP16_MIN_D = 1e-7  # Safely above FP16 smallest subnormal (5.96e-8) to prevent flush-to-zero
 
 
+_IEEE_MATMUL_LOCK = __import__("threading").Lock()
+_IEEE_MATMUL_DEPTH = 0
+_IEEE_MATMUL_SAVED = None
+
+
 @contextmanager
 def _ieee_fp32_matmul(device):
-    """Run FP32 GEMMs in full 24-bit IEEE FP32 ('highest'), never 10-bit TF32."""
-    prior = torch.get_float32_matmul_precision()
-    change = device.type == "cuda" and prior != "highest"
-    if change:
-        torch.set_float32_matmul_precision("highest")
+    """Run FP32 GEMMs in full 24-bit IEEE FP32 ('highest'), never 10-bit TF32 (thread-safe for multi-GPU)."""
+    global _IEEE_MATMUL_DEPTH, _IEEE_MATMUL_SAVED
+    if device.type != "cuda":
+        with torch.autocast(device.type, enabled=False):
+            yield
+        return
+    with _IEEE_MATMUL_LOCK:
+        if _IEEE_MATMUL_DEPTH == 0:
+            try:
+                prior = torch.get_float32_matmul_precision()
+                _IEEE_MATMUL_SAVED = ("legacy", prior)
+                if prior != "highest":
+                    torch.set_float32_matmul_precision("highest")
+            except RuntimeError:
+                if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
+                    prior_p = torch.backends.cuda.matmul.fp32_precision
+                    _IEEE_MATMUL_SAVED = ("fp32_precision", prior_p)
+                    if prior_p != "ieee":
+                        torch.backends.cuda.matmul.fp32_precision = "ieee"
+                else:
+                    prior_t = torch.backends.cuda.matmul.allow_tf32
+                    _IEEE_MATMUL_SAVED = ("allow_tf32", prior_t)
+                    torch.backends.cuda.matmul.allow_tf32 = False
+        _IEEE_MATMUL_DEPTH += 1
     with torch.autocast(device.type, enabled=False):
         try:
             yield
         finally:
-            if change:
-                torch.set_float32_matmul_precision(prior)
+            with _IEEE_MATMUL_LOCK:
+                _IEEE_MATMUL_DEPTH -= 1
+                if _IEEE_MATMUL_DEPTH == 0 and _IEEE_MATMUL_SAVED is not None:
+                    mode, val = _IEEE_MATMUL_SAVED
+                    _IEEE_MATMUL_SAVED = None
+                    if mode == "legacy" and val != "highest":
+                        torch.set_float32_matmul_precision(val)
+                    elif mode == "fp32_precision" and val != "ieee":
+                        torch.backends.cuda.matmul.fp32_precision = val
+                    elif mode == "allow_tf32":
+                        torch.backends.cuda.matmul.allow_tf32 = val
 
 # Upgrade shared format metadata & ladder to 9 formats (adds IQ1_S = 1.5625 bpw bottom rung)
 FORMAT_META_V2 = dict(f2.FORMAT_META_V2)
@@ -4053,7 +4086,7 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
         t0 = time.perf_counter()
         nvrtc = self.base_kernels.nvrtc
         cuda = self.base_kernels.cuda
-        maj, minor = torch.cuda.get_device_capability(0)
+        maj, minor = torch.cuda.get_device_capability(self.device)
         prog = ctypes.c_void_p()
         if not (nvrtc.nvrtcCreateProgram(
             ctypes.byref(prog), CUDA_V3_SRC.encode("utf-8"), b"gguf_v32.cu", 0, None, None
@@ -4075,43 +4108,45 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
         nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
 
         self.v3_mod = ctypes.c_void_p()
-        if not (cuda.cuModuleLoadData(ctypes.byref(self.v3_mod), ctypes.cast(cbuf, ctypes.c_void_p)) == 0):
-            raise RuntimeError("cuModuleLoadData failed")
-        names = [
-            ("fn_fit_fields", b"fit_packed_fields"),
-            ("fn_even_parity", b"search_even_parity"),
-            ("fn_even_parity84", b"search_even_parity84"),
-            ("fn_im_iq1s",   b"imatrix_search_iq1s"),
-            ("fn_im_q2k",    b"imatrix_q2k_subblocks"),
-            ("fn_im_q4k",    b"imatrix_q4k_subblocks"),
-            ("fn_rs_q2k",    b"imatrix_resnap_q2k"),
-            ("fn_rs_q4k",    b"imatrix_resnap_q4k"),
-            ("fn_im_8d_u8",  b"imatrix_search_8d_u8"),
-            ("fn_im_8d_i16", b"imatrix_search_8d_i16"),
-            ("fn_im_4d_u8",  b"imatrix_search_4d_u8"),
-            ("fn_im_4d_i16", b"imatrix_search_4d_i16"),
-            ("fn_im_iq4xs",  b"imatrix_search_iq4xs"),
-            ("fn_iq1s_v3",   b"iq1s_superblock_cd_v3"),
-            ("fn_iq2xxs_v3", b"iq2xxs_superblock_cd_v3"),
-            ("fn_iq2xs_v3",  b"iq2xs_superblock_cd_v3"),
-            ("fn_iq2s_v3",   b"iq2s_superblock_cd_v3"),
-            ("fn_iq3xxs_v3", b"iq3xxs_superblock_cd_v3"),
-            ("fn_iq3s_v3",   b"iq3s_superblock_cd_v3"),
-            ("fn_iq4xs_v3",  b"iq4xs_superblock_cd_v3"),
-            ("fn_q4k_v3",    b"q4k_superblock_cd_v3"),
-        ]
-        for attr, sym in names:
-            fn = ctypes.c_void_p()
-            if not (cuda.cuModuleGetFunction(ctypes.byref(fn), self.v3_mod, sym) == 0):
-                raise RuntimeError("cuModuleGetFunction failed")
-            setattr(self, attr, fn)
+        with torch.cuda.device(self.device):
+            if not (cuda.cuModuleLoadData(ctypes.byref(self.v3_mod), ctypes.cast(cbuf, ctypes.c_void_p)) == 0):
+                raise RuntimeError("cuModuleLoadData failed")
+            names = [
+                ("fn_fit_fields", b"fit_packed_fields"),
+                ("fn_even_parity", b"search_even_parity"),
+                ("fn_even_parity84", b"search_even_parity84"),
+                ("fn_im_iq1s",   b"imatrix_search_iq1s"),
+                ("fn_im_q2k",    b"imatrix_q2k_subblocks"),
+                ("fn_im_q4k",    b"imatrix_q4k_subblocks"),
+                ("fn_rs_q2k",    b"imatrix_resnap_q2k"),
+                ("fn_rs_q4k",    b"imatrix_resnap_q4k"),
+                ("fn_im_8d_u8",  b"imatrix_search_8d_u8"),
+                ("fn_im_8d_i16", b"imatrix_search_8d_i16"),
+                ("fn_im_4d_u8",  b"imatrix_search_4d_u8"),
+                ("fn_im_4d_i16", b"imatrix_search_4d_i16"),
+                ("fn_im_iq4xs",  b"imatrix_search_iq4xs"),
+                ("fn_iq1s_v3",   b"iq1s_superblock_cd_v3"),
+                ("fn_iq2xxs_v3", b"iq2xxs_superblock_cd_v3"),
+                ("fn_iq2xs_v3",  b"iq2xs_superblock_cd_v3"),
+                ("fn_iq2s_v3",   b"iq2s_superblock_cd_v3"),
+                ("fn_iq3xxs_v3", b"iq3xxs_superblock_cd_v3"),
+                ("fn_iq3s_v3",   b"iq3s_superblock_cd_v3"),
+                ("fn_iq4xs_v3",  b"iq4xs_superblock_cd_v3"),
+                ("fn_q4k_v3",    b"q4k_superblock_cd_v3"),
+            ]
+            for attr, sym in names:
+                fn = ctypes.c_void_p()
+                if not (cuda.cuModuleGetFunction(ctypes.byref(fn), self.v3_mod, sym) == 0):
+                    raise RuntimeError("cuModuleGetFunction failed")
+                setattr(self, attr, fn)
         print(f"[Kernel] NVRTC compiled V8.5 packed fields, IQ3_S Pareto initialization and expert CD sm_{maj}{minor} CUBIN in {time.perf_counter() - t0:.2f}s")
 
     def _launch_1d(self, fn, total_threads: int, args, block: int = 256):
         grid = (total_threads + block - 1) // block
         params = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
-        stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-        rc = self.base_kernels.cuda.cuLaunchKernel(fn, grid, 1, 1, block, 1, 1, 0, stream, params, None)
+        with torch.cuda.device(self.device):
+            stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+            rc = self.base_kernels.cuda.cuLaunchKernel(fn, grid, 1, 1, block, 1, 1, 0, stream, params, None)
         if rc != 0:
             raise RuntimeError(f"v3.2 1D cuLaunchKernel failed: {rc}")
 
@@ -4857,7 +4892,8 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                     args.extend(self._iq3_lookup_args())
                 args.append(ctypes.c_uint64(cur_active.data_ptr() if cur_active is not None else 0))
                 argv = (ctypes.c_void_p * len(args))(*(ctypes.addressof(p) for p in args))
-                rc = cuda.cuLaunchKernel(kernel, (rows + 7) // 8, batch, 1, 256, 1, 1, 0, stream, argv, None)
+                with torch.cuda.device(self.device):
+                    rc = cuda.cuLaunchKernel(kernel, (rows + 7) // 8, batch, 1, 256, 1, 1, 0, stream, argv, None)
                 if rc:
                     raise RuntimeError(f"{fmt} single-sb batched CUDA launch failed: {rc}")
                 if track_conv:
@@ -5101,7 +5137,8 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                         args.extend(self._iq3_lookup_args())
                     args.append(ctypes.c_uint64(cur_active.data_ptr() if cur_active is not None else 0))
                     argv = (ctypes.c_void_p * len(args))(*(ctypes.addressof(p) for p in args))
-                    rc = cuda.cuLaunchKernel(kernel, (rows + 7) // 8, batch, 1, 256, 1, 1, 0, stream, argv, None)
+                    with torch.cuda.device(self.device):
+                        rc = cuda.cuLaunchKernel(kernel, (rows + 7) // 8, batch, 1, 256, 1, 1, 0, stream, argv, None)
                     if rc:
                         raise RuntimeError(f"{fmt} batched CUDA launch failed: {rc}")
                     j0, j1 = b * QK_K, (b + 1) * QK_K

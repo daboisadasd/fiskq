@@ -581,44 +581,47 @@ class NVRTCQK32Engine:
             device_index=device_index,
         )
         self.mod = ctypes.c_void_p()
-        rc = self.cu.cuModuleLoadData(ctypes.byref(self.mod), cubin)
-        if rc != 0:
-            raise RuntimeError(f"cuModuleLoadData(fiskq_qk32) failed: rc={rc}")
-
-        self.fns: dict[str, ctypes.c_void_p] = {}
-        for name in (
-            "quant_iq4nl_imatrix",
-            "quant_mxfp4_imatrix",
-            "quant_q5_0_imatrix",
-            "quant_q8_0_imatrix",
-            "unpack_qk32_bf16",
-            "cdvp_block_step_qk32",
-        ):
-            fn = ctypes.c_void_p()
-            rc = self.cu.cuModuleGetFunction(ctypes.byref(fn), self.mod, name.encode("utf-8"))
+        with torch.cuda.device(device_index):
+            _ = torch.zeros(1, device=f"cuda:{device_index}")
+            rc = self.cu.cuModuleLoadData(ctypes.byref(self.mod), cubin)
             if rc != 0:
-                raise RuntimeError(f"cuModuleGetFunction({name}) failed: rc={rc}")
-            self.fns[name] = fn
+                raise RuntimeError(f"cuModuleLoadData(fiskq_qk32) failed: rc={rc}")
+
+            self.fns: dict[str, ctypes.c_void_p] = {}
+            for name in (
+                "quant_iq4nl_imatrix",
+                "quant_mxfp4_imatrix",
+                "quant_q5_0_imatrix",
+                "quant_q8_0_imatrix",
+                "unpack_qk32_bf16",
+                "cdvp_block_step_qk32",
+            ):
+                fn = ctypes.c_void_p()
+                rc = self.cu.cuModuleGetFunction(ctypes.byref(fn), self.mod, name.encode("utf-8"))
+                if rc != 0:
+                    raise RuntimeError(f"cuModuleGetFunction({name}) failed: rc={rc}")
+                self.fns[name] = fn
         print(f"[Kernel] NVRTC compiled QK=32 (IQ4_NL/MXFP4/Q5_0/Q8_0) {arch} CUBIN in {time.perf_counter()-t0:.2f}s", flush=True)
 
     @classmethod
     def get(cls, device: torch.device) -> "NVRTCQK32Engine":
-        idx = device.index or 0
+        idx = device.index if device.index is not None else torch.cuda.current_device()
         inst = cls._instances.get(idx)
         if inst is None:
-            torch.cuda.set_device(idx)
-            inst = cls(idx)
+            with torch.cuda.device(idx):
+                inst = cls(idx)
             cls._instances[idx] = inst
         return inst
 
     def _launch(self, fn_name: str, grid_x: int, block_x: int, args: list[Any], stream: int):
         arr = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
-        rc = self.cu.cuLaunchKernel(
-            self.fns[fn_name],
-            grid_x, 1, 1,
-            block_x, 1, 1,
-            0, ctypes.c_void_p(stream), arr, None,
-        )
+        with torch.cuda.device(self.device_index):
+            rc = self.cu.cuLaunchKernel(
+                self.fns[fn_name],
+                grid_x, 1, 1,
+                block_x, 1, 1,
+                0, ctypes.c_void_p(stream), arr, None,
+            )
         if rc != 0:
             raise RuntimeError(f"cuLaunchKernel({fn_name}) failed: rc={rc}")
 

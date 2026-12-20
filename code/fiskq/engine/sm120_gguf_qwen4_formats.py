@@ -138,43 +138,9 @@ def unpack_q5_k(raw_u8: torch.Tensor, s_d: torch.Tensor = None, s_dm: torch.Tens
 
 @contextmanager
 def _projection_precision(device):
-    """Do not subtract full-scale TF32 products in the whitened recurrence."""
-    if device.type != "cuda":
+    """Do not subtract full-scale TF32 products in the whitened recurrence (thread-safe for multi-GPU)."""
+    with f5.f3._ieee_fp32_matmul(device):
         yield
-        return
-    try:
-        prior = torch.get_float32_matmul_precision()
-    except RuntimeError:
-        prior = None
-    if prior is not None:
-        change = prior != "highest"
-        if change:
-            torch.set_float32_matmul_precision("highest")
-        try:
-            yield
-        finally:
-            if change:
-                torch.set_float32_matmul_precision(prior)
-        return
-    if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
-        prior_p = torch.backends.cuda.matmul.fp32_precision
-        change = prior_p != "ieee"
-        if change:
-            torch.backends.cuda.matmul.fp32_precision = "ieee"
-        try:
-            yield
-        finally:
-            if change:
-                torch.backends.cuda.matmul.fp32_precision = prior_p
-    else:
-        prior_t = torch.backends.cuda.matmul.allow_tf32
-        if prior_t:
-            torch.backends.cuda.matmul.allow_tf32 = False
-        try:
-            yield
-        finally:
-            if prior_t:
-                torch.backends.cuda.matmul.allow_tf32 = True
 
 
 def _refit_q5_bases(W, importance, d, dmin, sc, mi, codes, S=None, resnap=True):

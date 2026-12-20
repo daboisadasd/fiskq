@@ -194,6 +194,8 @@ def main():
     ap.add_argument("--rebuild-existing", action="store_true", help="Rebuild & re-upload tiers even if already present on HF/Drive or locally")
     ap.add_argument("--resume-ckpt", action="store_true", help="With --rebuild-existing, keep existing Stage 1 block checkpoints (ckpt_<tier>) to resume mid-tier")
     ap.add_argument("--stream-ckpt-every", type=int, default=10, help="Save 12.9 GB running_streams.pt only every N blocks (default 10; 0 disables stream dump to avoid GCE disk throttling)")
+    ap.add_argument("--multi-gpu", action="store_true", help="EXPERIMENTAL: shard Stage 1 MoE experts & attention projections across all visible local CUDA GPUs")
+    ap.add_argument("--devices", type=int, nargs="+", default=None, help="EXPERIMENTAL: explicit local CUDA device indices, e.g. --devices 0 1")
     ap.add_argument("--no-drive", action="store_true")
     args = ap.parse_args()
 
@@ -253,6 +255,10 @@ def main():
     import nemochonk_stage1 as ns1
     import nemochonk_stage2 as ns2
     import nemochonk_eval as ne
+    from fiskq import multi_gpu as mgpu
+
+    devices = mgpu.resolve_devices(args.devices, multi_gpu=args.multi_gpu)
+    mgpu.announce_multi_gpu(devices)
 
     # 1. Build F07 FP32 teacher caches + 640x512 calib (~2.5 min on 95 GiB Blackwell!)
     nt.build_all_teacher_caches(gguf_path=mxfp4_gguf, model_dir=model_dir, cache_dir=cache_dir)
@@ -319,6 +325,7 @@ def main():
             out_dir=out_dir,
             n_calib_seqs=args.n_calib_seqs,
             stream_ckpt_every=args.stream_ckpt_every,
+            devices=devices,
         )
         ckpt_dir = out_dir / f"ckpt_{t}"
         if ckpt_dir.exists():

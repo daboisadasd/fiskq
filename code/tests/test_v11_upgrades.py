@@ -268,6 +268,54 @@ def main():
         assert torch.isfinite(nv_eng.unpack(raw_f, s2_f)).all() and s2_f > 0
         print(f"[PASS 11] Stock GGML_TYPE_NVFP4 bit-exact & CD-VP OK (output MSE {(1 - mse_cd/mse_rtn)*100:.1f}% lower than RTN NVFP4)!")
 
+        # 12. Experimental same-machine multi-GPU verification (emulated 2-shard concurrent CUDA + cross-device clip_grad_norm)
+        from fiskq import multi_gpu as mgpu
+        devs_emu = mgpu.resolve_devices([0, 0], allow_duplicate_for_test=True)
+        assert len(devs_emu) == 2
+        ldevs = mgpu.split_layer_devices(32, devs_emu, head_vram_reserve_frac=0.25)
+        assert len(ldevs) == 32 and sum(1 for d in ldevs if d == devs_emu[0]) == 32  # same device object in emulation
+        shards = mgpu.shard_range(16, 2)
+        assert shards == [(0, 8), (8, 16)]
+
+        # Concurrent 2-thread quantization across Q4_K, Q3_K (thread-safe IEEE FP32 refcount!), and NVFP4
+        pool = mgpu.EnginePool(devs_emu, correction_passes=3, need_nvfp4=True)
+        torch.manual_seed(123)
+        H_mg = torch.randn(256, 256, device=dev) * 0.05
+        H_mg = H_mg.T @ H_mg + 0.05 * torch.eye(256, device=dev)
+        Hd_mg = H_mg.diagonal().clone()
+        W_list = [torch.randn(64, 256, device="cpu") * 0.02 for _ in range(4)]
+        fmts_mg = ["Q4_K", "Q3_K", "NVFP4", "Q2_K"]
+        H_mg_cpu, Hd_mg_cpu = H_mg.cpu(), Hd_mg.cpu()
+
+        def _mg_worker(d, item):
+            idx_i, fmt_i, W_c = item
+            Wd = W_c.to(d)
+            Hd_i = H_mg_cpu.to(d)
+            Hdiag_i = Hd_mg_cpu.to(d)
+            if fmt_i == "NVFP4":
+                r, s2, wq = pool.nv4_engine(d).quantize_hessian_cdvp(Wd, Hd_i, sweeps=3)
+                return idx_i, r.cpu(), wq.cpu()
+            r, wq = pool.fmt_engine(d).quantize_cd_vp(fmt_i, Wd, Hd_i, Hdiag_i, sweeps=3)
+            return idx_i, r.cpu(), wq.cpu()
+
+        items_mg = [(i, fmts_mg[i], W_list[i]) for i in range(4)]
+        par_res = mgpu.parallel_device_map(devs_emu, _mg_worker, items_mg)
+        seq_res = [_mg_worker(dev, it) for it in items_mg]
+        for (i_p, r_p, w_p), (i_s, r_s, w_s) in zip(par_res, seq_res):
+            assert i_p == i_s
+            assert (w_p - w_s).abs().max().item() < 1e-5, f"Multi-GPU thread mismatch on {fmts_mg[i_p]}"
+
+        # Cross-device clip_grad_norm_multi_device (CPU + CUDA tensor pair!) matches exact global L2 norm
+        p_a = torch.nn.Parameter(torch.zeros(64, device="cpu"))
+        p_b = torch.nn.Parameter(torch.zeros(64, device=dev))
+        p_a.grad = torch.ones(64, device="cpu") * 3.0
+        p_b.grad = torch.ones(64, device=dev) * 4.0
+        n_before = mgpu.clip_grad_norm_multi_device([p_a, p_b], max_norm=1.0)
+        assert abs(n_before - 40.0) < 1e-4  # sqrt(64*9 + 64*16) = 8*5 = 40.0
+        n_after = (p_a.grad.pow(2).sum().item() + p_b.grad.pow(2).sum().item()) ** 0.5
+        assert abs(n_after - 1.0) < 1e-4
+        print("[PASS 12] Experimental multi-GPU EnginePool, concurrent NVRTC threads (Q4_K/Q3_K/NVFP4/Q2_K) & cross-device grad clip OK!")
+
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 
 

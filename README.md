@@ -44,6 +44,7 @@ How runtime scales with your hardware *(consumer GPUs like RTX 3080 Ti / 3090 / 
 - **Disk Space:** Roughly **base checkpoint + 1 output quant** (~25 GB for a 9B, ~85 GB for a 30B, ~105 GB for a 95B MXFP4). Raw `.safetensors` shards are automatically deleted right after BF16 GGUF conversion, and finished tiers can be removed immediately after upload.
 
 **Key practical limitations to keep in mind:**
+- **Experimental Same-Machine Multi-GPU (`--multi-gpu` / `--devices 0 1`):** Supported in [`code/fiskq/multi_gpu.py`](./code/fiskq/multi_gpu.py) and wired into Qwen3.5 (`run_qwen35_sweep.py`: Stage 1 parallel projections + Stage 2 VRAM-weighted layer-split pipeline) and NemoChonk (`colab_nemochonk_sweep.py`: Stage 1 parallel 512-expert sharding), with per-device NVRTC CUDA context isolation across all kernels. **Important disclaimer:** I do not currently have access to a physical multi-GPU machine to verify this end-to-end — it has only been tested via single-GPU multi-shard emulation (`PASS 12` in `test_v11_upgrades.py`), so it requires community testing and feedback before being considered production-verified.
 - **NVIDIA CUDA only for quantization (`sm_80`–`sm_120`, Ampere through Blackwell):** The quantizer compiles custom NVRTC CUDA kernels. *Running* the resulting stock GGUFs has no vendor lock-in — they run anywhere `llama.cpp` runs (CPU, Apple Metal, ROCm, Vulkan, CUDA).
 - **Per-architecture adapters required:** Because FiskQ runs exact forward/backward passes matched 1-to-1 against `llama.cpp` (Gated DeltaNet, Mamba-2, PLE, Wide-Residual, etc.), adding a new model family requires writing a small adapter under `models/` rather than a blind generic converter.
 - **Slower than `llama-quantize`:** Running full-Hessian CD-VP + GPTAQ + end-to-end KL recovery takes minutes to an hour per tier rather than 30 seconds — trading one-time offline compute for permanent inference quality.
@@ -56,8 +57,8 @@ How runtime scales with your hardware *(consumer GPUs like RTX 3080 Ti / 3090 / 
 
 ```text
 ├── code/                  # Shared FiskQ V11+ core engine, NVRTC CUDA kernels, tests & CLI
-│   ├── fiskq/             # v11_upgrades.py, hf_factory.py, engine/ (SM120/SM80 NVRTC + NVFP4 + grouped_moe)
-│   ├── tests/             # verify_parity.py (8-check CI gate) & test_v11_upgrades.py (11 bit-exact tests)
+│   ├── fiskq/             # v11_upgrades.py, hf_factory.py, multi_gpu.py, engine/ (SM120/SM80 NVRTC + NVFP4 + grouped_moe)
+│   ├── tests/             # verify_parity.py (8-check CI gate) & test_v11_upgrades.py (12 bit-exact tests)
 │   └── quantize.py        # Reference single-GPU Qwen4 pipeline
 ├── models/                # Per-architecture adapters, turnkey Colab sweeps & model READMEs
 │   ├── qwen4-35b-a3b/

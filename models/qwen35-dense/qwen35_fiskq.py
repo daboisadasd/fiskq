@@ -58,6 +58,7 @@ for p in (
     if p and p not in sys.path and Path(p).exists():
         sys.path.insert(0, p)
 
+from fiskq import multi_gpu as mgpu
 from fiskq import v11_upgrades as v11
 from fiskq.engine import nvrtc_nvfp4 as nv4
 
@@ -314,7 +315,8 @@ class Qwen35GGUF:
             raw = raw.view(n_rows, cols // nv4.QK_NVFP4, nv4.NVFP4_BLOCK_BYTES)
             sname = nv4.scale_name_for(name)
             s2 = float(self.load_tensor(sname, device="cpu", dtype=torch.float32).item()) if sname in self.tensors else 1.0
-            nv_eng = nv4.NVRTCNVFP4Engine.get(torch.device("cuda"))
+            nv_dev = torch.device(device) if str(device) != "cpu" else torch.device("cuda:0")
+            nv_eng = nv4.NVRTCNVFP4Engine.get(nv_dev)
             w = nv_eng.unpack(raw, s2, dtype=dtype)
             return w.view(*e.shape_pt).to(device=device, dtype=dtype)
         qt = gguf.GGMLQuantizationType(e.qtype)
@@ -1043,7 +1045,15 @@ def _sweeps_for(fmt: str) -> int:
 
 
 @torch.no_grad()
-def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir: Path, out_dir: Path, model_prefix: str = "Qwen3.5-FiskQ") -> Path:
+def run_stage1_tier(
+    tier_name: str,
+    alloc_path: Path,
+    bf16_gguf: Path,
+    cache_dir: Path,
+    out_dir: Path,
+    model_prefix: str = "Qwen3.5-FiskQ",
+    devices: list[torch.device] | None = None,
+) -> Path:
     t0 = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
     out_gguf = out_dir / f"{model_prefix}-{tier_name}-S1.gguf"
@@ -1056,12 +1066,13 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
     n_seq = calib.shape[0]
     bs = 8
 
-    dev = torch.device("cuda")
-    eng = q4f.SM120Qwen4FormatEngine(dev)
-    eng.correction_passes = 3
+    devs = list(devices) if devices else [torch.device("cuda:0")]
+    dev = devs[0]
+    has_nvfp4 = any(fmt == "NVFP4" for fmt in alloc.values())
+    pool = mgpu.EnginePool(devs, correction_passes=3, need_nvfp4=has_nvfp4)
+    eng = pool.fmt_engine(dev)
     gg = Qwen35GGUF(bf16_gguf, eng=eng)
 
-    has_nvfp4 = any(fmt == "NVFP4" for fmt in alloc.values())
     replace_types = {
         k: (nv4.GGML_TYPE_NVFP4 if fmt == "NVFP4" else int(getattr(gguf.GGMLQuantizationType, fmt).value))
         for k, fmt in alloc.items()
@@ -1070,7 +1081,7 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
     if has_nvfp4:
         extra_scales = [nv4.scale_name_for(k) for k, fmt in alloc.items() if fmt == "NVFP4"]
         writer = nv4.NVFP4GGUFWriter(str(bf16_gguf), str(staging), replace_types, extra_scales)
-        nv_eng = nv4.NVRTCNVFP4Engine.get(dev)
+        nv_eng = pool.nv4_engine(dev)
     else:
         writer = b3.AsyncGGUFWriter(str(bf16_gguf), str(staging), replace_types)
         nv_eng = None
@@ -1085,6 +1096,39 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
         r, wq = eng.quantize_cd_vp(fmt, W_f, Hr, Hd, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W_f, Heff), h_cache=h_cache)
         writer.write_tensor(tname, r.cpu())
         return wq
+
+    def _quant_proj_group(il_g: int, projs: list[str], w_fp_map: dict[str, torch.Tensor], w_q_map: dict[str, torch.Tensor], Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor) -> None:
+        if len(devs) == 1 or len(projs) <= 1:
+            non_nv4 = tuple(alloc[f"blk.{il_g}.{s}"] for s in projs if alloc[f"blk.{il_g}.{s}"] != "NVFP4")
+            hc = eng.prepare_projection_cache(Hr, non_nv4) if non_nv4 else None
+            for s in projs:
+                fmt = alloc[f"blk.{il_g}.{s}"]
+                W_f = w_fp_map[s].float()
+                wq = _quant_write(f"blk.{il_g}.{s}", fmt, W_f, Hr, Hd, Heff, h_cache=hc)
+                w_q_map[s] = wq.to(torch.bfloat16)
+            return
+
+        # Experimental multi-GPU parallel projection quantization (writes stay strictly sequential on main thread!)
+        Hr_cpu, Hd_cpu, Heff_cpu = Hr.cpu(), Hd.cpu(), Heff.cpu()
+        items = [(s, f"blk.{il_g}.{s}", alloc[f"blk.{il_g}.{s}"], w_fp_map[s].float().cpu()) for s in projs]
+
+        def _worker(d: torch.device, item):
+            s_k, tname_k, fmt_k, W_cpu = item
+            W_d = W_cpu.to(d)
+            Hr_d = Hr_cpu.to(d)
+            Hd_d = Hd_cpu.to(d)
+            Heff_d = Heff_cpu.to(d)
+            if fmt_k == "NVFP4":
+                r, s2, wq = pool.nv4_engine(d).quantize_hessian_cdvp(W_d, Hr_d, HW_target=torch.matmul(W_d, Heff_d), sweeps=5)
+                return (s_k, tname_k, fmt_k, r.cpu(), float(s2), wq.to(torch.bfloat16).cpu())
+            r, wq = pool.fmt_engine(d).quantize_cd_vp(fmt_k, W_d, Hr_d, Hd_d, sweeps=_sweeps_for(fmt_k), HW_target=torch.matmul(W_d, Heff_d))
+            return (s_k, tname_k, fmt_k, r.cpu(), None, wq.to(torch.bfloat16).cpu())
+
+        for s_k, tname_k, fmt_k, r_cpu, s2_val, wq_cpu in mgpu.parallel_device_map(devs, _worker, items):
+            writer.write_tensor(tname_k, r_cpu)
+            if s2_val is not None:
+                writer.write_f32_scalar(nv4.scale_name_for(tname_k), s2_val)
+            w_q_map[s_k] = wq_cpu.to(dev)
 
     # Quantize token_embd.weight
     emb_fp = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
@@ -1153,14 +1197,8 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
             acc_a.apply_channel_scale(s_a)
         Hr_a, Hd_a, Heff_a, _ = acc_a.finalize(gptaq_beta=0.25)
 
-        non_nv4_a = tuple(alloc[f"blk.{il}.{s}"] for s in in_projs if alloc[f"blk.{il}.{s}"] != "NVFP4")
-        h_cache_a = eng.prepare_projection_cache(Hr_a, non_nv4_a) if non_nv4_a else None
-        for s in in_projs:
-            fmt = alloc[f"blk.{il}.{s}"]
-            W_f = w_fp[s].float()
-            wq = _quant_write(f"blk.{il}.{s}", fmt, W_f, Hr_a, Hd_a, Heff_a, h_cache=h_cache_a)
-            w_q[s] = wq.to(torch.bfloat16)
-        del acc_a, Hr_a, Hd_a, Heff_a, h_cache_a
+        _quant_proj_group(il, in_projs, w_fp, w_q, Hr_a, Hd_a, Heff_a)
+        del acc_a, Hr_a, Hd_a, Heff_a
 
         # --- Sub-block B: Attention / DeltaNet Output Projection (Exact H37 Post-Op Hessian!) ---
         out_s = "ssm_out.weight" if gg.is_recr[il] else "attn_output.weight"
@@ -1234,14 +1272,8 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
         w_fp["ffn_up.weight"] = wu_eq
         w_fp["ffn_down.weight"] = wd_eq
 
-        non_nv4_f = tuple(alloc[f"blk.{il}.{s}"] for s in ("ffn_gate.weight", "ffn_up.weight") if alloc[f"blk.{il}.{s}"] != "NVFP4")
-        h_cache_f = eng.prepare_projection_cache(Hr_f1, non_nv4_f) if non_nv4_f else None
-        for s in ("ffn_gate.weight", "ffn_up.weight"):
-            fmt = alloc[f"blk.{il}.{s}"]
-            W_f = w_fp[s].float()
-            wq = _quant_write(f"blk.{il}.{s}", fmt, W_f, Hr_f1, Hd_f1, Heff_f1, h_cache=h_cache_f)
-            w_q[s] = wq.to(torch.bfloat16)
-        del acc_f1, Hr_f1, Hd_f1, Heff_f1, h_cache_f
+        _quant_proj_group(il, ["ffn_gate.weight", "ffn_up.weight"], w_fp, w_q, Hr_f1, Hd_f1, Heff_f1)
+        del acc_f1, Hr_f1, Hd_f1, Heff_f1
 
         # Exact H37 post-SwiGLU Hessian for ffn_down
         acc_fd = v11.SplitHessianAccumulator(gg.n_ff, dev)
@@ -1344,6 +1376,7 @@ class QuantWeightWrapper:
     ):
         self.name = name
         self.fmt = fmt
+        self.device = device
         self.eng = eng
         self.shape_pt = shape_pt
         self.qk = nv4.QK_NVFP4 if fmt == "NVFP4" else (32 if fmt == "Q8_0" else QK_K)
@@ -1435,30 +1468,44 @@ def run_stage2_tier(
     micro_bs: int | None = None,
     grad_accum: int | None = None,
     code_flips: bool = True,
+    devices: list[torch.device] | None = None,
 ) -> Path:
     t0 = time.time()
     if out_gguf is None:
         out_gguf = s1_gguf.with_name(s1_gguf.name.replace("-S1.gguf", ".gguf"))
 
-    dev = torch.device("cuda")
-    total_vram = torch.cuda.get_device_properties(dev).total_memory
-    total_gb = total_vram / (1024 ** 3)
+    devs = list(devices) if devices else [torch.device("cuda:0")]
+    dev = devs[0]
+    head_dev = devs[-1]
+    head_vram = torch.cuda.get_device_properties(head_dev).total_memory
+    head_gb = head_vram / (1024 ** 3)
+    min_gb = min(torch.cuda.get_device_properties(d).total_memory / (1024 ** 3) for d in devs)
+    tot_vram_gb = sum(torch.cuda.get_device_properties(d).total_memory / (1024 ** 3) for d in devs)
     if micro_bs is None or grad_accum is None:
-        if total_gb >= 32.0:
+        if min_gb >= 32.0:
             micro_bs, grad_accum = 4, 4
-        elif total_gb >= 15.0:
+        elif min_gb >= 15.0:
             micro_bs, grad_accum = 2, 8
         else:
             micro_bs, grad_accum = 1, 16
 
     print(
         f"[Qwen3.5 S2] Starting V11+ KL Recovery: {s1_gguf.name} -> {out_gguf.name} "
-        f"({steps} steps, bs={micro_bs}x{grad_accum}, VRAM={total_gb:.1f} GiB, flips={code_flips})",
+        f"({steps} steps, bs={micro_bs}x{grad_accum}, GPUs={len(devs)}, VRAM={tot_vram_gb:.1f} GiB, flips={code_flips})",
         flush=True,
     )
 
-    eng = q4f.SM120Qwen4FormatEngine(dev)
-    gg = Qwen35GGUF(s1_gguf, eng=eng)
+    gg_probe = Qwen35GGUF(s1_gguf)
+    has_nvfp4 = any(e.qtype == nv4.GGML_TYPE_NVFP4 for e in gg_probe.tensors.values())
+    n_layers_probe = gg_probe.n_layers
+    gg_probe.close()
+
+    pool = mgpu.EnginePool(devs, correction_passes=3, need_nvfp4=has_nvfp4)
+    gg = Qwen35GGUF(s1_gguf, eng=pool.fmt_engine(dev))
+    layer_devs = mgpu.split_layer_devices(n_layers_probe, devs)
+    if len(devs) > 1:
+        dist_str = ", ".join(f"cuda:{d.index}={sum(1 for ld in layer_devs if ld == d)}L" for d in devs)
+        print(f"[Qwen3.5 S2 Multi-GPU] Pipeline layer split: {dist_str} (+ LM head on cuda:{head_dev.index})", flush=True)
 
     tc = torch.load(cache_dir / "teacher_qwen35_f07_train.pt", map_location="cpu", weights_only=False)
     tr_ids = torch.cat([tc["fineweb"]["ids"], tc["code_math"]["ids"]], dim=0)
@@ -1470,24 +1517,33 @@ def run_stage2_tier(
     lc_tr = tc.get("longctx")
     del tc
 
-    has_nvfp4 = any(e.qtype == nv4.GGML_TYPE_NVFP4 for e in gg.tensors.values())
-    nv_gran = 16 if total_gb >= 24.0 else 64
-    # Adaptive GPU-resident byte budget: reserve headroom for activations + 248k LM head (6 GB fwd+bwd) + Adam + Windows DWM
-    reserve_gb = (11.5 if has_nvfp4 else 10.5) if total_gb < 20.0 else (10.0 if (has_nvfp4 and total_gb < 40.0) else (8.0 if total_gb < 40.0 else 16.0))
-    gpu_raw_budget = max(0, total_vram - int(reserve_gb * (1024 ** 3)))
-    gpu_raw_used = 0
+    nv_gran = 16 if min_gb >= 24.0 else 64
+    # Per-GPU adaptive GPU-resident byte budget (reserve extra headroom on head_dev for 248k LM head + logits)
+    gpu_raw_budget: dict[int, int] = {}
+    gpu_raw_used: dict[int, int] = {}
+    for d in devs:
+        d_idx = d.index if d.index is not None else 0
+        d_vram = torch.cuda.get_device_properties(d).total_memory
+        d_gb = d_vram / (1024 ** 3)
+        if d == head_dev:
+            res_gb = (11.5 if has_nvfp4 else 10.5) if d_gb < 20.0 else (10.0 if (has_nvfp4 and d_gb < 40.0) else (8.0 if d_gb < 40.0 else 16.0))
+        else:
+            res_gb = (5.5 if has_nvfp4 else 4.5) if d_gb < 20.0 else (6.0 if d_gb < 40.0 else 10.0)
+        gpu_raw_budget[d_idx] = max(0, d_vram - int(res_gb * (1024 ** 3)))
+        gpu_raw_used[d_idx] = 0
 
     emb_cpu = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
-    out_norm_p = nn.Parameter(gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32))
+    out_norm_p = nn.Parameter(gg.load_tensor("output_norm.weight", device=head_dev, dtype=torch.float32))
 
+    head_idx = head_dev.index if head_dev.index is not None else 0
     lm_e = gg.tensors[gg.output_name]
     lm_fmt = gguf.GGMLQuantizationType(lm_e.qtype).name
     lm_qk = 32 if lm_fmt == "Q8_0" else QK_K
     lm_raw = gg.load_raw_u8(gg.output_name, device="cpu").view(lm_e.shape_pt[0], lm_e.shape_pt[1] // lm_qk, -1)
-    lm_on_gpu = (gpu_raw_used + lm_raw.numel() <= gpu_raw_budget)
+    lm_on_gpu = (gpu_raw_used[head_idx] + lm_raw.numel() <= gpu_raw_budget[head_idx])
     if lm_on_gpu:
-        gpu_raw_used += lm_raw.numel()
-    lm_wrap = QuantWeightWrapper(gg.output_name, lm_fmt, lm_raw, lm_e.shape_pt, dev, eng, keep_on_gpu=lm_on_gpu)
+        gpu_raw_used[head_idx] += lm_raw.numel()
+    lm_wrap = QuantWeightWrapper(gg.output_name, lm_fmt, lm_raw, lm_e.shape_pt, head_dev, pool.fmt_engine(head_dev), keep_on_gpu=lm_on_gpu)
     # If tied embeddings, keep LM scales frozen so token_embd & output stay strictly coupled
     if not gg.has_output:
         lm_wrap.s_d = None
@@ -1499,8 +1555,11 @@ def run_stage2_tier(
     ssm_params: list[nn.Parameter] = []
 
     for il in range(gg.n_layers):
+        ldev = layer_devs[il]
+        lidx = ldev.index if ldev.index is not None else 0
+        leng = pool.fmt_engine(ldev)
         pfx = f"blk.{il}."
-        ld: dict[str, Any] = {"quant": {}, "norms": {}, "ssm": {}, "frozen": {}}
+        ld: dict[str, Any] = {"device": ldev, "quant": {}, "norms": {}, "ssm": {}, "frozen": {}}
         for tname, entry in gg.tensors.items():
             if not tname.startswith(pfx):
                 continue
@@ -1509,29 +1568,29 @@ def run_stage2_tier(
                 continue
             fmt_name = "NVFP4" if entry.qtype == nv4.GGML_TYPE_NVFP4 else gguf.GGMLQuantizationType(entry.qtype).name
             if sub in NORM_TRAINABLE_SFX:
-                p = nn.Parameter(gg.load_tensor(tname, device=dev, dtype=torch.float32))
+                p = nn.Parameter(gg.load_tensor(tname, device=ldev, dtype=torch.float32))
                 ld["norms"][sub] = p
                 norm_params.append(p)
             elif sub in SSM_TRAINABLE_SFX:
-                p = nn.Parameter(gg.load_tensor(tname, device=dev, dtype=torch.float32))
+                p = nn.Parameter(gg.load_tensor(tname, device=ldev, dtype=torch.float32))
                 ld["ssm"][sub] = p
                 ssm_params.append(p)
             elif sub in SSM_FROZEN_SFX:
                 is_f32 = sub == "ssm_norm.weight"
-                ld["frozen"][sub] = gg.load_tensor(tname, device=dev, dtype=(torch.float32 if is_f32 else torch.bfloat16))
+                ld["frozen"][sub] = gg.load_tensor(tname, device=ldev, dtype=(torch.float32 if is_f32 else torch.bfloat16))
             elif sub in QUANT_SFX and (fmt_name == "NVFP4" or fmt_name in SB_SCALE_LAYOUT):
                 qk = nv4.QK_NVFP4 if fmt_name == "NVFP4" else (32 if fmt_name == "Q8_0" else QK_K)
                 raw = gg.load_raw_u8(tname, device="cpu").view(*entry.shape_pt[:-1], entry.shape_pt[-1] // qk, -1)
-                on_gpu = (gpu_raw_used + raw.numel() <= gpu_raw_budget)
+                on_gpu = (gpu_raw_used[lidx] + raw.numel() <= gpu_raw_budget[lidx])
                 if on_gpu:
-                    gpu_raw_used += raw.numel()
+                    gpu_raw_used[lidx] += raw.numel()
                 s2_val = 1.0
                 if fmt_name == "NVFP4":
                     sn = nv4.scale_name_for(tname)
                     if sn in gg.tensors:
                         s2_val = float(gg.load_tensor(sn, device="cpu", dtype=torch.float32).item())
                 wrap = QuantWeightWrapper(
-                    tname, fmt_name, raw, entry.shape_pt, dev, eng,
+                    tname, fmt_name, raw, entry.shape_pt, ldev, leng,
                     keep_on_gpu=on_gpu, scale2=s2_val, nvfp4_sub_granularity=nv_gran,
                 )
                 ld["quant"][sub] = wrap
@@ -1545,10 +1604,12 @@ def run_stage2_tier(
 
     n_gpu = sum(1 for ld in layers_meta for w in ld["quant"].values() if w.on_gpu) + (1 if lm_wrap.on_gpu else 0)
     n_tot_q = sum(len(ld["quant"]) for ld in layers_meta) + 1
+    tot_raw_used = sum(gpu_raw_used.values())
+    vram_alloc_str = "+".join(f"{torch.cuda.memory_allocated(d)/1e9:.2f}" for d in devs)
     print(
-        f"[Qwen3.5 S2] Ready in {time.time()-t0:.1f}s | GPU-resident={n_gpu}/{n_tot_q} ({gpu_raw_used/1e9:.2f} GB) | "
+        f"[Qwen3.5 S2] Ready in {time.time()-t0:.1f}s | GPU-resident={n_gpu}/{n_tot_q} ({tot_raw_used/1e9:.2f} GB) | "
         f"scales(d+dm)={sum(p.numel() for p in scale_params)/1e6:.2f}M | ssm={sum(p.numel() for p in ssm_params)} | "
-        f"VRAM={torch.cuda.memory_allocated()/1e9:.2f} GB",
+        f"VRAM={vram_alloc_str} GB",
         flush=True,
     )
 
@@ -1560,6 +1621,7 @@ def run_stage2_tier(
         ],
         betas=(0.9, 0.95),
         eps=1e-8,
+        fused=False,
     )
     warmup = max(1, min(5, steps // 8))
     def lr_lambda(st: int) -> float:
@@ -1592,23 +1654,25 @@ def run_stage2_tier(
     rng = torch.Generator().manual_seed(2026)
 
     def _compute_mb_loss(ids_mb, ti_mb, tlp_mb, t16_mb=None, w_mb=None):
-        x = emb_cpu[ids_mb].to(device=dev, dtype=torch.bfloat16)
+        x = emb_cpu[ids_mb].to(device=layer_devs[0], dtype=torch.bfloat16)
         x.requires_grad_(True)
         for il in range(gg.n_layers):
+            x = mgpu.move_tensor(x, layer_devs[il])
             x = checkpoint(layer_fns[il], x, use_reentrant=False)
+        x = mgpu.move_tensor(x, head_dev)
         h = rms_norm(x, out_norm_p, gg.rms_eps)
-        lm_w = lm_wrap.materialize(dev)
+        lm_w = lm_wrap.materialize(head_dev)
 
         B0, T0, D0 = h.shape
         h_flat = h.reshape(B0 * T0, D0)
-        ti_flat = ti_mb.reshape(B0 * T0, -1).to(dev, dtype=torch.long)
-        tlp_flat = tlp_mb.reshape(B0 * T0, -1).to(dev, dtype=torch.float32)
-        t16_flat = t16_mb.reshape(B0 * T0, -1).to(dev, dtype=torch.float32) if t16_mb is not None else None
-        wt_flat = w_mb.reshape(B0 * T0).to(dev, dtype=torch.float32) if w_mb is not None else None
+        ti_flat = ti_mb.reshape(B0 * T0, -1).to(head_dev, dtype=torch.long)
+        tlp_flat = tlp_mb.reshape(B0 * T0, -1).to(head_dev, dtype=torch.float32)
+        t16_flat = t16_mb.reshape(B0 * T0, -1).to(head_dev, dtype=torch.float32) if t16_mb is not None else None
+        wt_flat = w_mb.reshape(B0 * T0).to(head_dev, dtype=torch.float32) if w_mb is not None else None
         wt_tot = wt_flat.sum().clamp_min(1e-6) if wt_flat is not None else float(B0 * T0)
 
-        mb_loss = torch.zeros((), device=dev, dtype=torch.float32)
-        tok_chunk = 256 if total_gb < 20.0 else 512
+        mb_loss = torch.zeros((), device=head_dev, dtype=torch.float32)
+        tok_chunk = 256 if head_gb < 20.0 else 512
         for c0 in range(0, B0 * T0, tok_chunk):
             c1 = min(c0 + tok_chunk, B0 * T0)
             wc = wt_flat[c0:c1] if wt_flat is not None else None
@@ -1655,7 +1719,7 @@ def run_stage2_tier(
             (mb_loss / grad_accum).backward()
             loss_val += float(mb_loss.item()) / grad_accum
 
-        torch.nn.utils.clip_grad_norm_(scale_params + norm_params + ssm_params, 1.0)
+        mgpu.clip_grad_norm_multi_device(scale_params + norm_params + ssm_params, 1.0)
         opt.step()
         sched.step()
         if step >= ema_start:
@@ -1691,7 +1755,7 @@ def run_stage2_tier(
                 lm_wrap.s_d.detach().clamp(0.5, 2.0).cpu(),
                 (lm_wrap.s_dm.detach().clamp(0.5, 2.0).cpu() if lm_wrap.s_dm is not None else None),
             )
-            lm_wrap.raw_fast = lm_wrap.raw_cpu.to(dev) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
+            lm_wrap.raw_fast = lm_wrap.raw_cpu.to(lm_wrap.device) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
             lm_wrap.s_d = None
             lm_wrap.s_dm = None
         for ld in layers_meta:
@@ -1703,7 +1767,7 @@ def run_stage2_tier(
                             s_sub = s_sub.repeat_interleave(4, dim=-1)
                         s_ten = float(wrap.s_t.detach().clamp(0.5, 2.0).item()) if wrap.s_t is not None else 1.0
                         wrap.raw_cpu, wrap.scale2 = nv4.fold_nvfp4_scales(wrap.raw_cpu, wrap.scale2, s_sub, s_ten)
-                        wrap.raw_fast = wrap.raw_cpu.to(dev) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
+                        wrap.raw_fast = wrap.raw_cpu.to(wrap.device) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
                         wrap.s_d = None
                         wrap.s_t = None
                     else:
@@ -1712,7 +1776,7 @@ def run_stage2_tier(
                             wrap.s_d.detach().clamp(0.5, 2.0).cpu(),
                             (wrap.s_dm.detach().clamp(0.5, 2.0).cpu() if wrap.s_dm is not None else None),
                         )
-                        wrap.raw_fast = wrap.raw_cpu.to(dev) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
+                        wrap.raw_fast = wrap.raw_cpu.to(wrap.device) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
                         wrap.s_d = None
                         wrap.s_dm = None
 
@@ -1726,7 +1790,7 @@ def run_stage2_tier(
         @torch.no_grad()
         def _quick_val_kl() -> float:
             tot_kl, n_dom = 0.0, 0
-            lm_w_v = lm_wrap.materialize(dev)
+            lm_w_v = lm_wrap.materialize(head_dev)
             for dom in ("fineweb", "wikitext2", "code_math", "longctx"):
                 if dom not in val_d:
                     continue
@@ -1735,12 +1799,14 @@ def run_stage2_tier(
                 d_kl = 0.0
                 for s0 in range(0, ids_v.shape[0], bs_v):
                     s1 = min(s0 + bs_v, ids_v.shape[0])
-                    x = emb_cpu[ids_v[s0:s1]].to(dev, dtype=torch.bfloat16)
+                    x = emb_cpu[ids_v[s0:s1]].to(layer_devs[0], dtype=torch.bfloat16)
                     for il in range(gg.n_layers):
+                        x = mgpu.move_tensor(x, layer_devs[il])
                         x = layer_fns[il](x)
+                    x = mgpu.move_tensor(x, head_dev)
                     h = rms_norm(x, out_norm_p, gg.rms_eps).reshape(-1, gg.n_embd)
-                    ti_v = val_d[dom]["top_idx"][s0:s1].reshape(-1, 64).to(dev, dtype=torch.long)
-                    tlp_v = val_d[dom]["top_lp"][s0:s1].reshape(-1, 64).to(dev, dtype=torch.float32)
+                    ti_v = val_d[dom]["top_idx"][s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.long)
+                    tlp_v = val_d[dom]["top_lp"][s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.float32)
                     for c0 in range(0, h.shape[0], 256):
                         c1 = min(c0 + 256, h.shape[0])
                         logits = F.linear(h[c0:c1], lm_w_v).float()
@@ -1753,15 +1819,15 @@ def run_stage2_tier(
             val_before = _quick_val_kl()
             backup_cpu: dict[str, torch.Tensor] = {}
             tot_flips = 0
-            blk_step = 4 if total_gb < 20.0 else 8
-            cf_bs = 2 if total_gb < 20.0 else 4
+            blk_step = 4 if min_gb < 20.0 else 8
+            cf_bs = 2 if min_gb < 20.0 else 4
             for blk0 in range(0, gg.n_layers, blk_step):
                 blk1 = min(blk0 + blk_step, gg.n_layers)
                 w_params: dict[str, nn.Parameter] = {}
                 for il in range(blk0, blk1):
                     for wrap in layers_meta[il]["quant"].values():
                         if wrap.fmt in supported_cf:
-                            w_params[wrap.name] = nn.Parameter(wrap.materialize(dev).detach())
+                            w_params[wrap.name] = nn.Parameter(wrap.materialize(wrap.device).detach())
                 if not w_params:
                     continue
 
@@ -1786,14 +1852,16 @@ def run_stage2_tier(
                     n_chunks = math.ceil((fsl.stop - fsl.start) / cf_bs)
                     for s0 in range(fsl.start, fsl.stop, cf_bs):
                         s1 = min(s0 + cf_bs, fsl.stop)
-                        x = emb_cpu[tr_ids[s0:s1]].to(dev, dtype=torch.bfloat16).requires_grad_(True)
+                        x = emb_cpu[tr_ids[s0:s1]].to(layer_devs[0], dtype=torch.bfloat16).requires_grad_(True)
                         for il in range(gg.n_layers):
+                            x = mgpu.move_tensor(x, layer_devs[il])
                             x = checkpoint(cf_fns[il], x, use_reentrant=False)
+                        x = mgpu.move_tensor(x, head_dev)
                         h = rms_norm(x, out_norm_p.detach(), gg.rms_eps).reshape(-1, gg.n_embd)
-                        lm_w_c = lm_wrap.materialize(dev).detach()
-                        ti_f = tr_ti[s0:s1].reshape(-1, 64).to(dev, dtype=torch.long)
-                        tlp_f = tr_tlp[s0:s1].reshape(-1, 64).to(dev, dtype=torch.float32)
-                        mb = torch.zeros((), device=dev, dtype=torch.float32)
+                        lm_w_c = lm_wrap.materialize(head_dev).detach()
+                        ti_f = tr_ti[s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.long)
+                        tlp_f = tr_tlp[s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.float32)
+                        mb = torch.zeros((), device=head_dev, dtype=torch.float32)
                         for c0 in range(0, h.shape[0], 256):
                             c1 = min(c0 + 256, h.shape[0])
                             logits = F.linear(h[c0:c1], lm_w_c).float()
@@ -1801,7 +1869,9 @@ def run_stage2_tier(
                         (mb / float(n_chunks)).backward()
                     g_folds.append({k: (p.grad.detach().clone() if p.grad is not None else None) for k, p in w_params.items()})
                 del w_params, cf_fns
-                torch.cuda.empty_cache()
+                for d in devs:
+                    with torch.cuda.device(d):
+                        torch.cuda.empty_cache()
 
                 for il in range(blk0, blk1):
                     for wrap in layers_meta[il]["quant"].values():
@@ -1811,7 +1881,7 @@ def run_stage2_tier(
                         if ga is None or gb is None:
                             continue
                         backup_cpu[wrap.name] = wrap.raw_cpu.clone()
-                        r_dev = wrap.raw_fast if wrap.on_gpu else wrap.raw_cpu.to(dev)
+                        r_dev = wrap.raw_fast if wrap.on_gpu else wrap.raw_cpu.to(wrap.device)
                         nf_tot = 0
                         if wrap.fmt == "NVFP4":
                             r_dev, nf = nv4.proximal_code_flips_nvfp4(r_dev, wrap.scale2, ga, gb, mu_scale=6.0, min_rel_gain=1e-2, max_frac=0.005)
@@ -1830,7 +1900,7 @@ def run_stage2_tier(
 
             # Also run Win-5 LM head (output.weight) sub-block & discrete polish (chunked, low VRAM!)
             if gg.has_output and lm_wrap.fmt in supported_cf:
-                lm_p = nn.Parameter(lm_wrap.materialize(dev).detach())
+                lm_p = nn.Parameter(lm_wrap.materialize(head_dev).detach())
                 g_lm_folds = []
                 for fsl in (slice(0, 12), slice(12, 24)):
                     lm_p.grad = None
@@ -1838,12 +1908,14 @@ def run_stage2_tier(
                     for s0 in range(fsl.start, fsl.stop, cf_bs):
                         s1 = min(s0 + cf_bs, fsl.stop)
                         with torch.no_grad():
-                            x = emb_cpu[tr_ids[s0:s1]].to(dev, dtype=torch.bfloat16)
+                            x = emb_cpu[tr_ids[s0:s1]].to(layer_devs[0], dtype=torch.bfloat16)
                             for il in range(gg.n_layers):
+                                x = mgpu.move_tensor(x, layer_devs[il])
                                 x = layer_fns[il](x)
+                            x = mgpu.move_tensor(x, head_dev)
                             h = rms_norm(x, out_norm_p.detach(), gg.rms_eps).reshape(-1, gg.n_embd)
-                        ti_f = tr_ti[s0:s1].reshape(-1, 64).to(dev, dtype=torch.long)
-                        tlp_f = tr_tlp[s0:s1].reshape(-1, 64).to(dev, dtype=torch.float32)
+                        ti_f = tr_ti[s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.long)
+                        tlp_f = tr_tlp[s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.float32)
                         for c0 in range(0, h.shape[0], 256):
                             c1 = min(c0 + 256, h.shape[0])
                             logits = F.linear(h[c0:c1], lm_p).float()
@@ -1851,16 +1923,17 @@ def run_stage2_tier(
                             ckl.backward()
                     g_lm_folds.append(lm_p.grad.detach().cpu().clone() if lm_p.grad is not None else None)
                 del lm_p
-                torch.cuda.empty_cache()
+                with torch.cuda.device(head_dev):
+                    torch.cuda.empty_cache()
                 if g_lm_folds[0] is not None and g_lm_folds[1] is not None:
                     backup_cpu["output.weight"] = lm_wrap.raw_cpu.clone()
                     r_lm_new = lm_wrap.raw_cpu.clone()
                     nf_lm = 0
                     for r0 in range(0, r_lm_new.shape[0], 32768):
                         r1 = min(r0 + 32768, r_lm_new.shape[0])
-                        rc = r_lm_new[r0:r1].to(dev)
-                        ga_c = g_lm_folds[0][r0:r1].to(dev)
-                        gb_c = g_lm_folds[1][r0:r1].to(dev)
+                        rc = r_lm_new[r0:r1].to(head_dev)
+                        ga_c = g_lm_folds[0][r0:r1].to(head_dev)
+                        gb_c = g_lm_folds[1][r0:r1].to(head_dev)
                         if lm_wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
                             rc, n_sb = v11.proximal_subblock_updates_k(lm_wrap.fmt, rc, ga_c, gb_c, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.02)
                             nf_lm += n_sb
@@ -1870,7 +1943,7 @@ def run_stage2_tier(
                         r_lm_new[r0:r1].copy_(rc.cpu())
                     if nf_lm > 0:
                         lm_wrap.raw_cpu = r_lm_new
-                        lm_wrap.raw_fast = r_lm_new.to(dev) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
+                        lm_wrap.raw_fast = r_lm_new.to(head_dev) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
                         tot_flips += nf_lm
                 del g_lm_folds
 
@@ -1880,12 +1953,12 @@ def run_stage2_tier(
             else:
                 if "output.weight" in backup_cpu:
                     lm_wrap.raw_cpu = backup_cpu["output.weight"]
-                    lm_wrap.raw_fast = lm_wrap.raw_cpu.to(dev) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
+                    lm_wrap.raw_fast = lm_wrap.raw_cpu.to(lm_wrap.device) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
                 for ld in layers_meta:
                     for wrap in ld["quant"].values():
                         if wrap.name in backup_cpu:
                             wrap.raw_cpu = backup_cpu[wrap.name]
-                            wrap.raw_fast = wrap.raw_cpu.to(dev) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
+                            wrap.raw_fast = wrap.raw_cpu.to(wrap.device) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
                 print(f"  [Qwen3.5 S2 Flips] ROLLED BACK {tot_flips:,} updates (val_KL {val_before:.5f} -> {val_after:.5f}, {time.time()-t_cf:.1f}s)", flush=True)
             del backup_cpu
 

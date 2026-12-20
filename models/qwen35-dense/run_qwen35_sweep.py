@@ -118,6 +118,8 @@ def main():
     ap.add_argument("--keep-local", action="store_true", help="Keep finished local GGUFs after HF upload")
     ap.add_argument("--keep-safetensors", action="store_true", help="Keep raw HF safetensors after BF16 GGUF conversion")
     ap.add_argument("--rebuild-existing", action="store_true", help="Rebuild tiers even if already present on HF")
+    ap.add_argument("--multi-gpu", action="store_true", help="EXPERIMENTAL: use all visible local CUDA GPUs (Stage 1 parallel projections + Stage 2 pipeline split)")
+    ap.add_argument("--devices", type=int, nargs="+", default=None, help="EXPERIMENTAL: explicit local CUDA device indices, e.g. --devices 0 1")
     args = ap.parse_args()
 
     repo_short = args.base_model.rstrip("/").split("/")[-1]
@@ -166,7 +168,11 @@ def main():
         hf_uploader.upload_aux_file(mmproj_gguf, remote_name=mmproj_gguf.name)
 
     import torch
+    from fiskq import multi_gpu as mgpu
     import qwen35_fiskq as q35
+
+    devices = mgpu.resolve_devices(args.devices, multi_gpu=args.multi_gpu)
+    mgpu.announce_multi_gpu(devices)
 
     # 1. Exact llama.cpp parity check
     q35.sanity_check_parity(bf16_gguf, hf_dir)
@@ -199,11 +205,11 @@ def main():
                 if stale.exists():
                     stale.unlink()
 
-        s1_gguf = q35.run_stage1_tier(t, alloc_paths[t], bf16_gguf, cache_dir, out_dir, model_prefix=model_prefix)
+        s1_gguf = q35.run_stage1_tier(t, alloc_paths[t], bf16_gguf, cache_dir, out_dir, model_prefix=model_prefix, devices=devices)
         ev_s1 = q35.evaluate_gguf_kl(s1_gguf, cache_dir)
 
         if args.steps > 0:
-            s2_gguf = q35.run_stage2_tier(s1_gguf, cache_dir, steps=args.steps)
+            s2_gguf = q35.run_stage2_tier(s1_gguf, cache_dir, steps=args.steps, devices=devices)
             ev_s2 = q35.evaluate_gguf_kl(s2_gguf, cache_dir)
         else:
             s2_gguf, ev_s2 = s1_gguf, ev_s1

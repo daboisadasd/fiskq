@@ -21,6 +21,7 @@ import build_qwen38_v3_sm120 as b3
 import sm120_gguf_qwen4_formats as q4f
 bld.GGML_TYPE_SPEC[39] = (32, 17)  # GGML_TYPE_MXFP4 (untouched MTP blk.40 experts)
 b3.bld.GGML_TYPE_SPEC[39] = (32, 17)  # Same for AsyncGGUFWriter's imported bld module
+from fiskq import multi_gpu as mgpu
 from fiskq import v11_upgrades as v11
 from nemochonk_model import (
     NemoChonkGGUF,
@@ -203,6 +204,7 @@ def run_nemochonk_stage1(
     n_calib_seqs: int = 512,
     gptaq_beta: float = 0.25,
     stream_ckpt_every: int = 10,
+    devices: list[torch.device] | None = None,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_gguf = out_dir / f"NemoChonk-Nano-95B-A7B-FiskQ-{tier_name}-S1.gguf"
@@ -218,9 +220,10 @@ def run_nemochonk_stage1(
     n_seq, seq_len = calib.shape
     N_tok = n_seq * seq_len
 
-    dev = torch.device("cuda")
-    eng = q4f.SM120Qwen4FormatEngine(dev)
-    eng.correction_passes = 3
+    devs = list(devices) if devices else [torch.device("cuda:0")]
+    dev = devs[0]
+    pool = mgpu.EnginePool(devs, correction_passes=3)
+    eng = pool.fmt_engine(dev)
     gg = NemoChonkGGUF(gguf_path, format_engine=eng)
 
     # Resume state if checkpoint exists!
@@ -291,19 +294,35 @@ def run_nemochonk_stage1(
             cq = wide_read(S_q[s0:s1].to(dev), w_q["hc_attn_read.weight"], w_q["attn_norm.weight"], gg.rms_eps).reshape(-1, D)
             acc_a.update(cq, cf, is_second_half=((s0 // bs) % 2 == 1))
         Hr_a, Hd_a, Heff_a, _ = acc_a.finalize(gptaq_beta=gptaq_beta)
-        in_projs = ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight") if is_gdp else ("attn_q.weight", "attn_k.weight", "attn_v.weight")
-        in_fmts = tuple(alloc[f"blk.{il}.{sfx}"] for sfx in in_projs if f"blk.{il}.{sfx}" in alloc)
-        h_cache_a = eng.prepare_projection_cache(Hr_a, in_fmts) if in_fmts else None
-        for sfx in in_projs:
-            gn = f"blk.{il}.{sfx}"
-            if gn not in alloc:
-                continue
-            fmt = alloc[gn]
-            W = w_fp[sfx].float()
-            raw, Wq = eng.quantize_cd_vp(fmt, W, Hr_a, Hd_a, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W, Heff_a), h_cache=h_cache_a)
-            blk_raw[gn] = raw.cpu()
-            w_q[sfx] = Wq.to(torch.bfloat16)
-        del acc_a, Hr_a, Hd_a, Heff_a, h_cache_a
+        in_projs = [sfx for sfx in (("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight") if is_gdp else ("attn_q.weight", "attn_k.weight", "attn_v.weight")) if f"blk.{il}.{sfx}" in alloc]
+        if len(devs) == 1 or len(in_projs) <= 1:
+            in_fmts = tuple(alloc[f"blk.{il}.{sfx}"] for sfx in in_projs)
+            h_cache_a = eng.prepare_projection_cache(Hr_a, in_fmts) if in_fmts else None
+            for sfx in in_projs:
+                gn = f"blk.{il}.{sfx}"
+                fmt = alloc[gn]
+                W = w_fp[sfx].float()
+                raw, Wq = eng.quantize_cd_vp(fmt, W, Hr_a, Hd_a, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W, Heff_a), h_cache=h_cache_a)
+                blk_raw[gn] = raw.cpu()
+                w_q[sfx] = Wq.to(torch.bfloat16)
+            del h_cache_a
+        else:
+            Hr_ac, Hd_ac, Heff_ac = Hr_a.cpu(), Hd_a.cpu(), Heff_a.cpu()
+            items_a = [(sfx, f"blk.{il}.{sfx}", alloc[f"blk.{il}.{sfx}"], w_fp[sfx].float().cpu()) for sfx in in_projs]
+
+            def _proj_worker(d: torch.device, item):
+                sfx_k, gn_k, fmt_k, W_c = item
+                Wd = W_c.to(d)
+                raw_d, Wq_d = pool.fmt_engine(d).quantize_cd_vp(
+                    fmt_k, Wd, Hr_ac.to(d), Hd_ac.to(d),
+                    sweeps=_sweeps_for(fmt_k), HW_target=torch.matmul(Wd, Heff_ac.to(d)),
+                )
+                return (sfx_k, gn_k, raw_d.cpu(), Wq_d.to(torch.bfloat16).cpu())
+
+            for sfx_k, gn_k, raw_c, Wq_c in mgpu.parallel_device_map(devs, _proj_worker, items_a):
+                blk_raw[gn_k] = raw_c
+                w_q[sfx_k] = Wq_c.to(dev)
+        del acc_a, Hr_a, Hd_a, Heff_a
 
         # --- Step 2: Mixer output projection (Split-Half EB Hessian + Offline Channel Smoothing on GDP ssm_norm!) ---
         o_in = w_fp["attn_output.weight"].shape[1]
@@ -526,22 +545,48 @@ def run_nemochonk_stage1(
                 W_dn_cpu = w_fp["ffn_down_exps.weight"]
                 torch.cuda.empty_cache()
 
-                # 3d. Quantize all routed experts on local GPU (Gold Qwen4 gamma=2 router weights + EB blend!)
+                # 3d. Quantize all routed experts across 1+ local GPUs (Gold Qwen4 gamma=2 router weights + EB blend!)
                 t_exp = time.time()
-                raw_up_all, raw_dn_all, Wuq_all, Wdq_all = quantize_nemochonk_experts_slice_local(
-                    eng,
-                    W_up_cpu, W_dn_cpu,
-                    zq_all, zf_all, H_lat, H_lat_fq,
-                    t_sorted, offsets,
-                    fmt_eu, fmt_ed, gptaq_beta=gptaq_beta, relu_clamp=gg.relu_clamp,
-                    sorted_prob_slice=p_sorted,
-                )
+                if len(devs) == 1 or (fmt_eu == "MXFP4" and fmt_ed == "MXFP4"):
+                    raw_up_all, raw_dn_all, Wuq_all, Wdq_all = quantize_nemochonk_experts_slice_local(
+                        eng,
+                        W_up_cpu, W_dn_cpu,
+                        zq_all, zf_all, H_lat, H_lat_fq,
+                        t_sorted, offsets,
+                        fmt_eu, fmt_ed, gptaq_beta=gptaq_beta, relu_clamp=gg.relu_clamp,
+                        sorted_prob_slice=p_sorted,
+                    )
+                    mode_tag = "native MXFP4 passthrough" if (fmt_eu == "MXFP4" and fmt_ed == "MXFP4") else "local"
+                else:
+                    H_lat_cpu = H_lat.cpu()
+                    H_lat_fq_cpu = H_lat_fq.cpu()
+                    shards = mgpu.shard_range(gg.n_expert, len(devs))
+
+                    def _exp_worker(d: torch.device, rng_e: tuple[int, int]):
+                        e0, e1 = rng_e
+                        tok0, tok1 = offsets[e0], offsets[e1]
+                        sub_offs = [offsets[e] - tok0 for e in range(e0, e1 + 1)]
+                        return quantize_nemochonk_experts_slice_local(
+                            pool.fmt_engine(d),
+                            W_up_cpu[e0:e1], W_dn_cpu[e0:e1],
+                            zq_all, zf_all, H_lat_cpu.to(d), H_lat_fq_cpu.to(d),
+                            t_sorted[tok0:tok1], sub_offs,
+                            fmt_eu, fmt_ed, gptaq_beta=gptaq_beta, relu_clamp=gg.relu_clamp,
+                            sorted_prob_slice=p_sorted[tok0:tok1],
+                        )
+
+                    shard_res = mgpu.parallel_device_map(devs, _exp_worker, shards)
+                    raw_up_all = None if fmt_eu == "MXFP4" else torch.cat([r[0] for r in shard_res], dim=0)
+                    raw_dn_all = None if fmt_ed == "MXFP4" else torch.cat([r[1] for r in shard_res], dim=0)
+                    Wuq_all = W_up_cpu if fmt_eu == "MXFP4" else torch.cat([r[2] for r in shard_res], dim=0)
+                    Wdq_all = W_dn_cpu if fmt_ed == "MXFP4" else torch.cat([r[3] for r in shard_res], dim=0)
+                    mode_tag = f"{len(devs)}-GPU parallel"
 
                 if raw_up_all is not None:
                     blk_raw[f"blk.{il}.ffn_up_exps.weight"] = raw_up_all
                 if raw_dn_all is not None:
                     blk_raw[f"blk.{il}.ffn_down_exps.weight"] = raw_dn_all
-                print(f"    [MoE L{il:02d}] 512 experts ({fmt_eu}/{fmt_ed}) in {time.time()-t_exp:.1f}s ({'native MXFP4 passthrough' if (fmt_eu == 'MXFP4' and fmt_ed == 'MXFP4') else 'local'})", flush=True)
+                print(f"    [MoE L{il:02d}] 512 experts ({fmt_eu}/{fmt_ed}) in {time.time()-t_exp:.1f}s ({mode_tag})", flush=True)
 
                 # 3e. Quantize ffn_latent_up using exact routed output Hessian (post-ffn_routed_norm)!
                 # Accumulate routed_acc directly on GPU (eliminates 1024 CPU index_add_ stalls & duplicate MXFP4 copies!)
@@ -685,9 +730,16 @@ if __name__ == "__main__":
     ap.add_argument("--tier", default="IQ3_XXS")
     ap.add_argument("--alloc-json", type=Path, default=None)
     ap.add_argument("--n-calib-seqs", type=int, default=512)
+    ap.add_argument("--stream-ckpt-every", type=int, default=10)
+    ap.add_argument("--multi-gpu", action="store_true")
+    ap.add_argument("--devices", type=int, nargs="+", default=None)
     args = ap.parse_args()
+    devs = mgpu.resolve_devices(args.devices, multi_gpu=args.multi_gpu)
+    mgpu.announce_multi_gpu(devs)
     ap_path = args.alloc_json or (DEFAULT_ALLOC_DIR / f"nemochonk_alloc_{args.tier}.json")
     run_nemochonk_stage1(
         args.tier, ap_path,
         n_calib_seqs=args.n_calib_seqs,
+        stream_ckpt_every=args.stream_ckpt_every,
+        devices=devs,
     )

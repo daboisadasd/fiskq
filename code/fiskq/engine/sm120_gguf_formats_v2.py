@@ -1496,7 +1496,7 @@ class SM120EightFormatEngine(base5.SM120FiveFormatEngine):
         t0 = time.perf_counter()
         nvrtc = self.base_kernels.nvrtc
         cuda = self.base_kernels.cuda
-        maj, minor = torch.cuda.get_device_capability(0)
+        maj, minor = torch.cuda.get_device_capability(self.device)
         prog = ctypes.c_void_p()
         if not (nvrtc.nvrtcCreateProgram(
             ctypes.byref(prog), CUDA_V2_SRC.encode("utf-8"), b"gguf_v2.cu", 0, None, None
@@ -1518,17 +1518,18 @@ class SM120EightFormatEngine(base5.SM120FiveFormatEngine):
         nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
 
         self.v2_mod = ctypes.c_void_p()
-        if not (cuda.cuModuleLoadData(ctypes.byref(self.v2_mod), ctypes.cast(cbuf, ctypes.c_void_p)) == 0):
-            raise RuntimeError("cuModuleLoadData failed")
-        self.fn_iq2xxs = ctypes.c_void_p()
-        self.fn_iq2xs = ctypes.c_void_p()
-        self.fn_q4k = ctypes.c_void_p()
-        if not (cuda.cuModuleGetFunction(ctypes.byref(self.fn_iq2xxs), self.v2_mod, b"iq2xxs_superblock_cd_strided") == 0):
-            raise RuntimeError("cuModuleGetFunction failed")
-        if not (cuda.cuModuleGetFunction(ctypes.byref(self.fn_iq2xs), self.v2_mod, b"iq2xs_superblock_cd_strided") == 0):
-            raise RuntimeError("cuModuleGetFunction failed")
-        if not (cuda.cuModuleGetFunction(ctypes.byref(self.fn_q4k), self.v2_mod, b"q4k_superblock_cd_strided") == 0):
-            raise RuntimeError("cuModuleGetFunction failed")
+        with torch.cuda.device(self.device):
+            if not (cuda.cuModuleLoadData(ctypes.byref(self.v2_mod), ctypes.cast(cbuf, ctypes.c_void_p)) == 0):
+                raise RuntimeError("cuModuleLoadData failed")
+            self.fn_iq2xxs = ctypes.c_void_p()
+            self.fn_iq2xs = ctypes.c_void_p()
+            self.fn_q4k = ctypes.c_void_p()
+            if not (cuda.cuModuleGetFunction(ctypes.byref(self.fn_iq2xxs), self.v2_mod, b"iq2xxs_superblock_cd_strided") == 0):
+                raise RuntimeError("cuModuleGetFunction failed")
+            if not (cuda.cuModuleGetFunction(ctypes.byref(self.fn_iq2xs), self.v2_mod, b"iq2xs_superblock_cd_strided") == 0):
+                raise RuntimeError("cuModuleGetFunction failed")
+            if not (cuda.cuModuleGetFunction(ctypes.byref(self.fn_q4k), self.v2_mod, b"q4k_superblock_cd_strided") == 0):
+                raise RuntimeError("cuModuleGetFunction failed")
         print(f"[Kernel] NVRTC compiled IQ2_XXS + IQ2_XS + Q4_K sm_{maj}{minor} CUBIN in {time.perf_counter() - t0:.2f}s")
 
     @torch.no_grad()

@@ -950,7 +950,7 @@ class SM120V5TenFormatEngine(f3.SM120FastEightFormatEngine):
         t0 = time.perf_counter()
         nvrtc = self.base_kernels.nvrtc
         cuda = self.base_kernels.cuda
-        maj, minor = torch.cuda.get_device_capability(0)
+        maj, minor = torch.cuda.get_device_capability(self.device)
         prog = ctypes.c_void_p()
         if not (nvrtc.nvrtcCreateProgram(
             ctypes.byref(prog), CUDA_V5_SRC.encode("utf-8"), b"gguf_v5.cu", 0, None, None
@@ -972,26 +972,28 @@ class SM120V5TenFormatEngine(f3.SM120FastEightFormatEngine):
         nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
 
         self.v5_mod = ctypes.c_void_p()
-        if not (cuda.cuModuleLoadData(ctypes.byref(self.v5_mod), ctypes.cast(cbuf, ctypes.c_void_p)) == 0):
-            raise RuntimeError("cuModuleLoadData failed")
-        self._v5_fns = {}
-        for kname in ("imatrix_search_iq1m", "iq1m_superblock_cd_v5", "unpack_gguf_v5_bf16"):
-            fn = ctypes.c_void_p()
-            if not (cuda.cuModuleGetFunction(ctypes.byref(fn), self.v5_mod, kname.encode()) == 0):
-                raise RuntimeError("cuModuleGetFunction failed")
-            self._v5_fns[kname] = fn
-        print(f"[Kernel] NVRTC compiled v5 10-Format IQ1_M + Fused-Unpack sm_120 CUBIN in {time.perf_counter()-t0:.2f}s")
+        with torch.cuda.device(self.device):
+            if not (cuda.cuModuleLoadData(ctypes.byref(self.v5_mod), ctypes.cast(cbuf, ctypes.c_void_p)) == 0):
+                raise RuntimeError("cuModuleLoadData failed")
+            self._v5_fns = {}
+            for kname in ("imatrix_search_iq1m", "iq1m_superblock_cd_v5", "unpack_gguf_v5_bf16"):
+                fn = ctypes.c_void_p()
+                if not (cuda.cuModuleGetFunction(ctypes.byref(fn), self.v5_mod, kname.encode()) == 0):
+                    raise RuntimeError("cuModuleGetFunction failed")
+                self._v5_fns[kname] = fn
+        print(f"[Kernel] NVRTC compiled v5 10-Format IQ1_M + Fused-Unpack sm_{maj}{minor} CUBIN in {time.perf_counter()-t0:.2f}s")
 
     def _launch_v5(self, name: str, grid, block, args_list):
         cuda = self.base_kernels.cuda
         c_args = (ctypes.c_void_p * len(args_list))(*[ctypes.addressof(a) for a in args_list])
-        stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-        rc = cuda.cuLaunchKernel(
-            self._v5_fns[name],
-            grid[0], grid[1], grid[2],
-            block[0], block[1], block[2],
-            0, stream, c_args, None,
-        )
+        with torch.cuda.device(self.device):
+            stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+            rc = cuda.cuLaunchKernel(
+                self._v5_fns[name],
+                grid[0], grid[1], grid[2],
+                block[0], block[1], block[2],
+                0, stream, c_args, None,
+            )
         if not (rc == 0):
             raise RuntimeError("cuLaunchKernel failed")
 

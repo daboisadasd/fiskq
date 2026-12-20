@@ -987,10 +987,18 @@ def _find_nvrtc_dll():
 
 
 class BlackwellNVRTCKernels:
-    def __init__(self, cuda_src: str):
+    def __init__(self, cuda_src: str, device: torch.device | int | None = None):
         t0 = time.perf_counter()
-        _ = torch.zeros(1, device="cuda")
-        torch.cuda.synchronize()
+        if device is None:
+            dev_idx = torch.cuda.current_device()
+        elif isinstance(device, int):
+            dev_idx = device
+        else:
+            dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        self.device = torch.device(f"cuda:{dev_idx}")
+        with torch.cuda.device(self.device):
+            _ = torch.zeros(1, device=self.device)
+            torch.cuda.synchronize(self.device)
         nvrtc_path = _find_nvrtc_dll()
         if nvrtc_path is None:
             raise FileNotFoundError("Could not locate nvrtc64_*.dll.")
@@ -1021,7 +1029,7 @@ class BlackwellNVRTCKernels:
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
         ]
 
-        maj, minor = torch.cuda.get_device_capability(0)
+        maj, minor = torch.cuda.get_device_capability(self.device)
         prog = ctypes.c_void_p()
         self.nvrtc.nvrtcCreateProgram(ctypes.byref(prog), cuda_src.encode("utf-8"), b"gguf_cd.cu", 0, None, None)
         opts = (ctypes.c_char_p * 2)(b"--use_fast_math", f"--gpu-architecture=sm_{maj}{minor}".encode("utf-8"))
@@ -1041,16 +1049,17 @@ class BlackwellNVRTCKernels:
         self.nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
 
         self.module = ctypes.c_void_p()
-        rc = self.cuda.cuModuleLoadData(ctypes.byref(self.module), ctypes.cast(cbuf, ctypes.c_void_p))
-        if rc != 0:
-            raise RuntimeError(f"cuModuleLoadData failed: {rc}")
+        with torch.cuda.device(self.device):
+            rc = self.cuda.cuModuleLoadData(ctypes.byref(self.module), ctypes.cast(cbuf, ctypes.c_void_p))
+            if rc != 0:
+                raise RuntimeError(f"cuModuleLoadData failed: {rc}")
 
-        self.fn_q2k = ctypes.c_void_p()
-        self.fn_iq3 = ctypes.c_void_p()
-        if not (self.cuda.cuModuleGetFunction(ctypes.byref(self.fn_q2k), self.module, b"q2k_superblock_cd_strided") == 0):
-            raise RuntimeError("cuModuleGetFunction failed")
-        if not (self.cuda.cuModuleGetFunction(ctypes.byref(self.fn_iq3), self.module, b"iq3xxs_superblock_cd_strided") == 0):
-            raise RuntimeError("cuModuleGetFunction failed")
+            self.fn_q2k = ctypes.c_void_p()
+            self.fn_iq3 = ctypes.c_void_p()
+            if not (self.cuda.cuModuleGetFunction(ctypes.byref(self.fn_q2k), self.module, b"q2k_superblock_cd_strided") == 0):
+                raise RuntimeError("cuModuleGetFunction failed")
+            if not (self.cuda.cuModuleGetFunction(ctypes.byref(self.fn_iq3), self.module, b"iq3xxs_superblock_cd_strided") == 0):
+                raise RuntimeError("cuModuleGetFunction failed")
         print(f"[Kernel] NVRTC compiled Q2_K + IQ3_XXS sm_{maj}{minor} CUBIN in {time.perf_counter() - t0:.2f}s")
 
     def launch_q2k(self, H_sb, G_all, Q_all, sc_all, m_all, d_all, dmin_all, D_out, sb_idx):
@@ -1064,8 +1073,9 @@ class BlackwellNVRTCKernels:
             ctypes.c_int(d_out), ctypes.c_int(d_in), ctypes.c_int(sb_idx), ctypes.c_int(n_sb),
         ]
         params = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
-        stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-        rc = self.cuda.cuLaunchKernel(self.fn_q2k, (d_out + 7) // 8, 1, 1, 256, 1, 1, 0, stream, params, None)
+        with torch.cuda.device(self.device):
+            stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+            rc = self.cuda.cuLaunchKernel(self.fn_q2k, (d_out + 7) // 8, 1, 1, 256, 1, 1, 0, stream, params, None)
         if rc != 0:
             raise RuntimeError(f"q2k launch failed: {rc}")
 
@@ -1081,8 +1091,9 @@ class BlackwellNVRTCKernels:
             ctypes.c_int(d_out), ctypes.c_int(d_in), ctypes.c_int(sb_idx), ctypes.c_int(n_sb),
         ]
         params = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
-        stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-        rc = self.cuda.cuLaunchKernel(self.fn_iq3, (d_out + 7) // 8, 1, 1, 256, 1, 1, 0, stream, params, None)
+        with torch.cuda.device(self.device):
+            stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+            rc = self.cuda.cuLaunchKernel(self.fn_iq3, (d_out + 7) // 8, 1, 1, 256, 1, 1, 0, stream, params, None)
         if rc != 0:
             raise RuntimeError(f"iq3xxs launch failed: {rc}")
 

@@ -430,46 +430,48 @@ class NVRTCNVFP4Engine:
         from fiskq import runtime as _rt
 
         t0 = time.perf_counter()
-        self.device = device
         idx = device.index if device.index is not None else torch.cuda.current_device()
-        _ = torch.zeros(1, device=device)
-        torch.cuda.synchronize(device)
-        self.cu = _rt.load_cuda_driver()
-        self.cu.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
-        self.cu.cuModuleGetFunction.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p]
-        self.cu.cuLaunchKernel.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
-            ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
-            ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
-        ]
-        cubin, arch = _rt.nvrtc_compile_cubin(
-            CUDA_NVFP4_SRC,
-            prog_name="fiskq_nvfp4.cu",
-            device_index=idx,
-        )
-        self.mod = ctypes.c_void_p()
-        rc = self.cu.cuModuleLoadData(ctypes.byref(self.mod), cubin)
-        if rc != 0:
-            raise RuntimeError(f"cuModuleLoadData(fiskq_nvfp4) failed: rc={rc}")
-        self.fn_pack = ctypes.c_void_p()
-        self.fn_cd64 = ctypes.c_void_p()
-        self.fn_unpack = ctypes.c_void_p()
-        for fn, name in (
-            (self.fn_pack, b"nvfp4_pack_imatrix_kernel"),
-            (self.fn_cd64, b"nvfp4_cd_block64_kernel"),
-            (self.fn_unpack, b"nvfp4_unpack_kernel"),
-        ):
-            rc = self.cu.cuModuleGetFunction(ctypes.byref(fn), self.mod, name)
+        self.device = torch.device(f"cuda:{idx}")
+        with torch.cuda.device(self.device):
+            _ = torch.zeros(1, device=self.device)
+            torch.cuda.synchronize(self.device)
+            self.cu = _rt.load_cuda_driver()
+            self.cu.cuModuleLoadData.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+            self.cu.cuModuleGetFunction.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_char_p]
+            self.cu.cuLaunchKernel.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+                ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+                ctypes.c_uint, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+            ]
+            cubin, arch = _rt.nvrtc_compile_cubin(
+                CUDA_NVFP4_SRC,
+                prog_name="fiskq_nvfp4.cu",
+                device_index=idx,
+            )
+            self.mod = ctypes.c_void_p()
+            rc = self.cu.cuModuleLoadData(ctypes.byref(self.mod), cubin)
             if rc != 0:
-                raise RuntimeError(f"cuModuleGetFunction({name.decode()}) failed: rc={rc}")
+                raise RuntimeError(f"cuModuleLoadData(fiskq_nvfp4) failed: rc={rc}")
+            self.fn_pack = ctypes.c_void_p()
+            self.fn_cd64 = ctypes.c_void_p()
+            self.fn_unpack = ctypes.c_void_p()
+            for fn, name in (
+                (self.fn_pack, b"nvfp4_pack_imatrix_kernel"),
+                (self.fn_cd64, b"nvfp4_cd_block64_kernel"),
+                (self.fn_unpack, b"nvfp4_unpack_kernel"),
+            ):
+                rc = self.cu.cuModuleGetFunction(ctypes.byref(fn), self.mod, name)
+                if rc != 0:
+                    raise RuntimeError(f"cuModuleGetFunction({name.decode()}) failed: rc={rc}")
         print(f"[Kernel] NVRTC compiled NVFP4 (UE4M3+E2M1) {arch} CUBIN in {time.perf_counter()-t0:.2f}s", flush=True)
 
     def _launch_1d(self, fn, n_threads: int, args: list, block: int = 256):
         grid = (n_threads + block - 1) // block
         ptrs = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
-        stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
-        rc = self.cu.cuLaunchKernel(fn, grid, 1, 1, block, 1, 1, 0, stream, ptrs, None)
+        with torch.cuda.device(self.device):
+            stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+            rc = self.cu.cuLaunchKernel(fn, grid, 1, 1, block, 1, 1, 0, stream, ptrs, None)
         if rc != 0:
             raise RuntimeError(f"cuLaunchKernel(nvfp4) failed: rc={rc}")
 

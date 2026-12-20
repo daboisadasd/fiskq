@@ -106,18 +106,28 @@ extern "C" __global__ void trsm64_dual_bwd(
 
 
 class _SM120DeltaNetKernels:
-    _instance = None
+    _instances: dict[int, "_SM120DeltaNetKernels"] = {}
 
     @classmethod
-    def get(cls):
-        if cls._instance is None:
-            cls._instance = cls()
-        return cls._instance
+    def get(cls, device: torch.device | int | None = None):
+        if device is None:
+            idx = torch.cuda.current_device()
+        elif isinstance(device, int):
+            idx = device
+        else:
+            idx = device.index if device.index is not None else torch.cuda.current_device()
+        inst = cls._instances.get(idx)
+        if inst is None:
+            inst = cls(torch.device(f"cuda:{idx}"))
+            cls._instances[idx] = inst
+        return inst
 
-    def __init__(self):
+    def __init__(self, device: torch.device):
         t0 = time.perf_counter()
-        _ = torch.zeros(1, device="cuda")
-        torch.cuda.synchronize()
+        self.device = device
+        with torch.cuda.device(self.device):
+            _ = torch.zeros(1, device=self.device)
+            torch.cuda.synchronize(self.device)
         nvrtc_path = core._find_nvrtc_dll()
         if nvrtc_path is None:
             raise FileNotFoundError("Could not locate nvrtc64_*.dll.")
@@ -148,7 +158,7 @@ class _SM120DeltaNetKernels:
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
         ]
 
-        maj, minor = torch.cuda.get_device_capability(0)
+        maj, minor = torch.cuda.get_device_capability(self.device)
         prog = ctypes.c_void_p()
         if not (self.nvrtc.nvrtcCreateProgram(
             ctypes.byref(prog), CUDA_DELTANET_SRC.encode("utf-8"), b"sm120_deltanet.cu", 0, None, None
@@ -171,20 +181,22 @@ class _SM120DeltaNetKernels:
         self.nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
 
         self.mod = ctypes.c_void_p()
-        if not (self.cuda.cuModuleLoadData(ctypes.byref(self.mod), ctypes.cast(cbuf, ctypes.c_void_p)) == 0):
-            raise RuntimeError("cuModuleLoadData failed")
-        self.fn_trsm_fwd = ctypes.c_void_p()
-        self.fn_trsm_bwd = ctypes.c_void_p()
-        if not (self.cuda.cuModuleGetFunction(ctypes.byref(self.fn_trsm_fwd), self.mod, b"trsm64_dual_fwd") == 0):
-            raise RuntimeError("cuModuleGetFunction failed")
-        if not (self.cuda.cuModuleGetFunction(ctypes.byref(self.fn_trsm_bwd), self.mod, b"trsm64_dual_bwd") == 0):
-            raise RuntimeError("cuModuleGetFunction failed")
+        with torch.cuda.device(self.device):
+            if not (self.cuda.cuModuleLoadData(ctypes.byref(self.mod), ctypes.cast(cbuf, ctypes.c_void_p)) == 0):
+                raise RuntimeError("cuModuleLoadData failed")
+            self.fn_trsm_fwd = ctypes.c_void_p()
+            self.fn_trsm_bwd = ctypes.c_void_p()
+            if not (self.cuda.cuModuleGetFunction(ctypes.byref(self.fn_trsm_fwd), self.mod, b"trsm64_dual_fwd") == 0):
+                raise RuntimeError("cuModuleGetFunction failed")
+            if not (self.cuda.cuModuleGetFunction(ctypes.byref(self.fn_trsm_bwd), self.mod, b"trsm64_dual_bwd") == 0):
+                raise RuntimeError("cuModuleGetFunction failed")
         print(f"[Kernel] NVRTC compiled Fused DeltaNet Dual-TRSM sm_{maj}{minor} CUBIN in {time.perf_counter() - t0:.2f}s")
 
     def _launch(self, fn, gx, gy, bx, args):
         params = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
-        stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-        rc = self.cuda.cuLaunchKernel(fn, gx, gy, 1, bx, 1, 1, 0, stream, params, None)
+        with torch.cuda.device(self.device):
+            stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+            rc = self.cuda.cuLaunchKernel(fn, gx, gy, 1, bx, 1, 1, 0, stream, params, None)
         if rc != 0:
             raise RuntimeError(f"DeltaNet cuLaunchKernel failed: {rc}")
 
@@ -223,7 +235,7 @@ class _FusedDualTrsm64Fn(torch.autograd.Function):
         L_c = L.contiguous()
         R1_c = R1.contiguous()
         R2_c = R2.contiguous()
-        X1, X2 = _SM120DeltaNetKernels.get().trsm_dual_fwd(L_c, R1_c, R2_c)
+        X1, X2 = _SM120DeltaNetKernels.get(L_c.device).trsm_dual_fwd(L_c, R1_c, R2_c)
         if any(ctx.needs_input_grad):
             ctx.save_for_backward(L_c, X1, X2)
         return X1, X2
@@ -234,7 +246,7 @@ class _FusedDualTrsm64Fn(torch.autograd.Function):
         L_c, X1, X2 = ctx.saved_tensors
         dX1_c = dX1.contiguous() if dX1 is not None else torch.zeros_like(X1)
         dX2_c = dX2.contiguous() if dX2 is not None else torch.zeros_like(X2)
-        dR1, dR2 = _SM120DeltaNetKernels.get().trsm_dual_bwd(L_c, dX1_c, dX2_c)
+        dR1, dR2 = _SM120DeltaNetKernels.get(L_c.device).trsm_dual_bwd(L_c, dX1_c, dX2_c)
         dL = None
         if ctx.needs_input_grad[0]:
             dL = -(torch.matmul(dR1, X1.transpose(-1, -2)) + torch.matmul(dR2, X2.transpose(-1, -2))).tril(-1)

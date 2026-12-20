@@ -1296,6 +1296,9 @@ def quantize_imatrix_iq2s(W_fp32, H_diag, grid2s_f32, iters=4):
 # ---------------------------------------------------------------------------
 class SM120FiveFormatEngine:
     def __init__(self, device=torch.device("cuda")):
+        dev = torch.device(device)
+        idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        device = torch.device(f"cuda:{idx}")
         self.device = device
         raw_t = load_all_gguf_tables()
 
@@ -1314,15 +1317,15 @@ class SM120FiveFormatEngine:
 
         self.kv4_f32 = torch.tensor(raw_t["kvalues_iq4nl"], device=device, dtype=torch.float32).contiguous()
 
-        # Load base Q2_K + IQ3_XXS CUBIN + compile IQ2_S + IQ3_S + IQ4_XS CUBIN
-        self.base_kernels = base.BlackwellNVRTCKernels(base.CUDA_KERNELS_SRC)
+        # Load base Q2_K + IQ3_XXS CUBIN + compile IQ2_S + IQ3_S + IQ4_XS CUBIN on self.device
+        self.base_kernels = base.BlackwellNVRTCKernels(base.CUDA_KERNELS_SRC, device=self.device)
         self._compile_extra_cubin()
 
     def _compile_extra_cubin(self):
         t0 = time.perf_counter()
         nvrtc = self.base_kernels.nvrtc
         cuda = self.base_kernels.cuda
-        maj, minor = torch.cuda.get_device_capability(0)
+        maj, minor = torch.cuda.get_device_capability(self.device)
 
         prog = ctypes.c_void_p()
         nvrtc.nvrtcCreateProgram(ctypes.byref(prog), CUDA_EXTRA_SRC.encode("utf-8"), b"gguf_extra.cu", 0, None, None)
@@ -1343,23 +1346,25 @@ class SM120FiveFormatEngine:
         nvrtc.nvrtcDestroyProgram(ctypes.byref(prog))
 
         self.extra_mod = ctypes.c_void_p()
-        if not (cuda.cuModuleLoadData(ctypes.byref(self.extra_mod), ctypes.cast(cbuf, ctypes.c_void_p)) == 0):
-            raise RuntimeError("cuModuleLoadData failed")
-        self.fn_iq4xs = ctypes.c_void_p()
-        self.fn_iq3s = ctypes.c_void_p()
-        self.fn_iq2s = ctypes.c_void_p()
-        if not (cuda.cuModuleGetFunction(ctypes.byref(self.fn_iq4xs), self.extra_mod, b"iq4xs_superblock_cd_strided") == 0):
-            raise RuntimeError("cuModuleGetFunction failed")
-        if not (cuda.cuModuleGetFunction(ctypes.byref(self.fn_iq3s), self.extra_mod, b"iq3s_superblock_cd_strided") == 0):
-            raise RuntimeError("cuModuleGetFunction failed")
-        if not (cuda.cuModuleGetFunction(ctypes.byref(self.fn_iq2s), self.extra_mod, b"iq2s_superblock_cd_strided") == 0):
-            raise RuntimeError("cuModuleGetFunction failed")
+        with torch.cuda.device(self.device):
+            if not (cuda.cuModuleLoadData(ctypes.byref(self.extra_mod), ctypes.cast(cbuf, ctypes.c_void_p)) == 0):
+                raise RuntimeError("cuModuleLoadData failed")
+            self.fn_iq4xs = ctypes.c_void_p()
+            self.fn_iq3s = ctypes.c_void_p()
+            self.fn_iq2s = ctypes.c_void_p()
+            if not (cuda.cuModuleGetFunction(ctypes.byref(self.fn_iq4xs), self.extra_mod, b"iq4xs_superblock_cd_strided") == 0):
+                raise RuntimeError("cuModuleGetFunction failed")
+            if not (cuda.cuModuleGetFunction(ctypes.byref(self.fn_iq3s), self.extra_mod, b"iq3s_superblock_cd_strided") == 0):
+                raise RuntimeError("cuModuleGetFunction failed")
+            if not (cuda.cuModuleGetFunction(ctypes.byref(self.fn_iq2s), self.extra_mod, b"iq2s_superblock_cd_strided") == 0):
+                raise RuntimeError("cuModuleGetFunction failed")
         print(f"[Kernel] NVRTC compiled IQ2_S + IQ3_S + IQ4_XS sm_{maj}{minor} CUBIN in {time.perf_counter() - t0:.2f}s")
 
     def _launch(self, fn, d_out, args):
         params = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
-        stream = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-        rc = self.base_kernels.cuda.cuLaunchKernel(fn, (d_out + 7) // 8, 1, 1, 256, 1, 1, 0, stream, params, None)
+        with torch.cuda.device(self.device):
+            stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+            rc = self.base_kernels.cuda.cuLaunchKernel(fn, (d_out + 7) // 8, 1, 1, 256, 1, 1, 0, stream, params, None)
         if rc != 0:
             raise RuntimeError(f"cuLaunchKernel failed: {rc}")
 
