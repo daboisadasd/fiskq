@@ -1469,10 +1469,22 @@ def run_stage2_tier(
     grad_accum: int | None = None,
     code_flips: bool = True,
     devices: list[torch.device] | None = None,
+    s1_kl: float | None = None,
+    flip_min_kl: float = 0.01,
 ) -> Path:
     t0 = time.time()
     if out_gguf is None:
         out_gguf = s1_gguf.with_name(s1_gguf.name.replace("-S1.gguf", ".gguf"))
+
+    if s1_kl is not None and s1_kl < 0.015:
+        lr_scale = min(lr_scale, 1.5e-4)
+        lr_norm = min(lr_norm, 3e-4)
+        lr_ssm = min(lr_ssm, 1.5e-4)
+        print(
+            f"[Qwen3.5 S2] Low-KL Stage 1 ({s1_kl:.5f} < 0.015) -> gentle polish LRs "
+            f"(scale={lr_scale:.1e}, norm={lr_norm:.1e}, ssm={lr_ssm:.1e})",
+            flush=True,
+        )
 
     devs = list(devices) if devices else [torch.device("cuda:0")]
     dev = devs[0]
@@ -1817,150 +1829,157 @@ def run_stage2_tier(
 
         if flip_wraps or (gg.has_output and lm_wrap.fmt in supported_cf):
             val_before = _quick_val_kl()
-            backup_cpu: dict[str, torch.Tensor] = {}
-            tot_flips = 0
-            blk_step = 4 if min_gb < 20.0 else 8
-            cf_bs = 2 if min_gb < 20.0 else 4
-            for blk0 in range(0, gg.n_layers, blk_step):
-                blk1 = min(blk0 + blk_step, gg.n_layers)
-                w_params: dict[str, nn.Parameter] = {}
-                for il in range(blk0, blk1):
-                    for wrap in layers_meta[il]["quant"].values():
-                        if wrap.fmt in supported_cf:
-                            w_params[wrap.name] = nn.Parameter(wrap.materialize(wrap.device).detach())
-                if not w_params:
-                    continue
+            if flip_min_kl > 0.0 and val_before < flip_min_kl:
+                print(
+                    f"  [Qwen3.5 S2 Flips] val_KL={val_before:.5f} < {flip_min_kl:.3f} "
+                    f"(already near-lossless) -> skipping discrete flips! ({time.time()-t_cf:.1f}s)",
+                    flush=True,
+                )
+            else:
+                backup_cpu: dict[str, torch.Tensor] = {}
+                tot_flips = 0
+                blk_step = 4 if min_gb < 20.0 else 8
+                cf_bs = 2 if min_gb < 20.0 else 4
+                for blk0 in range(0, gg.n_layers, blk_step):
+                    blk1 = min(blk0 + blk_step, gg.n_layers)
+                    w_params: dict[str, nn.Parameter] = {}
+                    for il in range(blk0, blk1):
+                        for wrap in layers_meta[il]["quant"].values():
+                            if wrap.fmt in supported_cf:
+                                w_params[wrap.name] = nn.Parameter(wrap.materialize(wrap.device).detach())
+                    if not w_params:
+                        continue
 
-                def _make_cf_fn(il_c: int):
-                    ld = layers_meta[il_c]
-                    def fn(x_in: torch.Tensor) -> torch.Tensor:
-                        w = dict(ld["frozen"])
-                        for k, p in ld["norms"].items():
-                            w[k] = p.detach()
-                        for k, p in ld["ssm"].items():
-                            w[k] = p.detach()
-                        for k, wrap in ld["quant"].items():
-                            w[k] = w_params[wrap.name] if wrap.name in w_params else wrap.materialize(x_in.device)
-                        return forward_layer(x_in, w, gg, il_c)
-                    return fn
+                    def _make_cf_fn(il_c: int):
+                        ld = layers_meta[il_c]
+                        def fn(x_in: torch.Tensor) -> torch.Tensor:
+                            w = dict(ld["frozen"])
+                            for k, p in ld["norms"].items():
+                                w[k] = p.detach()
+                            for k, p in ld["ssm"].items():
+                                w[k] = p.detach()
+                            for k, wrap in ld["quant"].items():
+                                w[k] = w_params[wrap.name] if wrap.name in w_params else wrap.materialize(x_in.device)
+                            return forward_layer(x_in, w, gg, il_c)
+                        return fn
 
-                cf_fns = [_make_cf_fn(il) for il in range(gg.n_layers)]
-                g_folds = []
-                for fsl in (slice(0, 12), slice(12, 24)):
-                    for p in w_params.values():
-                        p.grad = None
-                    n_chunks = math.ceil((fsl.stop - fsl.start) / cf_bs)
-                    for s0 in range(fsl.start, fsl.stop, cf_bs):
-                        s1 = min(s0 + cf_bs, fsl.stop)
-                        x = emb_cpu[tr_ids[s0:s1]].to(layer_devs[0], dtype=torch.bfloat16).requires_grad_(True)
-                        for il in range(gg.n_layers):
-                            x = mgpu.move_tensor(x, layer_devs[il])
-                            x = checkpoint(cf_fns[il], x, use_reentrant=False)
-                        x = mgpu.move_tensor(x, head_dev)
-                        h = rms_norm(x, out_norm_p.detach(), gg.rms_eps).reshape(-1, gg.n_embd)
-                        lm_w_c = lm_wrap.materialize(head_dev).detach()
-                        ti_f = tr_ti[s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.long)
-                        tlp_f = tr_tlp[s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.float32)
-                        mb = torch.zeros((), device=head_dev, dtype=torch.float32)
-                        for c0 in range(0, h.shape[0], 256):
-                            c1 = min(c0 + 256, h.shape[0])
-                            logits = F.linear(h[c0:c1], lm_w_c).float()
-                            mb = mb + v11.partitioned_kl_loss(logits, ti_f[c0:c1], tlp_f[c0:c1]) * (c1 - c0) / h.shape[0]
-                        (mb / float(n_chunks)).backward()
-                    g_folds.append({k: (p.grad.detach().clone() if p.grad is not None else None) for k, p in w_params.items()})
-                del w_params, cf_fns
-                for d in devs:
-                    with torch.cuda.device(d):
-                        torch.cuda.empty_cache()
-
-                for il in range(blk0, blk1):
-                    for wrap in layers_meta[il]["quant"].values():
-                        if wrap.name not in g_folds[0]:
-                            continue
-                        ga, gb = g_folds[0][wrap.name], g_folds[1][wrap.name]
-                        if ga is None or gb is None:
-                            continue
-                        backup_cpu[wrap.name] = wrap.raw_cpu.clone()
-                        r_dev = wrap.raw_fast if wrap.on_gpu else wrap.raw_cpu.to(wrap.device)
-                        nf_tot = 0
-                        if wrap.fmt == "NVFP4":
-                            r_dev, nf = nv4.proximal_code_flips_nvfp4(r_dev, wrap.scale2, ga, gb, mu_scale=6.0, min_rel_gain=1e-2, max_frac=0.005)
-                            nf_tot += nf
-                        if wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
-                            r_dev, n_sb = v11.proximal_subblock_updates_k(wrap.fmt, r_dev, ga, gb, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.02)
-                            nf_tot += n_sb
-                        if wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "IQ4_XS"):
-                            r_dev, nf = v11.proximal_code_flips_any(wrap.fmt, r_dev, ga, gb, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
-                            nf_tot += nf
-                        if nf_tot > 0:
-                            wrap.raw_cpu = r_dev.cpu()
-                            wrap.raw_fast = r_dev if wrap.on_gpu else wrap.raw_cpu.pin_memory()
-                            tot_flips += nf_tot
-                del g_folds
-
-            # Also run Win-5 LM head (output.weight) sub-block & discrete polish (chunked, low VRAM!)
-            if gg.has_output and lm_wrap.fmt in supported_cf:
-                lm_p = nn.Parameter(lm_wrap.materialize(head_dev).detach())
-                g_lm_folds = []
-                for fsl in (slice(0, 12), slice(12, 24)):
-                    lm_p.grad = None
-                    n_chunks = math.ceil((fsl.stop - fsl.start) / cf_bs)
-                    for s0 in range(fsl.start, fsl.stop, cf_bs):
-                        s1 = min(s0 + cf_bs, fsl.stop)
-                        with torch.no_grad():
-                            x = emb_cpu[tr_ids[s0:s1]].to(layer_devs[0], dtype=torch.bfloat16)
+                    cf_fns = [_make_cf_fn(il) for il in range(gg.n_layers)]
+                    g_folds = []
+                    for fsl in (slice(0, 12), slice(12, 24)):
+                        for p in w_params.values():
+                            p.grad = None
+                        n_chunks = math.ceil((fsl.stop - fsl.start) / cf_bs)
+                        for s0 in range(fsl.start, fsl.stop, cf_bs):
+                            s1 = min(s0 + cf_bs, fsl.stop)
+                            x = emb_cpu[tr_ids[s0:s1]].to(layer_devs[0], dtype=torch.bfloat16).requires_grad_(True)
                             for il in range(gg.n_layers):
                                 x = mgpu.move_tensor(x, layer_devs[il])
-                                x = layer_fns[il](x)
+                                x = checkpoint(cf_fns[il], x, use_reentrant=False)
                             x = mgpu.move_tensor(x, head_dev)
                             h = rms_norm(x, out_norm_p.detach(), gg.rms_eps).reshape(-1, gg.n_embd)
-                        ti_f = tr_ti[s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.long)
-                        tlp_f = tr_tlp[s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.float32)
-                        for c0 in range(0, h.shape[0], 256):
-                            c1 = min(c0 + 256, h.shape[0])
-                            logits = F.linear(h[c0:c1], lm_p).float()
-                            ckl = v11.partitioned_kl_loss(logits, ti_f[c0:c1], tlp_f[c0:c1]) * ((c1 - c0) / float(h.shape[0] * n_chunks))
-                            ckl.backward()
-                    g_lm_folds.append(lm_p.grad.detach().cpu().clone() if lm_p.grad is not None else None)
-                del lm_p
-                with torch.cuda.device(head_dev):
-                    torch.cuda.empty_cache()
-                if g_lm_folds[0] is not None and g_lm_folds[1] is not None:
-                    backup_cpu["output.weight"] = lm_wrap.raw_cpu.clone()
-                    r_lm_new = lm_wrap.raw_cpu.clone()
-                    nf_lm = 0
-                    for r0 in range(0, r_lm_new.shape[0], 32768):
-                        r1 = min(r0 + 32768, r_lm_new.shape[0])
-                        rc = r_lm_new[r0:r1].to(head_dev)
-                        ga_c = g_lm_folds[0][r0:r1].to(head_dev)
-                        gb_c = g_lm_folds[1][r0:r1].to(head_dev)
-                        if lm_wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
-                            rc, n_sb = v11.proximal_subblock_updates_k(lm_wrap.fmt, rc, ga_c, gb_c, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.02)
-                            nf_lm += n_sb
-                        if lm_wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "IQ4_XS"):
-                            rc, nf = v11.proximal_code_flips_any(lm_wrap.fmt, rc, ga_c, gb_c, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
-                            nf_lm += nf
-                        r_lm_new[r0:r1].copy_(rc.cpu())
-                    if nf_lm > 0:
-                        lm_wrap.raw_cpu = r_lm_new
-                        lm_wrap.raw_fast = r_lm_new.to(head_dev) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
-                        tot_flips += nf_lm
-                del g_lm_folds
+                            lm_w_c = lm_wrap.materialize(head_dev).detach()
+                            ti_f = tr_ti[s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.long)
+                            tlp_f = tr_tlp[s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.float32)
+                            mb = torch.zeros((), device=head_dev, dtype=torch.float32)
+                            for c0 in range(0, h.shape[0], 256):
+                                c1 = min(c0 + 256, h.shape[0])
+                                logits = F.linear(h[c0:c1], lm_w_c).float()
+                                mb = mb + v11.partitioned_kl_loss(logits, ti_f[c0:c1], tlp_f[c0:c1]) * (c1 - c0) / h.shape[0]
+                            (mb / float(n_chunks)).backward()
+                        g_folds.append({k: (p.grad.detach().clone() if p.grad is not None else None) for k, p in w_params.items()})
+                    del w_params, cf_fns
+                    for d in devs:
+                        with torch.cuda.device(d):
+                            torch.cuda.empty_cache()
 
-            val_after = _quick_val_kl()
-            if val_after < val_before:
-                print(f"  [Qwen3.5 S2 Flips] ACCEPTED {tot_flips:,} discrete updates | val_KL {val_before:.5f} -> {val_after:.5f} ({time.time()-t_cf:.1f}s)", flush=True)
-            else:
-                if "output.weight" in backup_cpu:
-                    lm_wrap.raw_cpu = backup_cpu["output.weight"]
-                    lm_wrap.raw_fast = lm_wrap.raw_cpu.to(lm_wrap.device) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
-                for ld in layers_meta:
-                    for wrap in ld["quant"].values():
-                        if wrap.name in backup_cpu:
-                            wrap.raw_cpu = backup_cpu[wrap.name]
-                            wrap.raw_fast = wrap.raw_cpu.to(wrap.device) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
-                print(f"  [Qwen3.5 S2 Flips] ROLLED BACK {tot_flips:,} updates (val_KL {val_before:.5f} -> {val_after:.5f}, {time.time()-t_cf:.1f}s)", flush=True)
-            del backup_cpu
+                    for il in range(blk0, blk1):
+                        for wrap in layers_meta[il]["quant"].values():
+                            if wrap.name not in g_folds[0]:
+                                continue
+                            ga, gb = g_folds[0][wrap.name], g_folds[1][wrap.name]
+                            if ga is None or gb is None:
+                                continue
+                            backup_cpu[wrap.name] = wrap.raw_cpu.clone()
+                            r_dev = wrap.raw_fast if wrap.on_gpu else wrap.raw_cpu.to(wrap.device)
+                            nf_tot = 0
+                            if wrap.fmt == "NVFP4":
+                                r_dev, nf = nv4.proximal_code_flips_nvfp4(r_dev, wrap.scale2, ga, gb, mu_scale=6.0, min_rel_gain=1e-2, max_frac=0.005)
+                                nf_tot += nf
+                            if wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
+                                r_dev, n_sb = v11.proximal_subblock_updates_k(wrap.fmt, r_dev, ga, gb, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.02)
+                                nf_tot += n_sb
+                            if wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "IQ4_XS"):
+                                r_dev, nf = v11.proximal_code_flips_any(wrap.fmt, r_dev, ga, gb, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
+                                nf_tot += nf
+                            if nf_tot > 0:
+                                wrap.raw_cpu = r_dev.cpu()
+                                wrap.raw_fast = r_dev if wrap.on_gpu else wrap.raw_cpu.pin_memory()
+                                tot_flips += nf_tot
+                    del g_folds
+
+                # Also run Win-5 LM head (output.weight) sub-block & discrete polish (chunked, low VRAM!)
+                if gg.has_output and lm_wrap.fmt in supported_cf:
+                    lm_p = nn.Parameter(lm_wrap.materialize(head_dev).detach())
+                    g_lm_folds = []
+                    for fsl in (slice(0, 12), slice(12, 24)):
+                        lm_p.grad = None
+                        n_chunks = math.ceil((fsl.stop - fsl.start) / cf_bs)
+                        for s0 in range(fsl.start, fsl.stop, cf_bs):
+                            s1 = min(s0 + cf_bs, fsl.stop)
+                            with torch.no_grad():
+                                x = emb_cpu[tr_ids[s0:s1]].to(layer_devs[0], dtype=torch.bfloat16)
+                                for il in range(gg.n_layers):
+                                    x = mgpu.move_tensor(x, layer_devs[il])
+                                    x = layer_fns[il](x)
+                                x = mgpu.move_tensor(x, head_dev)
+                                h = rms_norm(x, out_norm_p.detach(), gg.rms_eps).reshape(-1, gg.n_embd)
+                            ti_f = tr_ti[s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.long)
+                            tlp_f = tr_tlp[s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.float32)
+                            for c0 in range(0, h.shape[0], 256):
+                                c1 = min(c0 + 256, h.shape[0])
+                                logits = F.linear(h[c0:c1], lm_p).float()
+                                ckl = v11.partitioned_kl_loss(logits, ti_f[c0:c1], tlp_f[c0:c1]) * ((c1 - c0) / float(h.shape[0] * n_chunks))
+                                ckl.backward()
+                        g_lm_folds.append(lm_p.grad.detach().cpu().clone() if lm_p.grad is not None else None)
+                    del lm_p
+                    with torch.cuda.device(head_dev):
+                        torch.cuda.empty_cache()
+                    if g_lm_folds[0] is not None and g_lm_folds[1] is not None:
+                        backup_cpu["output.weight"] = lm_wrap.raw_cpu.clone()
+                        r_lm_new = lm_wrap.raw_cpu.clone()
+                        nf_lm = 0
+                        for r0 in range(0, r_lm_new.shape[0], 32768):
+                            r1 = min(r0 + 32768, r_lm_new.shape[0])
+                            rc = r_lm_new[r0:r1].to(head_dev)
+                            ga_c = g_lm_folds[0][r0:r1].to(head_dev)
+                            gb_c = g_lm_folds[1][r0:r1].to(head_dev)
+                            if lm_wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
+                                rc, n_sb = v11.proximal_subblock_updates_k(lm_wrap.fmt, rc, ga_c, gb_c, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.02)
+                                nf_lm += n_sb
+                            if lm_wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "IQ4_XS"):
+                                rc, nf = v11.proximal_code_flips_any(lm_wrap.fmt, rc, ga_c, gb_c, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
+                                nf_lm += nf
+                            r_lm_new[r0:r1].copy_(rc.cpu())
+                        if nf_lm > 0:
+                            lm_wrap.raw_cpu = r_lm_new
+                            lm_wrap.raw_fast = r_lm_new.to(head_dev) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
+                            tot_flips += nf_lm
+                    del g_lm_folds
+
+                val_after = _quick_val_kl()
+                if val_after < val_before:
+                    print(f"  [Qwen3.5 S2 Flips] ACCEPTED {tot_flips:,} discrete updates | val_KL {val_before:.5f} -> {val_after:.5f} ({time.time()-t_cf:.1f}s)", flush=True)
+                else:
+                    if "output.weight" in backup_cpu:
+                        lm_wrap.raw_cpu = backup_cpu["output.weight"]
+                        lm_wrap.raw_fast = lm_wrap.raw_cpu.to(lm_wrap.device) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
+                    for ld in layers_meta:
+                        for wrap in ld["quant"].values():
+                            if wrap.name in backup_cpu:
+                                wrap.raw_cpu = backup_cpu[wrap.name]
+                                wrap.raw_fast = wrap.raw_cpu.to(wrap.device) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
+                    print(f"  [Qwen3.5 S2 Flips] ROLLED BACK {tot_flips:,} updates (val_KL {val_before:.5f} -> {val_after:.5f}, {time.time()-t_cf:.1f}s)", flush=True)
+                del backup_cpu
 
     tmp_out = out_gguf.with_suffix(".gguf.tmp")
     shutil.copy2(s1_gguf, tmp_out)

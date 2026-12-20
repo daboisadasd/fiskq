@@ -239,11 +239,24 @@ def run_nemochonk_stage2(
     lr_ssm: float = 5e-4,
     grad_accum: int = 4,
     code_flips: bool = True,
+    s1_kl: float | None = None,
+    flip_min_kl: float = 0.01,
 ) -> Path:
     t0 = time.time()
     if out_gguf is None:
         name = s1_gguf.name
         out_gguf = s1_gguf.with_name(name.replace("-S1.gguf", "-S2.gguf") if "-S1.gguf" in name else name.replace(".gguf", "-S2.gguf"))
+    if s1_kl is not None and s1_kl < 0.015:
+        lr_scale = min(lr_scale, 1.5e-4)
+        lr_exp = min(lr_exp, 1.5e-4)
+        lr_norm = min(lr_norm, 3.5e-4)
+        lr_hc = min(lr_hc, 1.5e-4)
+        lr_ssm = min(lr_ssm, 1.5e-4)
+        print(
+            f"[NemoChonk S2] Low-KL Stage 1 ({s1_kl:.5f} < 0.015) -> gentle polish LRs "
+            f"(scale={lr_scale:.1e}, exp={lr_exp:.1e}, norm={lr_norm:.1e})",
+            flush=True,
+        )
     print(f"[NemoChonk S2] Starting End-to-End KL Recovery: {s1_gguf.name} -> {out_gguf.name} ({steps} steps, ga={grad_accum})", flush=True)
 
     dev = torch.device("cuda")
@@ -617,131 +630,37 @@ def run_nemochonk_stage2(
             return tot_kl / max(1, n_dom)
 
         val_before = _quick_val_kl_nc()
-        backup_cf: dict[str, torch.Tensor] = {}
-        tot_flips = 0
-        for blk0 in range(0, gg.n_trunk, 8):
-            blk1 = min(blk0 + 8, gg.n_trunk)
-            w_params: dict[str, nn.Parameter] = {}
-            for il in range(blk0, blk1):
-                pfx = f"blk.{il}."
-                for sub, (_, fmt, _, _) in blocks_meta[il]["scales"].items():
-                    tn = pfx + sub
-                    if fmt in supported_cf and tn in gpu_raw_cache:
-                        with torch.no_grad():
-                            w_params[tn] = nn.Parameter(unpack_gguf_chunked(gg, eng, tn, dev, gpu_raw_cache))
-            if not w_params:
-                continue
-
-            def _make_cf_blk(il_c: int):
-                pfx = f"blk.{il_c}."; bm = blocks_meta[il_c]
-                def fn(streams_in: torch.Tensor) -> torch.Tensor:
-                    w = {}
-                    for tn, entry in gg.tensors.items():
-                        if not tn.startswith(pfx): continue
-                        sub = tn[len(pfx):]
-                        if tn in w_params:
-                            w[sub] = w_params[tn]
-                        elif sub in bm["norms"]: w[sub] = bm["norms"][sub].detach()
-                        elif sub in bm["hc"]: w[sub] = bm["hc"][sub].detach()
-                        elif sub in bm["ssm"]: w[sub] = bm["ssm"][sub].detach()
-                        else:
-                            with torch.no_grad():
-                                w[sub] = gg.load_tensor(tn, dev, torch.float32) if (len(entry.shape_pt) <= 1 or sub.endswith(".bias")) else unpack_gguf_chunked(gg, eng, tn, dev, gpu_raw_cache)
-                    cur = wide_read(streams_in, w["hc_attn_read.weight"], w["attn_norm.weight"], gg.rms_eps)
-                    sc = wide_read(streams_in, w["hc_moe_read.weight"], w["ffn_pre_exp_norm.weight"], gg.rms_eps) if bm["has_moe"] else None
-                    cur = run_gdp_block(cur, w, h=gg.ssm_n_group, d=gg.ssm_d_state, v=gg.ssm_d_inner // gg.ssm_n_group, r=gg.ssm_householder, rms_eps=gg.rms_eps, decay_min=gg.ssm_decay_min) if gg.n_kv_heads_arr[il_c] == 0 else run_dsa_mqa_block(cur, w, n_heads=gg.n_heads, head_dim=gg.head_dim, idx_n_head=gg.idx_n_head, idx_head_dim=gg.idx_head_dim, idx_top_k=gg.idx_top_k, ln_eps=gg.ln_eps)
-                    streams = wide_write(streams_in, w["hc_attn_mix.weight"], w["hc_attn_write.weight"], cur)
-                    if bm["has_ffn"]:
-                        cur = wide_read(streams, w["hc_ffn_read.weight"], w["ffn_norm.weight"], gg.rms_eps)
-                        cur = run_moe_block_s2(cur, sc, w, n_expert_used=gg.n_expert_used, routed_scale=gg.routed_scale, weights_norm=gg.weights_norm, router_bias_on_logits=gg.router_bias_on_logits, rms_eps=gg.rms_eps, relu_clamp=gg.relu_clamp) if bm["has_moe"] else run_dense_ffn(cur, w, relu_clamp=gg.relu_clamp)
-                        streams = wide_write(streams, w["hc_ffn_mix.weight"], w["hc_ffn_write.weight"], cur)
-                    return streams
-                return fn
-
-            cf_fns = [_make_cf_blk(il) for il in range(gg.n_trunk)]
-            g_folds = []
-            for fsl in (slice(0, 6), slice(6, 12)):
-                for p in w_params.values(): p.grad = None
-                for idx_i in range(fsl.start, fsl.stop):
-                    st = emb_cpu[ord_ids[idx_i : idx_i + 1]].to(dev, dtype=torch.bfloat16).unsqueeze(-2).expand(-1, -1, gg.n_stream, -1).contiguous().requires_grad_(True)
-                    for il in range(gg.n_trunk):
-                        st = checkpoint(cf_fns[il], st, use_reentrant=False)
-                    h = wide_read(st, hc_head_p.detach(), out_norm_p.detach(), gg.rms_eps)[0]
-                    with torch.no_grad():
-                        lm_w0 = unpack_gguf_chunked(gg, eng, "output.weight", dev, gpu_raw_cache)
-                        lm_w_c = (lm_w0.view(lm_e.shape_pt[0], -1, lm_qk) * lm_s.detach().clamp(0.5, 2.0).to(torch.bfloat16).unsqueeze(-1)).view(*lm_e.shape_pt) if lm_s is not None else lm_w0
-                    ti_f = ord_ti[idx_i].to(dev, dtype=torch.long)
-                    tlp_f = ord_tlp[idx_i].to(dev, dtype=torch.float32)
-                    mb = torch.zeros((), device=dev, dtype=torch.float32)
-                    for c0 in range(0, h.shape[0], 256):
-                        c1 = min(c0 + 256, h.shape[0])
-                        mb = mb + v11.partitioned_kl_loss(F.linear(h[c0:c1], lm_w_c), ti_f[c0:c1], tlp_f[c0:c1]) * (c1 - c0) / h.shape[0]
-                    (mb / 6.0).backward()
-                g_folds.append({k: (p.grad.detach().clone() if p.grad is not None else None) for k, p in w_params.items()})
-            del w_params, cf_fns
-            torch.cuda.empty_cache()
-
-            for il in range(blk0, blk1):
-                pfx = f"blk.{il}."
-                for sub, (_, fmt, qk, sh) in blocks_meta[il]["scales"].items():
-                    tn = pfx + sub
-                    if tn not in g_folds[0]: continue
-                    ga, gb = g_folds[0][tn], g_folds[1][tn]
-                    if ga is None or gb is None: continue
-                    backup_cf[tn] = folded_nonexp[tn].clone()
-                    r_cur = folded_nonexp[tn].to(dev)
-                    nf_tot = 0
-                    if fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
-                        r_cur, n_sb = v11.proximal_subblock_updates_k(fmt, r_cur, ga, gb, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.02)
-                        nf_tot += n_sb
-                    if fmt in ("Q3_K", "Q4_K", "Q5_K", "IQ4_XS"):
-                        r_cur, nf = v11.proximal_code_flips_any(fmt, r_cur, ga, gb, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
-                        nf_tot += nf
-                    if nf_tot > 0:
-                        folded_nonexp[tn] = r_cur.cpu()
-                        gpu_raw_cache[tn] = r_cur.reshape(-1)
-                        tot_flips += nf_tot
-            del g_folds
-
-        val_after = _quick_val_kl_nc()
-        if val_after < val_before:
-            print(f"  [NemoChonk S2 Flips] ACCEPTED {tot_flips:,} subblock+code updates | val_KL {val_before:.5f} -> {val_after:.5f} ({time.time()-t_cf:.1f}s)", flush=True)
-            val_before = val_after
+        if flip_min_kl > 0.0 and val_before < flip_min_kl:
+            print(
+                f"  [NemoChonk S2 Flips] val_KL={val_before:.5f} < {flip_min_kl:.3f} "
+                f"(already near-lossless) -> skipping discrete flips! ({time.time()-t_cf:.1f}s)",
+                flush=True,
+            )
         else:
-            for tn, orig in backup_cf.items():
-                folded_nonexp[tn] = orig
-                gpu_raw_cache[tn] = orig.reshape(-1).to(dev)
-            print(f"  [NemoChonk S2 Flips] ROLLED BACK {tot_flips:,} updates (val_KL {val_before:.5f} -> {val_after:.5f}, {time.time()-t_cf:.1f}s)", flush=True)
-        del backup_cf
+            backup_cf: dict[str, torch.Tensor] = {}
+            tot_flips = 0
+            for blk0 in range(0, gg.n_trunk, 8):
+                blk1 = min(blk0 + 8, gg.n_trunk)
+                w_params: dict[str, nn.Parameter] = {}
+                for il in range(blk0, blk1):
+                    pfx = f"blk.{il}."
+                    for sub, (_, fmt, _, _) in blocks_meta[il]["scales"].items():
+                        tn = pfx + sub
+                        if fmt in supported_cf and tn in gpu_raw_cache:
+                            with torch.no_grad():
+                                w_params[tn] = nn.Parameter(unpack_gguf_chunked(gg, eng, tn, dev, gpu_raw_cache))
+                if not w_params:
+                    continue
 
-        # Top-K Hottest Compressed MoE Expert Sub-Block & Code Refinement (1 layer at a time -> <3 GB VRAM!)
-        exp_cf_fmts = {"Q3_K", "Q4_K", "Q5_K", "IQ4_XS", "IQ3_S", "IQ2_S"}
-        hot_exp_layers = [
-            il for il, bm in enumerate(blocks_meta)
-            if bm["has_moe"] and (bm["down_exp_fmt"] in exp_cf_fmts) and (f"blk.{il}.ffn_down_exps.weight" in gpu_raw_cache)
-        ]
-        # Prioritize deepest compressed MoE layers (highest output sensitivity!)
-        hot_exp_layers = hot_exp_layers[-6:]
-        if hot_exp_layers:
-            t_ef = time.time()
-            tot_ef = 0
-            accepted_ef = 0
-            for il_e in hot_exp_layers:
-                tn_e = f"blk.{il_e}.ffn_down_exps.weight"
-                fmt_e = blocks_meta[il_e]["down_exp_fmt"]
-                sh_e = gg.tensors[tn_e].shape_pt
-                with torch.no_grad():
-                    w_exp_p = nn.Parameter(unpack_gguf_chunked(gg, eng, tn_e, dev, gpu_raw_cache))
-
-                def _make_ef_blk(il_c: int):
+                def _make_cf_blk(il_c: int):
                     pfx = f"blk.{il_c}."; bm = blocks_meta[il_c]
                     def fn(streams_in: torch.Tensor) -> torch.Tensor:
                         w = {}
                         for tn, entry in gg.tensors.items():
                             if not tn.startswith(pfx): continue
                             sub = tn[len(pfx):]
-                            if tn == tn_e:
-                                w[sub] = w_exp_p
+                            if tn in w_params:
+                                w[sub] = w_params[tn]
                             elif sub in bm["norms"]: w[sub] = bm["norms"][sub].detach()
                             elif sub in bm["hc"]: w[sub] = bm["hc"][sub].detach()
                             elif sub in bm["ssm"]: w[sub] = bm["ssm"][sub].detach()
@@ -759,14 +678,14 @@ def run_nemochonk_stage2(
                         return streams
                     return fn
 
-                ef_fns = [_make_ef_blk(il) for il in range(gg.n_trunk)]
-                g_ef = []
+                cf_fns = [_make_cf_blk(il) for il in range(gg.n_trunk)]
+                g_folds = []
                 for fsl in (slice(0, 6), slice(6, 12)):
-                    w_exp_p.grad = None
+                    for p in w_params.values(): p.grad = None
                     for idx_i in range(fsl.start, fsl.stop):
                         st = emb_cpu[ord_ids[idx_i : idx_i + 1]].to(dev, dtype=torch.bfloat16).unsqueeze(-2).expand(-1, -1, gg.n_stream, -1).contiguous().requires_grad_(True)
                         for il in range(gg.n_trunk):
-                            st = checkpoint(ef_fns[il], st, use_reentrant=False)
+                            st = checkpoint(cf_fns[il], st, use_reentrant=False)
                         h = wide_read(st, hc_head_p.detach(), out_norm_p.detach(), gg.rms_eps)[0]
                         with torch.no_grad():
                             lm_w0 = unpack_gguf_chunked(gg, eng, "output.weight", dev, gpu_raw_cache)
@@ -778,44 +697,145 @@ def run_nemochonk_stage2(
                             c1 = min(c0 + 256, h.shape[0])
                             mb = mb + v11.partitioned_kl_loss(F.linear(h[c0:c1], lm_w_c), ti_f[c0:c1], tlp_f[c0:c1]) * (c1 - c0) / h.shape[0]
                         (mb / 6.0).backward()
-                    g_ef.append(w_exp_p.grad.detach().cpu().clone() if w_exp_p.grad is not None else None)
-                w_cur_cpu = w_exp_p.detach().cpu()
-                del w_exp_p, ef_fns
+                    g_folds.append({k: (p.grad.detach().clone() if p.grad is not None else None) for k, p in w_params.items()})
+                del w_params, cf_fns
                 torch.cuda.empty_cache()
-                if g_ef[0] is not None and g_ef[1] is not None:
-                    n_e, r_e, c_e = sh_e
-                    b_sb = q4f.FORMAT_META_QWEN4[fmt_e]["bytes"]
-                    orig_raw = folded_exps[tn_e].clone() if tn_e in folded_exps else gpu_raw_cache[tn_e].cpu().view(n_e, r_e, c_e // QK_K, b_sb).clone()
-                    r_new_cpu = orig_raw.clone()
-                    nf_e = 0
-                    # Chunk 64 experts at a time -> <1.5 GB peak VRAM (prevents 30 GB Q3_K/Q4_K OOM on 80 GB A100!)
-                    for e0 in range(0, n_e, 64):
-                        e1 = min(e0 + 64, n_e)
-                        rows_c = (e1 - e0) * r_e
-                        r_c = r_new_cpu[e0:e1].reshape(rows_c, c_e // QK_K, b_sb).to(dev)
-                        ga_c = g_ef[0][e0:e1].reshape(rows_c, c_e).to(dev)
-                        gb_c = g_ef[1][e0:e1].reshape(rows_c, c_e).to(dev)
-                        if fmt_e in ("Q3_K", "Q4_K", "Q5_K"):
-                            r_c, n_sb = v11.proximal_subblock_updates_k(fmt_e, r_c, ga_c, gb_c, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.01)
-                            nf_e += n_sb
-                        wc_c = w_cur_cpu[e0:e1].reshape(rows_c, c_e).to(dev)
-                        r_c, nf_c = v11.proximal_code_flips_any(fmt_e, r_c, ga_c, gb_c, W_cur=wc_c, max_flips_per_block=1, mu_scale=3.5, min_rel_gain=2e-2)
-                        nf_e += nf_c
-                        r_new_cpu[e0:e1].copy_(r_c.view(e1 - e0, r_e, c_e // QK_K, b_sb).cpu())
-                        del r_c, ga_c, gb_c, wc_c
-                    if nf_e > 0:
-                        gpu_raw_cache[tn_e] = r_new_cpu.reshape(-1).to(dev)
-                        v_try = _quick_val_kl_nc()
-                        if v_try < val_before:
-                            folded_exps[tn_e] = r_new_cpu
-                            val_before = v_try
-                            tot_ef += nf_e
-                            accepted_ef += 1
-                        else:
-                            gpu_raw_cache[tn_e] = orig_raw.reshape(-1).to(dev)
-                del w_cur_cpu, g_ef
-                torch.cuda.empty_cache()
-            print(f"  [NemoChonk S2 HotExp] {accepted_ef}/{len(hot_exp_layers)} layers accepted ({tot_ef:,} expert updates) | val_KL={val_before:.5f} ({time.time()-t_ef:.1f}s)", flush=True)
+
+                for il in range(blk0, blk1):
+                    pfx = f"blk.{il}."
+                    for sub, (_, fmt, qk, sh) in blocks_meta[il]["scales"].items():
+                        tn = pfx + sub
+                        if tn not in g_folds[0]: continue
+                        ga, gb = g_folds[0][tn], g_folds[1][tn]
+                        if ga is None or gb is None: continue
+                        backup_cf[tn] = folded_nonexp[tn].clone()
+                        r_cur = folded_nonexp[tn].to(dev)
+                        nf_tot = 0
+                        if fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
+                            r_cur, n_sb = v11.proximal_subblock_updates_k(fmt, r_cur, ga, gb, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.02)
+                            nf_tot += n_sb
+                        if fmt in ("Q3_K", "Q4_K", "Q5_K", "IQ4_XS"):
+                            r_cur, nf = v11.proximal_code_flips_any(fmt, r_cur, ga, gb, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
+                            nf_tot += nf
+                        if nf_tot > 0:
+                            folded_nonexp[tn] = r_cur.cpu()
+                            gpu_raw_cache[tn] = r_cur.reshape(-1)
+                            tot_flips += nf_tot
+                del g_folds
+
+            val_after = _quick_val_kl_nc()
+            if val_after < val_before:
+                print(f"  [NemoChonk S2 Flips] ACCEPTED {tot_flips:,} subblock+code updates | val_KL {val_before:.5f} -> {val_after:.5f} ({time.time()-t_cf:.1f}s)", flush=True)
+                val_before = val_after
+            else:
+                for tn, orig in backup_cf.items():
+                    folded_nonexp[tn] = orig
+                    gpu_raw_cache[tn] = orig.reshape(-1).to(dev)
+                print(f"  [NemoChonk S2 Flips] ROLLED BACK {tot_flips:,} updates (val_KL {val_before:.5f} -> {val_after:.5f}, {time.time()-t_cf:.1f}s)", flush=True)
+            del backup_cf
+
+            # Top-K Hottest Compressed MoE Expert Sub-Block & Code Refinement (1 layer at a time -> <3 GB VRAM!)
+            exp_cf_fmts = {"Q3_K", "Q4_K", "Q5_K", "IQ4_XS", "IQ3_S", "IQ2_S"}
+            hot_exp_layers = [
+                il for il, bm in enumerate(blocks_meta)
+                if bm["has_moe"] and (bm["down_exp_fmt"] in exp_cf_fmts) and (f"blk.{il}.ffn_down_exps.weight" in gpu_raw_cache)
+            ]
+            # Prioritize deepest compressed MoE layers (highest output sensitivity!)
+            hot_exp_layers = hot_exp_layers[-6:]
+            if hot_exp_layers:
+                t_ef = time.time()
+                tot_ef = 0
+                accepted_ef = 0
+                for il_e in hot_exp_layers:
+                    tn_e = f"blk.{il_e}.ffn_down_exps.weight"
+                    fmt_e = blocks_meta[il_e]["down_exp_fmt"]
+                    sh_e = gg.tensors[tn_e].shape_pt
+                    with torch.no_grad():
+                        w_exp_p = nn.Parameter(unpack_gguf_chunked(gg, eng, tn_e, dev, gpu_raw_cache))
+
+                    def _make_ef_blk(il_c: int):
+                        pfx = f"blk.{il_c}."; bm = blocks_meta[il_c]
+                        def fn(streams_in: torch.Tensor) -> torch.Tensor:
+                            w = {}
+                            for tn, entry in gg.tensors.items():
+                                if not tn.startswith(pfx): continue
+                                sub = tn[len(pfx):]
+                                if tn == tn_e:
+                                    w[sub] = w_exp_p
+                                elif sub in bm["norms"]: w[sub] = bm["norms"][sub].detach()
+                                elif sub in bm["hc"]: w[sub] = bm["hc"][sub].detach()
+                                elif sub in bm["ssm"]: w[sub] = bm["ssm"][sub].detach()
+                                else:
+                                    with torch.no_grad():
+                                        w[sub] = gg.load_tensor(tn, dev, torch.float32) if (len(entry.shape_pt) <= 1 or sub.endswith(".bias")) else unpack_gguf_chunked(gg, eng, tn, dev, gpu_raw_cache)
+                            cur = wide_read(streams_in, w["hc_attn_read.weight"], w["attn_norm.weight"], gg.rms_eps)
+                            sc = wide_read(streams_in, w["hc_moe_read.weight"], w["ffn_pre_exp_norm.weight"], gg.rms_eps) if bm["has_moe"] else None
+                            cur = run_gdp_block(cur, w, h=gg.ssm_n_group, d=gg.ssm_d_state, v=gg.ssm_d_inner // gg.ssm_n_group, r=gg.ssm_householder, rms_eps=gg.rms_eps, decay_min=gg.ssm_decay_min) if gg.n_kv_heads_arr[il_c] == 0 else run_dsa_mqa_block(cur, w, n_heads=gg.n_heads, head_dim=gg.head_dim, idx_n_head=gg.idx_n_head, idx_head_dim=gg.idx_head_dim, idx_top_k=gg.idx_top_k, ln_eps=gg.ln_eps)
+                            streams = wide_write(streams_in, w["hc_attn_mix.weight"], w["hc_attn_write.weight"], cur)
+                            if bm["has_ffn"]:
+                                cur = wide_read(streams, w["hc_ffn_read.weight"], w["ffn_norm.weight"], gg.rms_eps)
+                                cur = run_moe_block_s2(cur, sc, w, n_expert_used=gg.n_expert_used, routed_scale=gg.routed_scale, weights_norm=gg.weights_norm, router_bias_on_logits=gg.router_bias_on_logits, rms_eps=gg.rms_eps, relu_clamp=gg.relu_clamp) if bm["has_moe"] else run_dense_ffn(cur, w, relu_clamp=gg.relu_clamp)
+                                streams = wide_write(streams, w["hc_ffn_mix.weight"], w["hc_ffn_write.weight"], cur)
+                            return streams
+                        return fn
+
+                    ef_fns = [_make_ef_blk(il) for il in range(gg.n_trunk)]
+                    g_ef = []
+                    for fsl in (slice(0, 6), slice(6, 12)):
+                        w_exp_p.grad = None
+                        for idx_i in range(fsl.start, fsl.stop):
+                            st = emb_cpu[ord_ids[idx_i : idx_i + 1]].to(dev, dtype=torch.bfloat16).unsqueeze(-2).expand(-1, -1, gg.n_stream, -1).contiguous().requires_grad_(True)
+                            for il in range(gg.n_trunk):
+                                st = checkpoint(ef_fns[il], st, use_reentrant=False)
+                            h = wide_read(st, hc_head_p.detach(), out_norm_p.detach(), gg.rms_eps)[0]
+                            with torch.no_grad():
+                                lm_w0 = unpack_gguf_chunked(gg, eng, "output.weight", dev, gpu_raw_cache)
+                                lm_w_c = (lm_w0.view(lm_e.shape_pt[0], -1, lm_qk) * lm_s.detach().clamp(0.5, 2.0).to(torch.bfloat16).unsqueeze(-1)).view(*lm_e.shape_pt) if lm_s is not None else lm_w0
+                            ti_f = ord_ti[idx_i].to(dev, dtype=torch.long)
+                            tlp_f = ord_tlp[idx_i].to(dev, dtype=torch.float32)
+                            mb = torch.zeros((), device=dev, dtype=torch.float32)
+                            for c0 in range(0, h.shape[0], 256):
+                                c1 = min(c0 + 256, h.shape[0])
+                                mb = mb + v11.partitioned_kl_loss(F.linear(h[c0:c1], lm_w_c), ti_f[c0:c1], tlp_f[c0:c1]) * (c1 - c0) / h.shape[0]
+                            (mb / 6.0).backward()
+                        g_ef.append(w_exp_p.grad.detach().cpu().clone() if w_exp_p.grad is not None else None)
+                    w_cur_cpu = w_exp_p.detach().cpu()
+                    del w_exp_p, ef_fns
+                    torch.cuda.empty_cache()
+                    if g_ef[0] is not None and g_ef[1] is not None:
+                        n_e, r_e, c_e = sh_e
+                        b_sb = q4f.FORMAT_META_QWEN4[fmt_e]["bytes"]
+                        orig_raw = folded_exps[tn_e].clone() if tn_e in folded_exps else gpu_raw_cache[tn_e].cpu().view(n_e, r_e, c_e // QK_K, b_sb).clone()
+                        r_new_cpu = orig_raw.clone()
+                        nf_e = 0
+                        # Chunk 64 experts at a time -> <1.5 GB peak VRAM (prevents 30 GB Q3_K/Q4_K OOM on 80 GB A100!)
+                        for e0 in range(0, n_e, 64):
+                            e1 = min(e0 + 64, n_e)
+                            rows_c = (e1 - e0) * r_e
+                            r_c = r_new_cpu[e0:e1].reshape(rows_c, c_e // QK_K, b_sb).to(dev)
+                            ga_c = g_ef[0][e0:e1].reshape(rows_c, c_e).to(dev)
+                            gb_c = g_ef[1][e0:e1].reshape(rows_c, c_e).to(dev)
+                            if fmt_e in ("Q3_K", "Q4_K", "Q5_K"):
+                                r_c, n_sb = v11.proximal_subblock_updates_k(fmt_e, r_c, ga_c, gb_c, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.01)
+                                nf_e += n_sb
+                            wc_c = w_cur_cpu[e0:e1].reshape(rows_c, c_e).to(dev)
+                            r_c, nf_c = v11.proximal_code_flips_any(fmt_e, r_c, ga_c, gb_c, W_cur=wc_c, max_flips_per_block=1, mu_scale=3.5, min_rel_gain=2e-2)
+                            nf_e += nf_c
+                            r_new_cpu[e0:e1].copy_(r_c.view(e1 - e0, r_e, c_e // QK_K, b_sb).cpu())
+                            del r_c, ga_c, gb_c, wc_c
+                        if nf_e > 0:
+                            gpu_raw_cache[tn_e] = r_new_cpu.reshape(-1).to(dev)
+                            v_try = _quick_val_kl_nc()
+                            if v_try < val_before:
+                                folded_exps[tn_e] = r_new_cpu
+                                val_before = v_try
+                                tot_ef += nf_e
+                                accepted_ef += 1
+                            else:
+                                gpu_raw_cache[tn_e] = orig_raw.reshape(-1).to(dev)
+                    del w_cur_cpu, g_ef
+                    torch.cuda.empty_cache()
+                print(f"  [NemoChonk S2 HotExp] {accepted_ef}/{len(hot_exp_layers)} layers accepted ({tot_ef:,} expert updates) | val_KL={val_before:.5f} ({time.time()-t_ef:.1f}s)", flush=True)
 
     gpu_raw_cache.clear()
     torch.cuda.empty_cache()

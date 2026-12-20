@@ -342,7 +342,7 @@ def main():
         if args.steps > 0:
             gc.collect()
             torch.cuda.empty_cache()
-            s2_gguf = ns2.run_nemochonk_stage2(s1_gguf, steps=args.steps, cache_dir=cache_dir)
+            s2_gguf = ns2.run_nemochonk_stage2(s1_gguf, steps=args.steps, cache_dir=cache_dir, s1_kl=float(ev_s1["mean_kl"]))
             gc.collect()
             torch.cuda.empty_cache()
             ev_s2 = ne.evaluate_nemochonk_gguf(s2_gguf, cache_dir=cache_dir)

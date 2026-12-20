@@ -209,7 +209,7 @@ def main():
         ev_s1 = q35.evaluate_gguf_kl(s1_gguf, cache_dir)
 
         if args.steps > 0:
-            s2_gguf = q35.run_stage2_tier(s1_gguf, cache_dir, steps=args.steps, devices=devices)
+            s2_gguf = q35.run_stage2_tier(s1_gguf, cache_dir, steps=args.steps, devices=devices, s1_kl=float(ev_s1["mean_kl"]))
             ev_s2 = q35.evaluate_gguf_kl(s2_gguf, cache_dir)
         else:
             s2_gguf, ev_s2 = s1_gguf, ev_s1
