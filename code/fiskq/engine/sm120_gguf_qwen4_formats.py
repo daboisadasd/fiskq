@@ -139,15 +139,42 @@ def unpack_q5_k(raw_u8: torch.Tensor, s_d: torch.Tensor = None, s_dm: torch.Tens
 @contextmanager
 def _projection_precision(device):
     """Do not subtract full-scale TF32 products in the whitened recurrence."""
-    prior = torch.get_float32_matmul_precision()
-    change = device.type == "cuda" and prior != "highest"
-    if change:
-        torch.set_float32_matmul_precision("highest")
-    try:
+    if device.type != "cuda":
         yield
-    finally:
+        return
+    try:
+        prior = torch.get_float32_matmul_precision()
+    except RuntimeError:
+        prior = None
+    if prior is not None:
+        change = prior != "highest"
         if change:
-            torch.set_float32_matmul_precision(prior)
+            torch.set_float32_matmul_precision("highest")
+        try:
+            yield
+        finally:
+            if change:
+                torch.set_float32_matmul_precision(prior)
+        return
+    if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
+        prior_p = torch.backends.cuda.matmul.fp32_precision
+        change = prior_p != "ieee"
+        if change:
+            torch.backends.cuda.matmul.fp32_precision = "ieee"
+        try:
+            yield
+        finally:
+            if change:
+                torch.backends.cuda.matmul.fp32_precision = prior_p
+    else:
+        prior_t = torch.backends.cuda.matmul.allow_tf32
+        if prior_t:
+            torch.backends.cuda.matmul.allow_tf32 = False
+        try:
+            yield
+        finally:
+            if prior_t:
+                torch.backends.cuda.matmul.allow_tf32 = True
 
 
 def _refit_q5_bases(W, importance, d, dmin, sc, mi, codes, S=None, resnap=True):
@@ -949,6 +976,31 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
             return ((W_f32 - W_q).pow(2) * H_diag.unsqueeze(0)).sum(dim=-1)
         return super().imatrix_row_err_fast(fmt, W_f32, H_diag, iters=iters)
 
+    @staticmethod
+    @torch.no_grad()
+    def _safe_reverse_cholesky(H_p: torch.Tensor) -> torch.Tensor:
+        """Compute upper-triangular B such that B @ B.T = H_p (reverse Cholesky).
+        Symmetrizes H_p and retries with progressive diagonal damping if ill-conditioned
+        or non-PSD (e.g., sparse ReLU^2 MoE experts), so Stage 1 can never crash mid-run."""
+        H_f = H_p.float()
+        if not torch.isfinite(H_f).all():
+            H_f = torch.nan_to_num(H_f, nan=0.0, posinf=0.0, neginf=0.0)
+        H_sym = 0.5 * (H_f + H_f.T)
+        H_rev = H_sym.flip((0, 1))
+        L, info = torch.linalg.cholesky_ex(H_rev)
+        if int(info.item()) == 0:
+            return L.flip((0, 1)).contiguous()
+        diag = H_sym.diagonal()
+        scale = float(diag.clamp(min=0.0).mean().clamp(min=1e-6).item())
+        for alpha in (1e-4, 1e-3, 1e-2, 5e-2, 2e-1, 1.0, 5.0):
+            H_try = H_sym.clone()
+            add = alpha * scale
+            H_try.diagonal().clamp_(min=0.0).add_(add)
+            L, info = torch.linalg.cholesky_ex(H_try.flip((0, 1)))
+            if int(info.item()) == 0:
+                return L.flip((0, 1)).contiguous()
+        return torch.diag(diag.clamp(min=1e-6).sqrt()).contiguous()
+
     @torch.no_grad()
     def prepare_projection_cache(self, H_reg, formats):
         formats = set(formats)
@@ -972,7 +1024,7 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
                 col_perm = (sb_order.unsqueeze(1) * QK_K + torch.arange(QK_K, device=dev).unsqueeze(0)).reshape(-1)
                 H_p = H_reg.index_select(0, col_perm).index_select(1, col_perm).contiguous()
             inv_col_perm = (inv_sb_order.unsqueeze(1) * QK_K + torch.arange(QK_K, device=dev).unsqueeze(0)).reshape(-1)
-            B = torch.linalg.cholesky(H_p.float().flip((0, 1))).flip((0, 1)).contiguous()
+            B = self._safe_reverse_cholesky(H_p)
             blocks = B.unfold(0, QK_K, QK_K).unfold(1, QK_K, QK_K)
             bs = blocks.diagonal(dim1=0, dim2=1).movedim(-1, 0).contiguous()
             conditional = bs.square().sum(-1).reshape(-1)

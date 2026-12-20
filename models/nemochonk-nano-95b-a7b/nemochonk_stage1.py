@@ -54,11 +54,18 @@ def _sweeps_for(fmt: str) -> int:
 
 
 def _reg_hessian(H: torch.Tensor, damp: float = 0.01) -> tuple[torch.Tensor, torch.Tensor]:
-    diag = H.diag().clone()
-    mean_d = diag.mean().clamp(min=1e-8)
-    Hr = H.clone()
-    Hr.diagonal().add_(damp * mean_d)
-    return Hr, Hr.diag().clamp(min=1e-12)
+    H_f = H.float()
+    if not torch.isfinite(H_f).all():
+        H_f = torch.nan_to_num(H_f, nan=0.0, posinf=0.0, neginf=0.0)
+    H_sym = 0.5 * (H_f + H_f.T)
+    diag = H_sym.diagonal().clamp(min=0.0)
+    mean_d = float(diag.mean().item())
+    if mean_d <= 1e-12:
+        Hr = torch.eye(H_sym.size(0), device=H_sym.device, dtype=torch.float32)
+        return Hr, torch.ones(H_sym.size(0), device=H_sym.device, dtype=torch.float32)
+    Hr = H_sym.clone()
+    Hr.diagonal().clamp_(min=0.0).add_(damp * mean_d)
+    return Hr, Hr.diagonal().clamp(min=1e-12)
 
 
 @torch.no_grad()
@@ -125,10 +132,13 @@ def quantize_nemochonk_experts_slice_local(
             if n_e >= 8:
                 zqf = zq.float(); zff = zf.float()
                 if p_e is not None:
-                    H_e = torch.matmul((zqf * p_e[:, None]).T, zqf)
+                    with q4f._projection_precision(dev):
+                        zqf_w = zqf * p_e.sqrt()[:, None]
+                        H_e = torch.matmul(zqf_w.T, zqf_w)
                     H_efq = torch.matmul((zff * p_e[:, None]).T, zqf)
                 else:
-                    H_e = torch.matmul(zqf.T, zqf) / n_e
+                    with q4f._projection_precision(dev):
+                        H_e = torch.matmul(zqf.T, zqf) / n_e
                     H_efq = torch.matmul(zff.T, zqf) / n_e
                 Hr_u, Hfqb = v11.moe_eb_blend(H_e, H_efq, H_sh_g, H_fq_g, ess, tau=tau_eb, damp=0.015)
                 Hd_u = Hr_u.diagonal().clamp_min(1e-12)
@@ -156,10 +166,13 @@ def quantize_nemochonk_experts_slice_local(
                 af = softcap_squared_relu(F.linear(zf[c0:c1], Wu_bf), relu_clamp).float()
                 if p_e is not None:
                     pw = p_e[c0:c1, None]
-                    H_d.addmm_((aq * pw).T, aq)
+                    with q4f._projection_precision(dev):
+                        aq_w = aq * pw.sqrt()
+                        H_d.addmm_(aq_w.T, aq_w)
                     H_dfq.addmm_((af * pw).T, aq)
                 else:
-                    H_d.addmm_(aq.T, aq, alpha=1.0 / n_e)
+                    with q4f._projection_precision(dev):
+                        H_d.addmm_(aq.T, aq, alpha=1.0 / n_e)
                     H_dfq.addmm_(af.T, aq, alpha=1.0 / n_e)
             Hr_d, Hd_d = _reg_hessian(H_d, 0.02)
             Heff_d = (1.0 - gptaq_beta) * Hr_d + gptaq_beta * H_dfq

@@ -229,6 +229,22 @@ def main():
         assert (y_sc.detach().float() - y_sc_fb.float()).abs().max().item() < 5e-3
     print("[PASS 9:MoE ] NemoChonk softcap_relu2 grouped_moe per-row scales fwd/bwd exact parity OK!")
 
+    # 10. Regression test: Q3_K / Q5_K projection Cholesky must never crash on asymmetric/non-PSD/dead ReLU^2 Hessians!
+    if dev.type == "cuda":
+        W_ill = torch.randn(32, 512, device=dev) * 0.15
+        # Case A: Rank-deficient sparse ReLU^2 Gram + asymmetric TF32-like perturbation causing negative eigenvalues
+        A_sp = torch.relu(torch.randn(12, 512, device=dev)).pow(2)
+        H_bad = A_sp.T @ A_sp
+        H_bad[10, 20] += 5.0   # asymmetric spike
+        H_bad[300, 300] = -1.0  # negative diagonal / non-PSD minor
+        # Case B: Completely dead expert (zero Hessian)
+        H_zero = torch.zeros(512, 512, device=dev)
+        for label, H_case in (("non-PSD/asym", H_bad), ("dead-zero", H_zero)):
+            for fmt in ("Q3_K", "Q5_K"):
+                raw_ill, wq_ill = eng.quantize_cd_vp(fmt, W_ill, H_case, H_case.diagonal().clamp(min=1e-12), sweeps=2)
+                assert torch.isfinite(wq_ill).all() and raw_ill.dtype == torch.uint8, f"{fmt} failed on {label} Hessian"
+        print("[PASS 10] Safe reverse Cholesky survived non-PSD/asymmetric & dead-zero Hessians (Q3_K, Q5_K)!")
+
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 
 

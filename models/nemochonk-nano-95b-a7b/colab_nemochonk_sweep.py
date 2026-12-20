@@ -192,6 +192,7 @@ def main():
     ap.add_argument("--stop-on-cliff", action="store_true", help="Stop walking down tiers once a tier exceeds --max-kl")
     ap.add_argument("--keep-local", action="store_true", help="Keep local finished GGUF after upload")
     ap.add_argument("--rebuild-existing", action="store_true", help="Rebuild & re-upload tiers even if already present on HF/Drive or locally")
+    ap.add_argument("--resume-ckpt", action="store_true", help="With --rebuild-existing, keep existing Stage 1 block checkpoints (ckpt_<tier>) to resume mid-tier")
     ap.add_argument("--no-drive", action="store_true")
     args = ap.parse_args()
 
@@ -305,8 +306,10 @@ def main():
                 if stale.exists():
                     stale.unlink()
             stale_ckpt = out_dir / f"ckpt_{t}"
-            if stale_ckpt.exists():
+            if stale_ckpt.exists() and not args.resume_ckpt:
                 shutil.rmtree(stale_ckpt, ignore_errors=True)
+            elif stale_ckpt.exists() and args.resume_ckpt:
+                print(f"[Sweep:{t}] --resume-ckpt active: preserving {stale_ckpt} to resume Stage 1!", flush=True)
         s1_gguf = ns1.run_nemochonk_stage1(
             tier_name=t,
             alloc_path=alloc_paths[t],

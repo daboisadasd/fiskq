@@ -404,8 +404,9 @@ def moe_eb_blend(
     """
     w = float(ess) / (float(ess) + float(tau)) if (tau > 0.0 and ess > 0.0) else (1.0 if ess > 0.0 else 0.0)
     H_b = w * H_exp.float() + (1.0 - w) * H_global.float()
-    d_add = damp * float(H_b.diagonal().mean().clamp_min(1e-8).item())
-    H_b.diagonal().add_(d_add)
+    H_b = 0.5 * (H_b + H_b.T)
+    d_add = damp * float(H_b.diagonal().clamp(min=0.0).mean().clamp_min(1e-8).item())
+    H_b.diagonal().clamp_(min=0.0).add_(d_add)
     if H_fq_exp is None or H_fq_global is None:
         return H_b, None
     Hfq_b = w * H_fq_exp.float() + (1.0 - w) * H_fq_global.float()

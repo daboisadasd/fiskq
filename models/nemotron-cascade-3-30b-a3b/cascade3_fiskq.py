@@ -1093,8 +1093,9 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
                     xq_e = all_xn_q.index_select(0, tids).to(dev)
                     xf_e = all_xn_f.index_select(0, tids).to(dev)
                     xqf, xff = xq_e.float(), xf_e.float()
-                    xw = xqf * p_e[:, None]
-                    He = torch.matmul(xw.T, xqf)
+                    p_sqrt = p_e.sqrt()[:, None]
+                    xw_sym = xqf * p_sqrt
+                    He = torch.matmul(xw_sym.T, xw_sym)
                     Hfq_e = torch.matmul((xff * p_e[:, None]).T, xqf)
                     Hu, Hufq = v11.moe_eb_blend(He, Hfq_e, H_in, H_fq, ess, tau=tau_eb, damp=0.01)
                     # Exact lossless unclamped ReLU^2 up<->down channel equalization!
@@ -1114,7 +1115,8 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
                 if xq_e is not None:
                     aq = F.relu(F.linear(xq_e, wuq)).pow(2).float()
                     af = F.relu(F.linear(xf_e, wu_eq)).pow(2).float()
-                    Hd = _reg_h(torch.matmul((aq * p_e[:, None]).T, aq))
+                    aq_w = aq * p_e.sqrt()[:, None]
+                    Hd = _reg_h(torch.matmul(aq_w.T, aq_w))
                     Hdfq = torch.matmul((af * p_e[:, None]).T, aq)
                     rd, wdq = quantize_hessian_cdvp_qk32(fmt_d, wd_eq, Hd, Hdfq, gptaq_beta=0.25)
                 else:
