@@ -311,6 +311,9 @@ def main():
                 out_dir / f"NemoChonk-Nano-95B-A7B-FiskQ-{t}.gguf",
             ):
                 if stale.exists():
+                    if args.resume_ckpt and stale.name.endswith("-S1.gguf"):
+                        print(f"[Sweep:{t}] --resume-ckpt active: preserving finished {stale.name}!", flush=True)
+                        continue
                     stale.unlink()
             stale_ckpt = out_dir / f"ckpt_{t}"
             if stale_ckpt.exists() and not args.resume_ckpt:

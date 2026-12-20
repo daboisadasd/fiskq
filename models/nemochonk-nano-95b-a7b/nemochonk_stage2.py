@@ -778,33 +778,42 @@ def run_nemochonk_stage2(
                             c1 = min(c0 + 256, h.shape[0])
                             mb = mb + v11.partitioned_kl_loss(F.linear(h[c0:c1], lm_w_c), ti_f[c0:c1], tlp_f[c0:c1]) * (c1 - c0) / h.shape[0]
                         (mb / 6.0).backward()
-                    g_ef.append(w_exp_p.grad.detach().clone() if w_exp_p.grad is not None else None)
-                w_cur_det = w_exp_p.detach()
+                    g_ef.append(w_exp_p.grad.detach().cpu().clone() if w_exp_p.grad is not None else None)
+                w_cur_cpu = w_exp_p.detach().cpu()
                 del w_exp_p, ef_fns
+                torch.cuda.empty_cache()
                 if g_ef[0] is not None and g_ef[1] is not None:
                     n_e, r_e, c_e = sh_e
                     b_sb = q4f.FORMAT_META_QWEN4[fmt_e]["bytes"]
                     orig_raw = folded_exps[tn_e].clone() if tn_e in folded_exps else gpu_raw_cache[tn_e].cpu().view(n_e, r_e, c_e // QK_K, b_sb).clone()
-                    r_2d = gpu_raw_cache[tn_e].view(n_e * r_e, c_e // QK_K, b_sb)
-                    ga_2d = g_ef[0].view(n_e * r_e, c_e)
-                    gb_2d = g_ef[1].view(n_e * r_e, c_e)
+                    r_new_cpu = orig_raw.clone()
                     nf_e = 0
-                    if fmt_e in ("Q3_K", "Q4_K", "Q5_K"):
-                        r_2d, n_sb = v11.proximal_subblock_updates_k(fmt_e, r_2d, ga_2d, gb_2d, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.01)
-                        nf_e += n_sb
-                    r_2d, nf_c = v11.proximal_code_flips_any(fmt_e, r_2d, ga_2d, gb_2d, W_cur=w_cur_det.view(n_e * r_e, c_e), max_flips_per_block=1, mu_scale=3.5, min_rel_gain=2e-2)
-                    nf_e += nf_c
+                    # Chunk 64 experts at a time -> <1.5 GB peak VRAM (prevents 30 GB Q3_K/Q4_K OOM on 80 GB A100!)
+                    for e0 in range(0, n_e, 64):
+                        e1 = min(e0 + 64, n_e)
+                        rows_c = (e1 - e0) * r_e
+                        r_c = r_new_cpu[e0:e1].reshape(rows_c, c_e // QK_K, b_sb).to(dev)
+                        ga_c = g_ef[0][e0:e1].reshape(rows_c, c_e).to(dev)
+                        gb_c = g_ef[1][e0:e1].reshape(rows_c, c_e).to(dev)
+                        if fmt_e in ("Q3_K", "Q4_K", "Q5_K"):
+                            r_c, n_sb = v11.proximal_subblock_updates_k(fmt_e, r_c, ga_c, gb_c, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.01)
+                            nf_e += n_sb
+                        wc_c = w_cur_cpu[e0:e1].reshape(rows_c, c_e).to(dev)
+                        r_c, nf_c = v11.proximal_code_flips_any(fmt_e, r_c, ga_c, gb_c, W_cur=wc_c, max_flips_per_block=1, mu_scale=3.5, min_rel_gain=2e-2)
+                        nf_e += nf_c
+                        r_new_cpu[e0:e1].copy_(r_c.view(e1 - e0, r_e, c_e // QK_K, b_sb).cpu())
+                        del r_c, ga_c, gb_c, wc_c
                     if nf_e > 0:
-                        gpu_raw_cache[tn_e] = r_2d.reshape(-1)
+                        gpu_raw_cache[tn_e] = r_new_cpu.reshape(-1).to(dev)
                         v_try = _quick_val_kl_nc()
                         if v_try < val_before:
-                            folded_exps[tn_e] = r_2d.view(n_e, r_e, c_e // QK_K, b_sb).cpu()
+                            folded_exps[tn_e] = r_new_cpu
                             val_before = v_try
                             tot_ef += nf_e
                             accepted_ef += 1
                         else:
                             gpu_raw_cache[tn_e] = orig_raw.reshape(-1).to(dev)
-                del w_cur_det, g_ef
+                del w_cur_cpu, g_ef
                 torch.cuda.empty_cache()
             print(f"  [NemoChonk S2 HotExp] {accepted_ef}/{len(hot_exp_layers)} layers accepted ({tot_ef:,} expert updates) | val_KL={val_before:.5f} ({time.time()-t_ef:.1f}s)", flush=True)
 
