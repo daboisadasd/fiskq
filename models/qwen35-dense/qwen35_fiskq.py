@@ -59,6 +59,7 @@ for p in (
         sys.path.insert(0, p)
 
 from fiskq import v11_upgrades as v11
+from fiskq.engine import nvrtc_nvfp4 as nv4
 
 if torch.cuda.is_available():
     _cap = torch.cuda.get_device_capability(0)
@@ -80,6 +81,7 @@ QWEN35_9B_TIERS = {
     "Q5_K_XL": {"target_gb": 6.70, "k_only": True},   # Near-lossless ~6.0 bpw
     "Q5_K_M":  {"target_gb": 6.20, "k_only": True},   # Compact Q5 ~5.5 bpw (smaller than stock Q5_K_M 6.50 GB)
     "Q4_K_XL": {"target_gb": 5.65, "k_only": True},   # Pure K-quant sweet spot (matches stock Q4_K_M 5.69 GB)
+    "NVFP4":   {"target_gb": 5.80, "k_only": False, "nvfp4": True},  # Native Blackwell FP4 Tensor Core tier (GGML_TYPE_NVFP4 + .scale)
     "IQ4_XS":  {"target_gb": 5.15, "k_only": False},  # IQ4 sweet spot (smaller than stock IQ4_XS 5.30 GB)
     "IQ3_S":   {"target_gb": 4.45, "k_only": False},  # 6–8 GB VRAM workhorse
     "IQ3_XXS": {"target_gb": 4.00, "k_only": False},  # Ultra-compact 4 GB tier
@@ -137,7 +139,7 @@ def resolve_tier_targets(bf16_gguf: Path) -> dict[str, dict[str, Any]]:
     if 0.90 <= ratio <= 1.10:
         return dict(QWEN35_9B_TIERS)
     return {
-        k: {"target_gb": round(v["target_gb"] * ratio, 2), "k_only": v["k_only"]}
+        k: {"target_gb": round(v["target_gb"] * ratio, 2), "k_only": v["k_only"], "nvfp4": bool(v.get("nvfp4", False))}
         for k, v in QWEN35_9B_TIERS.items()
     }
 
@@ -159,6 +161,9 @@ def tensor_nbytes(shape_pt: tuple[int, ...], fmt: str) -> int:
     numel = 1
     for d in shape_pt:
         numel *= d
+    if fmt == "NVFP4":
+        assert numel % nv4.QK_NVFP4 == 0, f"{shape_pt} not divisible by {nv4.QK_NVFP4} for NVFP4"
+        return (numel // nv4.QK_NVFP4) * nv4.NVFP4_BLOCK_BYTES
     qt = getattr(gguf.GGMLQuantizationType, fmt)
     bs, ts = gguf.GGML_QUANT_SIZES[qt]
     assert numel % bs == 0, f"{shape_pt} not divisible by {bs} for {fmt}"
@@ -276,8 +281,11 @@ class Qwen35GGUF:
             dims = struct.unpack_from(f"<{nd}Q", mm, off); off += 8 * nd
             qtype, rel_off = struct.unpack_from("<IQ", mm, off); off += 12
             shape_pt = tuple(reversed(dims))
-            qt = gguf.GGMLQuantizationType(qtype)
-            bs, ts = gguf.GGML_QUANT_SIZES[qt]
+            if qtype == nv4.GGML_TYPE_NVFP4:
+                bs, ts = nv4.QK_NVFP4, nv4.NVFP4_BLOCK_BYTES
+            else:
+                qt = gguf.GGMLQuantizationType(qtype)
+                bs, ts = gguf.GGML_QUANT_SIZES[qt]
             numel = 1
             for d in shape_pt:
                 numel *= d
@@ -297,6 +305,18 @@ class Qwen35GGUF:
     @torch.no_grad()
     def load_tensor(self, name: str, device: str | torch.device = "cuda", dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
         e = self.tensors[name]
+        if e.qtype == nv4.GGML_TYPE_NVFP4:
+            raw = self.load_raw_u8(name, device="cuda" if str(device) != "cpu" else "cpu")
+            n_rows = 1
+            for d in e.shape_pt[:-1]:
+                n_rows *= d
+            cols = e.shape_pt[-1]
+            raw = raw.view(n_rows, cols // nv4.QK_NVFP4, nv4.NVFP4_BLOCK_BYTES)
+            sname = nv4.scale_name_for(name)
+            s2 = float(self.load_tensor(sname, device="cpu", dtype=torch.float32).item()) if sname in self.tensors else 1.0
+            nv_eng = nv4.NVRTCNVFP4Engine.get(torch.device("cuda"))
+            w = nv_eng.unpack(raw, s2, dtype=dtype)
+            return w.view(*e.shape_pt).to(device=device, dtype=dtype)
         qt = gguf.GGMLQuantizationType(e.qtype)
         if qt == gguf.GGMLQuantizationType.F32:
             arr = np.frombuffer(self._mm, dtype=np.float32, count=e.nbytes // 4, offset=e.offset).reshape(e.shape_pt)
@@ -392,6 +412,8 @@ def load_layer_weights(gg: Qwen35GGUF, il: int, device="cuda", dtype=torch.bfloa
         if not tname.startswith(pfx):
             continue
         sub = tname[len(pfx):]
+        if sub.endswith(".scale") or sub.endswith(".input_scale"):
+            continue
         is_fp32 = (sub in NORM_TRAINABLE_SFX) or (sub in ("ssm_norm.weight", "ssm_dt.bias", "ssm_a"))
         w[sub] = gg.load_tensor(tname, device=device, dtype=(torch.float32 if is_fp32 else dtype))
     return w
@@ -891,10 +913,38 @@ def build_sensitivity_table(bf16_gguf: Path, cache_dir: Path, out_path: Path) ->
     return out_path
 
 
-def solve_mckp_tier(sens_path: Path, tier_name: str, target_gb: float, k_only: bool, out_dir: Path) -> Path:
+def solve_mckp_tier(sens_path: Path, tier_name: str, target_gb: float, k_only: bool, out_dir: Path, nvfp4: bool = False) -> Path:
     tbl = json.loads(sens_path.read_text(encoding="utf-8"))
     tensors = tbl["tensors"]
     fixed_bytes = int(tbl["fixed_bytes"])
+    if nvfp4 or tier_name == "NVFP4":
+        alloc: dict[str, str] = {}
+        used_b = 0
+        for k in sorted(tensors.keys()):
+            info = tensors[k]
+            grp = info["group"]
+            shp = tuple(int(x) for x in info["shape"])
+            if grp == "embd":
+                fmt = "Q6_K" if "Q6_K" in info["bytes"] else "Q8_0"
+                used_b += int(info["bytes"][fmt])
+            elif grp == "attn_kv":
+                fmt = "Q8_0" if "Q8_0" in info["bytes"] else sorted(info["bytes"].keys())[-1]
+                used_b += int(info["bytes"][fmt])
+            elif shp[-1] % nv4.QK_NVFP4 == 0:
+                fmt = "NVFP4"
+                used_b += tensor_nbytes(shp, "NVFP4") + 32  # + aligned 4-byte F32 .scale tensor
+            else:
+                fmt = "Q8_0"
+                used_b += int(info["bytes"][fmt])
+            alloc[k] = fmt
+        tot_gb = (fixed_bytes + used_b) / 1e9
+        counts = dict(Counter(alloc.values()))
+        print(f"  [Qwen3.5 Alloc:{tier_name:7s}] {tot_gb:.3f} GB (native Blackwell NVFP4 + .scale) | {counts}", flush=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ap = out_dir / f"alloc_qwen35_{tier_name}.json"
+        ap.write_text(json.dumps({"tier": tier_name, "target_gb": round(tot_gb, 3), "pred_gb": round(tot_gb, 4), "pred_dkl": None, "counts": counts, "alloc": alloc}, indent=2), encoding="utf-8")
+        return ap
+
     budget_bytes = int(target_gb * 1e9) - fixed_bytes
     assert budget_bytes > 0, f"Target {target_gb} GB smaller than fixed overhead {fixed_bytes/1e9:.2f} GB"
 
@@ -1011,9 +1061,30 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
     eng.correction_passes = 3
     gg = Qwen35GGUF(bf16_gguf, eng=eng)
 
-    replace_types = {k: int(getattr(gguf.GGMLQuantizationType, fmt).value) for k, fmt in alloc.items()}
+    has_nvfp4 = any(fmt == "NVFP4" for fmt in alloc.values())
+    replace_types = {
+        k: (nv4.GGML_TYPE_NVFP4 if fmt == "NVFP4" else int(getattr(gguf.GGMLQuantizationType, fmt).value))
+        for k, fmt in alloc.items()
+    }
     staging = out_gguf.with_suffix(".gguf.partial")
-    writer = b3.AsyncGGUFWriter(str(bf16_gguf), str(staging), replace_types)
+    if has_nvfp4:
+        extra_scales = [nv4.scale_name_for(k) for k, fmt in alloc.items() if fmt == "NVFP4"]
+        writer = nv4.NVFP4GGUFWriter(str(bf16_gguf), str(staging), replace_types, extra_scales)
+        nv_eng = nv4.NVRTCNVFP4Engine.get(dev)
+    else:
+        writer = b3.AsyncGGUFWriter(str(bf16_gguf), str(staging), replace_types)
+        nv_eng = None
+
+    def _quant_write(tname: str, fmt: str, W_f: torch.Tensor, Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor, h_cache=None) -> torch.Tensor:
+        if fmt == "NVFP4":
+            assert nv_eng is not None
+            r, s2, wq = nv_eng.quantize_hessian_cdvp(W_f, Hr, HW_target=torch.matmul(W_f, Heff), sweeps=5)
+            writer.write_tensor(tname, r.cpu())
+            writer.write_f32_scalar(nv4.scale_name_for(tname), s2)
+            return wq
+        r, wq = eng.quantize_cd_vp(fmt, W_f, Hr, Hd, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W_f, Heff), h_cache=h_cache)
+        writer.write_tensor(tname, r.cpu())
+        return wq
 
     # Quantize token_embd.weight
     emb_fp = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
@@ -1082,12 +1153,12 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
             acc_a.apply_channel_scale(s_a)
         Hr_a, Hd_a, Heff_a, _ = acc_a.finalize(gptaq_beta=0.25)
 
-        h_cache_a = eng.prepare_projection_cache(Hr_a, tuple(alloc[f"blk.{il}.{s}"] for s in in_projs))
+        non_nv4_a = tuple(alloc[f"blk.{il}.{s}"] for s in in_projs if alloc[f"blk.{il}.{s}"] != "NVFP4")
+        h_cache_a = eng.prepare_projection_cache(Hr_a, non_nv4_a) if non_nv4_a else None
         for s in in_projs:
             fmt = alloc[f"blk.{il}.{s}"]
             W_f = w_fp[s].float()
-            r, wq = eng.quantize_cd_vp(fmt, W_f, Hr_a, Hd_a, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W_f, Heff_a), h_cache=h_cache_a)
-            writer.write_tensor(f"blk.{il}.{s}", r.cpu())
+            wq = _quant_write(f"blk.{il}.{s}", fmt, W_f, Hr_a, Hd_a, Heff_a, h_cache=h_cache_a)
             w_q[s] = wq.to(torch.bfloat16)
         del acc_a, Hr_a, Hd_a, Heff_a, h_cache_a
 
@@ -1117,8 +1188,7 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
         Hr_o, Hd_o, Heff_o, _ = acc_o.finalize(gptaq_beta=0.25)
         fmt_o = alloc[f"blk.{il}.{out_s}"]
         Wo_f = w_fp[out_s].float()
-        ro, woq = eng.quantize_cd_vp(fmt_o, Wo_f, Hr_o, Hd_o, sweeps=_sweeps_for(fmt_o), HW_target=torch.matmul(Wo_f, Heff_o))
-        writer.write_tensor(f"blk.{il}.{out_s}", ro.cpu())
+        woq = _quant_write(f"blk.{il}.{out_s}", fmt_o, Wo_f, Hr_o, Hd_o, Heff_o)
         w_q[out_s] = woq.to(torch.bfloat16)
         del acc_o, Hr_o, Hd_o, Heff_o
 
@@ -1164,12 +1234,12 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
         w_fp["ffn_up.weight"] = wu_eq
         w_fp["ffn_down.weight"] = wd_eq
 
-        h_cache_f = eng.prepare_projection_cache(Hr_f1, (alloc[f"blk.{il}.ffn_gate.weight"], alloc[f"blk.{il}.ffn_up.weight"]))
+        non_nv4_f = tuple(alloc[f"blk.{il}.{s}"] for s in ("ffn_gate.weight", "ffn_up.weight") if alloc[f"blk.{il}.{s}"] != "NVFP4")
+        h_cache_f = eng.prepare_projection_cache(Hr_f1, non_nv4_f) if non_nv4_f else None
         for s in ("ffn_gate.weight", "ffn_up.weight"):
             fmt = alloc[f"blk.{il}.{s}"]
             W_f = w_fp[s].float()
-            r, wq = eng.quantize_cd_vp(fmt, W_f, Hr_f1, Hd_f1, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W_f, Heff_f1), h_cache=h_cache_f)
-            writer.write_tensor(f"blk.{il}.{s}", r.cpu())
+            wq = _quant_write(f"blk.{il}.{s}", fmt, W_f, Hr_f1, Hd_f1, Heff_f1, h_cache=h_cache_f)
             w_q[s] = wq.to(torch.bfloat16)
         del acc_f1, Hr_f1, Hd_f1, Heff_f1, h_cache_f
 
@@ -1185,8 +1255,7 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
         Hr_fd, Hd_fd, Heff_fd, _ = acc_fd.finalize(gptaq_beta=0.25)
         fmt_fd = alloc[f"blk.{il}.ffn_down.weight"]
         Wd_f = w_fp["ffn_down.weight"].float()
-        rd, wdq = eng.quantize_cd_vp(fmt_fd, Wd_f, Hr_fd, Hd_fd, sweeps=_sweeps_for(fmt_fd), HW_target=torch.matmul(Wd_f, Heff_fd))
-        writer.write_tensor(f"blk.{il}.ffn_down.weight", rd.cpu())
+        wdq = _quant_write(f"blk.{il}.ffn_down.weight", fmt_fd, Wd_f, Hr_fd, Hd_fd, Heff_fd)
         w_q["ffn_down.weight"] = wdq.to(torch.bfloat16)
         del acc_fd, Hr_fd, Hd_fd, Heff_fd
 
@@ -1261,12 +1330,23 @@ def fold_scales_into_raw(raw_u8: torch.Tensor, fmt: str, s_d: torch.Tensor, s_dm
 
 
 class QuantWeightWrapper:
-    def __init__(self, name: str, fmt: str, raw_cpu: torch.Tensor, shape_pt: tuple[int, ...], device: torch.device, eng: q4f.SM120Qwen4FormatEngine, keep_on_gpu: bool):
+    def __init__(
+        self,
+        name: str,
+        fmt: str,
+        raw_cpu: torch.Tensor,
+        shape_pt: tuple[int, ...],
+        device: torch.device,
+        eng: q4f.SM120Qwen4FormatEngine,
+        keep_on_gpu: bool,
+        scale2: float = 1.0,
+        nvfp4_sub_granularity: int = 16,
+    ):
         self.name = name
         self.fmt = fmt
         self.eng = eng
         self.shape_pt = shape_pt
-        self.qk = 32 if fmt == "Q8_0" else QK_K
+        self.qk = nv4.QK_NVFP4 if fmt == "NVFP4" else (32 if fmt == "Q8_0" else QK_K)
         self.n_rows = 1
         for d in shape_pt[:-1]:
             self.n_rows *= d
@@ -1278,14 +1358,35 @@ class QuantWeightWrapper:
         else:
             self.raw_fast = raw_cpu.view(self.n_rows, self.cols // self.qk, -1).pin_memory()
             self.on_gpu = False
-        layout = SB_SCALE_LAYOUT.get(fmt)
-        self.trainable = (layout is not None)
-        self.has_dm = (layout is not None and layout[1] is not None)
-        sb_shape = (*shape_pt[:-1], shape_pt[-1] // self.qk)
-        self.s_d = nn.Parameter(torch.ones(sb_shape, device=device, dtype=torch.float32)) if self.trainable else None
-        self.s_dm = nn.Parameter(torch.ones(sb_shape, device=device, dtype=torch.float32)) if self.has_dm else None
+        self.scale2 = float(scale2)
+        self.nv_eng = nv4.NVRTCNVFP4Engine.get(device) if fmt == "NVFP4" else None
+        self.nv_gran = int(nvfp4_sub_granularity) if fmt == "NVFP4" else self.qk
+        if fmt == "NVFP4":
+            self.trainable = True
+            self.has_dm = False
+            sb_shape = (*shape_pt[:-1], shape_pt[-1] // self.nv_gran)
+            self.s_d = nn.Parameter(torch.ones(sb_shape, device=device, dtype=torch.float32))
+            self.s_dm = None
+            self.s_t = nn.Parameter(torch.ones((1,), device=device, dtype=torch.float32))
+        else:
+            layout = SB_SCALE_LAYOUT.get(fmt)
+            self.trainable = (layout is not None)
+            self.has_dm = (layout is not None and layout[1] is not None)
+            sb_shape = (*shape_pt[:-1], shape_pt[-1] // self.qk)
+            self.s_d = nn.Parameter(torch.ones(sb_shape, device=device, dtype=torch.float32)) if self.trainable else None
+            self.s_dm = nn.Parameter(torch.ones(sb_shape, device=device, dtype=torch.float32)) if self.has_dm else None
+            self.s_t = None
 
     def materialize(self, device: torch.device) -> torch.Tensor:
+        if self.fmt == "NVFP4":
+            with torch.no_grad():
+                raw_g = self.raw_fast if self.on_gpu else self.raw_fast.to(device=device, non_blocking=True)
+                w = self.nv_eng.unpack(raw_g, self.scale2, dtype=torch.bfloat16)
+            if self.s_d is None:
+                return w.view(*self.shape_pt)
+            s = self.s_d.clamp(0.5, 2.0).to(torch.bfloat16).unsqueeze(-1)
+            st = self.s_t.clamp(0.5, 2.0).to(torch.bfloat16) if self.s_t is not None else 1.0
+            return (w.view(*self.shape_pt[:-1], -1, self.nv_gran) * s * st).view(*self.shape_pt)
         use_split = (self.s_dm is not None and self.s_d is not None)
         with torch.no_grad():
             raw_g = self.raw_fast if self.on_gpu else self.raw_fast.to(device=device, non_blocking=True)
@@ -1369,8 +1470,10 @@ def run_stage2_tier(
     lc_tr = tc.get("longctx")
     del tc
 
+    has_nvfp4 = any(e.qtype == nv4.GGML_TYPE_NVFP4 for e in gg.tensors.values())
+    nv_gran = 16 if total_gb >= 24.0 else 64
     # Adaptive GPU-resident byte budget: reserve headroom for activations + Adam states + LM head chunk
-    reserve_gb = 4.5 if total_gb < 20.0 else (8.0 if total_gb < 40.0 else 16.0)
+    reserve_gb = (6.0 if has_nvfp4 else 4.5) if total_gb < 20.0 else (10.0 if (has_nvfp4 and total_gb < 40.0) else (8.0 if total_gb < 40.0 else 16.0))
     gpu_raw_budget = max(0, total_vram - int(reserve_gb * (1024 ** 3)))
     gpu_raw_used = 0
 
@@ -1402,7 +1505,9 @@ def run_stage2_tier(
             if not tname.startswith(pfx):
                 continue
             sub = tname[len(pfx):]
-            qt = gguf.GGMLQuantizationType(entry.qtype)
+            if sub.endswith(".scale") or sub.endswith(".input_scale"):
+                continue
+            fmt_name = "NVFP4" if entry.qtype == nv4.GGML_TYPE_NVFP4 else gguf.GGMLQuantizationType(entry.qtype).name
             if sub in NORM_TRAINABLE_SFX:
                 p = nn.Parameter(gg.load_tensor(tname, device=dev, dtype=torch.float32))
                 ld["norms"][sub] = p
@@ -1414,18 +1519,28 @@ def run_stage2_tier(
             elif sub in SSM_FROZEN_SFX:
                 is_f32 = sub == "ssm_norm.weight"
                 ld["frozen"][sub] = gg.load_tensor(tname, device=dev, dtype=(torch.float32 if is_f32 else torch.bfloat16))
-            elif sub in QUANT_SFX and qt.name in SB_SCALE_LAYOUT:
-                qk = 32 if qt.name == "Q8_0" else QK_K
+            elif sub in QUANT_SFX and (fmt_name == "NVFP4" or fmt_name in SB_SCALE_LAYOUT):
+                qk = nv4.QK_NVFP4 if fmt_name == "NVFP4" else (32 if fmt_name == "Q8_0" else QK_K)
                 raw = gg.load_raw_u8(tname, device="cpu").view(*entry.shape_pt[:-1], entry.shape_pt[-1] // qk, -1)
                 on_gpu = (gpu_raw_used + raw.numel() <= gpu_raw_budget)
                 if on_gpu:
                     gpu_raw_used += raw.numel()
-                wrap = QuantWeightWrapper(tname, qt.name, raw, entry.shape_pt, dev, eng, keep_on_gpu=on_gpu)
+                s2_val = 1.0
+                if fmt_name == "NVFP4":
+                    sn = nv4.scale_name_for(tname)
+                    if sn in gg.tensors:
+                        s2_val = float(gg.load_tensor(sn, device="cpu", dtype=torch.float32).item())
+                wrap = QuantWeightWrapper(
+                    tname, fmt_name, raw, entry.shape_pt, dev, eng,
+                    keep_on_gpu=on_gpu, scale2=s2_val, nvfp4_sub_granularity=nv_gran,
+                )
                 ld["quant"][sub] = wrap
                 if wrap.s_d is not None:
                     scale_params.append(wrap.s_d)
                 if wrap.s_dm is not None:
                     scale_params.append(wrap.s_dm)
+                if wrap.s_t is not None:
+                    scale_params.append(wrap.s_t)
         layers_meta.append(ld)
 
     n_gpu = sum(1 for ld in layers_meta for w in ld["quant"].values() if w.on_gpu) + (1 if lm_wrap.on_gpu else 0)
@@ -1576,28 +1691,36 @@ def run_stage2_tier(
                 lm_wrap.s_d.detach().clamp(0.5, 2.0).cpu(),
                 (lm_wrap.s_dm.detach().clamp(0.5, 2.0).cpu() if lm_wrap.s_dm is not None else None),
             )
-            if lm_wrap.on_gpu:
-                lm_wrap.raw_fast = lm_wrap.raw_cpu.to(dev)
+            lm_wrap.raw_fast = lm_wrap.raw_cpu.to(dev) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
             lm_wrap.s_d = None
             lm_wrap.s_dm = None
         for ld in layers_meta:
             for wrap in ld["quant"].values():
                 if wrap.s_d is not None:
-                    wrap.raw_cpu = fold_scales_into_raw(
-                        wrap.raw_cpu, wrap.fmt,
-                        wrap.s_d.detach().clamp(0.5, 2.0).cpu(),
-                        (wrap.s_dm.detach().clamp(0.5, 2.0).cpu() if wrap.s_dm is not None else None),
-                    )
-                    if wrap.on_gpu:
-                        wrap.raw_fast = wrap.raw_cpu.to(dev)
-                    wrap.s_d = None
-                    wrap.s_dm = None
+                    if wrap.fmt == "NVFP4":
+                        s_sub = wrap.s_d.detach().clamp(0.5, 2.0).cpu()
+                        if s_sub.shape[-1] == wrap.cols // nv4.QK_NVFP4:
+                            s_sub = s_sub.repeat_interleave(4, dim=-1)
+                        s_ten = float(wrap.s_t.detach().clamp(0.5, 2.0).item()) if wrap.s_t is not None else 1.0
+                        wrap.raw_cpu, wrap.scale2 = nv4.fold_nvfp4_scales(wrap.raw_cpu, wrap.scale2, s_sub, s_ten)
+                        wrap.raw_fast = wrap.raw_cpu.to(dev) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
+                        wrap.s_d = None
+                        wrap.s_t = None
+                    else:
+                        wrap.raw_cpu = fold_scales_into_raw(
+                            wrap.raw_cpu, wrap.fmt,
+                            wrap.s_d.detach().clamp(0.5, 2.0).cpu(),
+                            (wrap.s_dm.detach().clamp(0.5, 2.0).cpu() if wrap.s_dm is not None else None),
+                        )
+                        wrap.raw_fast = wrap.raw_cpu.to(dev) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
+                        wrap.s_d = None
+                        wrap.s_dm = None
 
     # Val-Gated 2-Fold Consensus Sub-Block (sc, m) Refinement + Discrete Integer Code Flips (trunk + lm_head)!
     if code_flips:
         t_cf = time.time()
         val_d = torch.load(cache_dir / "teacher_qwen35_f07_val.pt", map_location="cpu", weights_only=False)
-        supported_cf = {"Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_XS"}
+        supported_cf = {"Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_XS", "NVFP4"}
         flip_wraps = [wrap for ld in layers_meta for wrap in ld["quant"].values() if wrap.fmt in supported_cf]
 
         @torch.no_grad()
@@ -1690,6 +1813,9 @@ def run_stage2_tier(
                         backup_cpu[wrap.name] = wrap.raw_cpu.clone()
                         r_dev = wrap.raw_fast if wrap.on_gpu else wrap.raw_cpu.to(dev)
                         nf_tot = 0
+                        if wrap.fmt == "NVFP4":
+                            r_dev, nf = nv4.proximal_code_flips_nvfp4(r_dev, wrap.scale2, ga, gb, mu_scale=6.0, min_rel_gain=1e-2, max_frac=0.005)
+                            nf_tot += nf
                         if wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
                             r_dev, n_sb = v11.proximal_subblock_updates_k(wrap.fmt, r_dev, ga, gb, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.02)
                             nf_tot += n_sb
@@ -1698,8 +1824,7 @@ def run_stage2_tier(
                             nf_tot += nf
                         if nf_tot > 0:
                             wrap.raw_cpu = r_dev.cpu()
-                            if wrap.on_gpu:
-                                wrap.raw_fast = r_dev
+                            wrap.raw_fast = r_dev if wrap.on_gpu else wrap.raw_cpu.pin_memory()
                             tot_flips += nf_tot
                 del g_folds
 
@@ -1745,8 +1870,7 @@ def run_stage2_tier(
                         r_lm_new[r0:r1].copy_(rc.cpu())
                     if nf_lm > 0:
                         lm_wrap.raw_cpu = r_lm_new
-                        if lm_wrap.on_gpu:
-                            lm_wrap.raw_fast = r_lm_new.to(dev)
+                        lm_wrap.raw_fast = r_lm_new.to(dev) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
                         tot_flips += nf_lm
                 del g_lm_folds
 
@@ -1756,14 +1880,12 @@ def run_stage2_tier(
             else:
                 if "output.weight" in backup_cpu:
                     lm_wrap.raw_cpu = backup_cpu["output.weight"]
-                    if lm_wrap.on_gpu:
-                        lm_wrap.raw_fast = lm_wrap.raw_cpu.to(dev)
+                    lm_wrap.raw_fast = lm_wrap.raw_cpu.to(dev) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
                 for ld in layers_meta:
                     for wrap in ld["quant"].values():
                         if wrap.name in backup_cpu:
                             wrap.raw_cpu = backup_cpu[wrap.name]
-                            if wrap.on_gpu:
-                                wrap.raw_fast = wrap.raw_cpu.to(dev)
+                            wrap.raw_fast = wrap.raw_cpu.to(dev) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
                 print(f"  [Qwen3.5 S2 Flips] ROLLED BACK {tot_flips:,} updates (val_KL {val_before:.5f} -> {val_after:.5f}, {time.time()-t_cf:.1f}s)", flush=True)
             del backup_cpu
 
@@ -1786,6 +1908,10 @@ def run_stage2_tier(
                 write_at(f"blk.{il}.{sub}", p.detach().cpu().float().numpy().tobytes())
             for wrap in ld["quant"].values():
                 write_at(wrap.name, wrap.raw_cpu.numpy().tobytes())
+                if wrap.fmt == "NVFP4":
+                    sn = nv4.scale_name_for(wrap.name)
+                    if sn in gg.tensors:
+                        write_at(sn, struct.pack("<f", float(wrap.scale2)))
 
     os.replace(tmp_out, out_gguf)
     gg.close()

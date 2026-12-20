@@ -17,9 +17,11 @@ Generic, consumer-GPU-friendly FiskQ pipeline for **any `Qwen3_5ForConditionalGe
 python -u -B models/qwen35-dense/run_qwen35_sweep.py \
     --base-model Sandflow/dust-research-v1-9b \
     --hf-repo 0xref/dust-research-v1-9b-FiskQ-GGUF \
-    --tiers Q6_K_XL Q5_K_XL Q5_K_M Q4_K_XL IQ4_XS IQ3_S IQ3_XXS \
+    --tiers Q6_K_XL Q5_K_XL Q5_K_M Q4_K_XL NVFP4 IQ4_XS IQ3_S IQ3_XXS \
     --steps 40 --max-kl 0.12 --stop-on-cliff
 ```
+
+> **Native Blackwell `NVFP4` Tier:** `NVFP4` stores every heavy transformer GEMM (`ffn_gate/up/down`, `attn_qkv_gate`, `ssm_out`, `attn_q`, `attn_output`) in stock `llama.cpp` `GGML_TYPE_NVFP4` (`4.50 bpw`, `block_nvfp4`) with companion FP32 `.scale` tensors (preventing `UE4M3` subnormal underflow), optimized with full-Hessian FiskQ CD-VP + GPTAQ + Channel Smoothing + SwiGLU Equalization + Stage 2 `UE4M3` scale recovery & discrete `E2M1` nibble flips — while keeping tiny `attn_k/v` in `Q8_0` and `token_embd`/`output` in `Q6_K`. Executes natively on Blackwell FP4 Tensor Cores (`sm_120` `mmq.cu` / `mmvq.cu`) in stock `llama.cpp`!
 
 What this does end-to-end:
 1. Downloads `Sandflow/dust-research-v1-9b` and converts both the BF16 text trunk (`17.92 GB`) and lossless BF16 vision projector (`mmproj`, `0.92 GB`) via stock `llama.cpp/convert_hf_to_gguf.py`.

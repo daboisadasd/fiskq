@@ -27,7 +27,7 @@ for p in (str(BASE_DIR), str(CODE_DIR), str(CODE_DIR / "fiskq" / "engine")):
         sys.path.insert(0, p)
 
 DEFAULT_BASE_MODEL = "Sandflow/dust-research-v1-9b"
-DEFAULT_TIERS = ["Q6_K_XL", "Q5_K_XL", "Q5_K_M", "Q4_K_XL", "IQ4_XS", "IQ3_S", "IQ3_XXS"]
+DEFAULT_TIERS = ["Q6_K_XL", "Q5_K_XL", "Q5_K_M", "Q4_K_XL", "NVFP4", "IQ4_XS", "IQ3_S", "IQ3_XXS"]
 
 
 def find_or_clone_llama_cpp(llama_dir: Path | None) -> Path:
@@ -181,7 +181,7 @@ def main():
     for t in pending:
         assert t in tier_cfgs, f"Unknown tier {t}; expected one of {list(tier_cfgs)}"
         cfg = tier_cfgs[t]
-        alloc_paths[t] = q35.solve_mckp_tier(sens_path, t, cfg["target_gb"], k_only=cfg["k_only"], out_dir=alloc_dir)
+        alloc_paths[t] = q35.solve_mckp_tier(sens_path, t, cfg["target_gb"], k_only=cfg["k_only"], out_dir=alloc_dir, nvfp4=cfg.get("nvfp4", False))
 
     summary_path = out_dir / "qwen35_summary.json"
     summary: list[dict] = json.loads(summary_path.read_text(encoding="utf-8")) if summary_path.exists() else []

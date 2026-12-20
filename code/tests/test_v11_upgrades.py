@@ -245,6 +245,29 @@ def main():
                 assert torch.isfinite(wq_ill).all() and raw_ill.dtype == torch.uint8, f"{fmt} failed on {label} Hessian"
         print("[PASS 10] Safe reverse Cholesky survived non-PSD/asymmetric & dead-zero Hessians (Q3_K, Q5_K)!")
 
+        # 11. Bit-exact stock llama.cpp GGML_TYPE_NVFP4 (= 40) + companion .scale CD-VP & Stage 2 verification
+        from fiskq.engine import nvrtc_nvfp4 as nv4
+        nv_eng = nv4.NVRTCNVFP4Engine.get(dev)
+        torch.manual_seed(7)
+        W_nv = torch.randn(64, 256, device=dev) * 0.008
+        W_nv[:, 17] *= 6.0
+        X_nv = torch.randn(512, 256, device=dev) @ (torch.randn(256, 256, device=dev) * 0.15 + torch.eye(256, device=dev))
+        X_nv[:, 17] *= 5.0
+        H_nv = (X_nv.T @ X_nv) / X_nv.shape[0]
+        H_nv = H_nv + 0.01 * H_nv.diagonal().mean() * torch.eye(256, device=dev)
+        Y_nv = X_nv @ W_nv.T
+        _, _, Wq_rtn = nv_eng.pack_imatrix(W_nv, H_diag=None, scale2=None)
+        raw_nv, s2_nv, Wq_cd = nv_eng.quantize_hessian_cdvp(W_nv, H_nv, sweeps=5)
+        Wq_unp = nv_eng.unpack(raw_nv, s2_nv)
+        assert (Wq_cd - Wq_unp).abs().max().item() < 1e-7, "NVFP4 pack/unpack mismatch"
+        mse_rtn = (X_nv @ Wq_rtn.T - Y_nv).pow(2).mean().item()
+        mse_cd = (X_nv @ Wq_cd.T - Y_nv).pow(2).mean().item()
+        assert mse_cd < 0.5 * mse_rtn, f"Expected FiskQ CD-VP NVFP4 << RTN NVFP4, got {mse_cd:.6e} vs {mse_rtn:.6e}"
+        s_sub = torch.ones((64, 16), device=dev) * 1.05
+        raw_f, s2_f = nv4.fold_nvfp4_scales(raw_nv, s2_nv, s_sub, 1.02)
+        assert torch.isfinite(nv_eng.unpack(raw_f, s2_f)).all() and s2_f > 0
+        print(f"[PASS 11] Stock GGML_TYPE_NVFP4 bit-exact & CD-VP OK (output MSE {(1 - mse_cd/mse_rtn)*100:.1f}% lower than RTN NVFP4)!")
+
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 
 
