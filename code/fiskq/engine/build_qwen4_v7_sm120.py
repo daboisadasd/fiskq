@@ -1108,7 +1108,7 @@ def main():
         if any(gname.endswith(s) for s in ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight",
                                            "attn_qkv.weight", "attn_gate.weight", "ssm_out.weight",
                                            "attn_q.weight", "attn_output.weight")):
-            alloc[gname] = gt_id_to_fmt[gt]
+            alloc[gname] = gt_id_to_fmt.get(gt)
     overrides = load_alloc_overrides(args.alloc_json)
     if args.alloc_json and os.path.basename(args.alloc_json) == "v8_1_full_strata_alloc.json":
         expected = {n for n in alloc if n.endswith("_exps.weight")}
@@ -1122,6 +1122,12 @@ def main():
             raise ValueError("Routed experts require a 256-weight block format")
         alloc.update(overrides)
         print(f"[Alloc] Applied {len(overrides)} format overrides from {args.alloc_json}")
+    missing = [k for k, v in alloc.items() if v not in q4f.FORMAT_META_QWEN4]
+    if missing:
+        raise ValueError(
+            f"Skeleton has {len(missing)} unquantized tensors without --alloc-json format assignments "
+            f"(first: {missing[0]})"
+        )
     print(f"[Alloc] Target allocation across {len(alloc)} tensors: {dict(Counter(alloc.values()))}")
 
     replace_types = {gname: q4f.FORMAT_META_QWEN4[fmt]["id"] for gname, fmt in alloc.items()}
