@@ -369,7 +369,7 @@ def main() -> None:
                 "--model-dir", str(model_dir),
                 "--skeleton-gguf", str(skeleton_gguf),
                 "--ple-gguf", str(ple_gguf),
-                "--calib-cache", str(caches["calib"]),
+                "--calib-cache", str(caches["calib_s1"]),
                 "--closing-cache", str(caches["chat"]),
                 "--alloc-json", str(alloc_p),
                 "--out-gguf", str(s1_gguf),

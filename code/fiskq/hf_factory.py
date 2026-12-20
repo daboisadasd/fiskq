@@ -218,6 +218,8 @@ class DirectHFUploader:
 
         print(f"[HF] Uploading {remote_name} ({size_b/1e9:.3f} GB, sha256={digest[:16]}...) -> {self.repo_id}...", flush=True)
         mean_kl = (eval_dict or {}).get("mean_kl")
+        if mean_kl is None:
+            mean_kl = (eval_dict or {}).get("mean_kl248k")
         kl_tag = f", mean_kl={mean_kl:.5f}" if isinstance(mean_kl, (int, float)) else ""
         self.api.upload_file(
             path_or_fileobj=str(local_gguf),
