@@ -6,7 +6,7 @@
 
 | Model | Architecture | Quant Engine | Adapter Directory | Hugging Face Release |
 |---|---|---|---|---|
-| **Qwen4-35B-A3B** | Hybrid DeltaNet + MoE + PLE | `QK_K=256` (`IQ2_S..Q4_K`) | [`code/`](../code/) | [`0xref/Qwen4-35B-A3B-FiskQ-GGUF`](https://huggingface.co/0xref/Qwen4-35B-A3B-FiskQ-GGUF) |
+| **Qwen4-35B-A3B** | Hybrid DeltaNet + MoE + PLE | `QK_K=256` (`IQ2_S..Q4_K`) | [`models/qwen4-35b-a3b/`](./qwen4-35b-a3b/README.md) & [`code/`](../code/) | [`0xref/Qwen4-35B-A3B-FiskQ-GGUF`](https://huggingface.co/0xref/Qwen4-35B-A3B-FiskQ-GGUF) |
 | **Nemotron-Labs-Cascade-3-30B-A3B** | Hybrid Mamba-2 + ReLU² MoE + NoPE Attn | `QK=32` (`IQ4_NL`, `MXFP4`, `Q5_0`, `Q8_0`) + `grouped_moe` | [`models/nemotron-cascade-3-30b-a3b/`](./nemotron-cascade-3-30b-a3b/) | [`0xref/Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-GGUF`](https://huggingface.co/0xref/Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-GGUF) |
 | **MiniCPM5-15B-A2.5B** | Sparse SwiGLU MoE (160E, top-16) | `QK_K=256` (`Q4_K` / `IQ4_XS`) | [`models/minicpm5-15b-a2.5b/`](./minicpm5-15b-a2.5b/) | [`0xref/MiniCPM5-15B-A2.5B-FiskQ-GGUF`](https://huggingface.co/0xref/MiniCPM5-15B-A2.5B-FiskQ-GGUF) |
 | **Muse-Glimmer-1.5-30B** | 52-Layer Dense SWA + Global Attn (+ ViT-G) | `QK_K=256` (`Q5_K_XL..IQ3_XXS`) | [`models/muse-glimmer-1.5-30b/`](./muse-glimmer-1.5-30b/) | [`0xref/Muse-Glimmer-1.5-30B-FiskQ-GGUF`](https://huggingface.co/0xref/Muse-Glimmer-1.5-30B-FiskQ-GGUF) |
