@@ -1,41 +1,32 @@
----
-base_model: Qwen/Qwen4-35B-A3B
-base_model_relation: quantized
-license: apache-2.0
-library_name: gguf
-pipeline_tag: image-text-to-text
-tags:
-  - qwen4
-  - qwen4_moe
-  - moe
-  - gguf
-  - quantization
-  - fiskq
-  - iq2_s
-  - iq3_xxs
-  - iq3_s
-  - iq4_xs
-  - llama-cpp
-  - strata
----
+# FiskQ — Open-Source Single-GPU Stock-GGUF Quantization
 
-# Qwen4-35B-A3B — FiskQ Stock GGUF Quants + Open-Source Code
-
-**FiskQ** *(Fisher-Knapsack Quantization)* is an open-source, single-GPU quantization pipeline and four-tier stock-GGUF release for [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B). It is an at-home extension of the work pioneered by [**ISTA-DASLab (`GSQ+RCO`)**](https://huggingface.co/ISTA-DASLab) and genuinely could not have been built without their research and open-source releases.
+**FiskQ** *(Fisher-Knapsack Quantization)* is an open-source, single-GPU quantization engine and stock-GGUF model factory built as an at-home extension of the work pioneered by [**ISTA-DASLab (`GSQ+RCO`)**](https://huggingface.co/ISTA-DASLab) — it genuinely could not have been built without their research and open-source releases.
 
 ### Why This Project Exists
-The goal of this project is simple: **make high-fidelity, 100% stock-GGUF quantization reproducible on a single consumer GPU (16+ GB VRAM) in a few hours**, using completely public, leak-free datasets and fully open-source code.
+Make **high-fidelity, 100% stock-GGUF quantization reproducible on a single GPU** (16 GB consumer RTX or single Colab GPU) using public, leak-free datasets, custom headerless NVRTC CUDA GGML kernels (`sm_80`–`sm_120`), and fully open-source Apache-2.0 code — with **zero custom runtime forks**.
 
-- **Adaptable Beyond Qwen (MoE & Dense Alike):** While the included model adapter targets `Qwen4-35B-A3B`, the core **FiskQ** engine — KL-Fisher knapsack allocation, CUDA GGML superblock coordinate descent, and full-vocab KL recovery — is architecture-independent and designed to be adapted to other **MoE and dense models** by wiring in the target model's layer pass and GGUF tensor map.
-- **An At-Home Extension of ISTA-DASLab's Work:** FiskQ builds directly on ISTA-DASLab's breakthroughs in budget-constrained mixed-precision GGUF quantization, adapting the workflow to run quickly on a single consumer card.
-- **100% Stock GGUF Formats:** Every file uses standard GGML block formats (`IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`) — compatible out of the box with stock **`llama.cpp`**, **`Strata`**, and any GGUF engine with zero custom runtime formats.
-- **Full Open-Source Code & Contributions Welcome:** The entire single-PC quantization and evaluation codebase is published in [`code/`](./code/) under Apache-2.0 — heavily commented with both *why* each step works and *which dead ends we tested and discarded*. Optimizations, new model adapters, and algorithmic improvements are warmly welcomed and greatly appreciated — any proven work will be added in, as long as it stays **100% compatible with stock inference engines** (no custom forks or engine-specific formats) and **does not massively expand file size or quantization time**.
+- **Proven Across 5 Diverse Frontier Architectures:** Dense 30B transformers, hybrid Mamba-2 + MoE (`QK=32`), 3-stream Wide-Residual + Householder Delta-Product + DeepSeek Sparse Attention + 512-expert Latent MoE (95B), DeltaNet + PLE MoE, and compact vision MoE.
+- **12-Lever V11+ Production Standard:** Exact reverse-mode KL-Fisher DP knapsack allocation, offline lossless RMSNorm channel smoothing + SwiGLU/ReLU² equalization, Split-Half Empirical-Bayes Hessian shrinkage + De-Wiener normalization, CUDA Gauss-Seidel Hessian CD-VP + GPTAQ, and full-vocabulary Stage 2 KL recovery (`16-bucket tail16` + Hybrid FKL/RKL + 4K LongCtx + `3×` reasoning `</think>` / EOS boundary weighting + Scale Soup EMA + val-gated discrete code flips).
+- **100% Stock GGUF Formats:** Standard GGML block formats only (`Q8_0`, `Q6_K`, `Q5_K`, `Q5_0`, `Q4_K`, `IQ4_NL`, `IQ4_XS`, `MXFP4`, `Q3_K`, `IQ3_S`, `IQ3_XXS`, `Q2_K`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_M`) — works out of the box in stock **`llama.cpp`**, **`Strata`**, and any compatible GGUF engine.
+- **Full Open-Source Code & Contributions Welcome:** Core engine in [`code/`](./code/), per-architecture adapters in [`models/`](./models/), plus verification suite (`code/tests/verify_parity.py`). Optimizations and new model adapters are warmly welcomed as long as they stay **100% stock-GGUF compatible** and practical on a single GPU.
 
 ---
 
-## Available Tiers (Choose Your VRAM Budget)
+## Live Published Releases (Hugging Face)
 
-Download the pre-built GGUF weights from HuggingFace: **[`0xref/Qwen4-35B-A3B-FiskQ-GGUF`](https://huggingface.co/0xref/Qwen4-35B-A3B-FiskQ-GGUF)**
+| Model Family | Architecture | Published Repo | Headline Verified Fidelity |
+|---|---|---|---|
+| **Qwen4-35B-A3B** | MoE + DeltaNet + PLE + Vision | [`0xref/Qwen4-35B-A3B-FiskQ-GGUF`](https://huggingface.co/0xref/Qwen4-35B-A3B-FiskQ-GGUF) | `15.15 GB IQ3_XXS`: `0.0766` 6-dom KL (`-16.6%` vs ISTA, `-35.3%` LongCtx vs Unsloth), `94.44%` AIME25, `87.88%` GPQA, `74.29%` LCB v6 |
+| **Muse-Glimmer-1.5-30B** | 30B Dense + Vision (`202k` vocab) | [`0xref/Muse-Glimmer-1.5-30B-FiskQ-GGUF`](https://huggingface.co/0xref/Muse-Glimmer-1.5-30B-FiskQ-GGUF) | `20.79 GB Q5_K_XL`: **`0.00720` KL** (`97.29%` Code+Math); `15.70 GB Q4_K` (16 GB VRAM): **`96.67%` AIME26 (`29/30`)** |
+| **Nemotron-Labs-Cascade-3-30B-A3B** | Mamba-2 + MoE + NoPE (`QK=32`) | [`0xref/Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-GGUF`](https://huggingface.co/0xref/Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-GGUF) | `24.41 GB Q5_0_XL`: **`0.01994` KL** (`97.86%` Chat Top-1); `18.53 GB Q4_NL`: `0.04024` KL (`96.60%` Chat Top-1) |
+| **NemoChonk-Nano-95B-A7B-Preview** | Wide-Res + Delta-Product + DSA + 512-Exp Latent MoE | [`0xref/NemoChonk-Nano-95B-A7B-Preview-FiskQ-GGUF`](https://huggingface.co/0xref/NemoChonk-Nano-95B-A7B-Preview-FiskQ-GGUF) | `48.12 GB Q4_K_XL` (`96.07%` Chat Top-1) down to **`29.63 GB IQ2_S`** (single 32 GB RTX 5090 fit, `91.72%` Chat Top-1) |
+| **MiniCPM5-15B-A2.5B** | Compact MoE + Vision | [`0xref/MiniCPM5-15B-A2.5B-FiskQ-GGUF`](https://huggingface.co/0xref/MiniCPM5-15B-A2.5B-FiskQ-GGUF) | `10.11 GB Q5_K_M` (`0.0306` KL) down to `7.78 GB IQ4_XS` (`0.0886` KL) + `BF16` vision `mmproj` |
+
+---
+
+## Reference Deep-Dive: Qwen4-35B-A3B
+
+Download the pre-built GGUF weights from Hugging Face: **[`0xref/Qwen4-35B-A3B-FiskQ-GGUF`](https://huggingface.co/0xref/Qwen4-35B-A3B-FiskQ-GGUF)**
 
 | File | Tier | File Size (On-GPU\*) | On-GPU bpw\* | Recommended Hardware | SHA-256 (prefix) |
 |---|---|---:|---:|---|---|
@@ -67,10 +58,10 @@ Every point above was evaluated on the exact same hardware and exact same held-o
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **FiskQ `IQ4_XS`** | `18.80 GB` (`18.80 GB`) | `0.04005` | `0.08973` | `0.03128` | `0.02748` | `0.02526` | `0.03157` | **`0.04089`** | **`92.64%`** | `7.3815 ± 0.122` |
 | **FiskQ `IQ3_S`** | `16.60 GB` (`16.60 GB`) | `0.05512` | `0.12186` | `0.04125` | `0.04126` | `0.03381` | **`0.04172`** | `0.05583` | **`91.49%`** | `7.3563 ± 0.122` |
-| *Unsloth `UD-IQ3_XXS`* | `16.72 GB` (`17.22 GB`) | `0.05293` | `0.10910` | `0.03976` | `0.03628` | `0.03076` | `0.06091` | **`0.05496`** | `91.26%` | `7.2170 ± 0.117` |
+| *Unsloth `UD-IQ3_XXS`* | `16.72 GB` (`17.21 GB`) | `0.05293` | `0.10909` | `0.03976` | `0.03628` | `0.03076` | `0.06091` | **`0.05496`** | `91.26%` | `7.2170 ± 0.117` |
 | **FiskQ `IQ3_XXS`** | `15.15 GB` (`15.15 GB`) | **`0.07235`** | `0.16416` | `0.05758` | `0.05513` | `0.05350` | **`0.05700`** | **`0.07662`** | **`90.17%`** | `7.3434 ± 0.121` |
-| *Unsloth `UD-IQ2_M`* | `14.59 GB` (`15.09 GB`) | `0.07554` | **`0.15177`** | **`0.05524`** | **`0.05437`** | **`0.04030`** | `0.08803` | `0.07754` | `89.68%` | `7.1647 ± 0.115` |
-| *ISTA `GSQ-RCO IQ3_XXS`* | `15.05 GB` (`15.05 GB`) | `0.08693` | `0.17753` | `0.07089` | `0.07527` | `0.04146` | `0.09913` | `0.09187` | `89.35%` | `7.7380 ± 0.131` |
+| *Unsloth `UD-IQ2_M`* | `14.59 GB` (`15.09 GB`) | `0.07554` | **`0.15177`** | **`0.05524`** | **`0.05436`** | **`0.04029`** | `0.08803` | `0.07754` | `89.68%` | `7.1647 ± 0.115` |
+| *ISTA `GSQ-RCO IQ3_XXS`* | `15.05 GB` (`15.05 GB`) | `0.08693` | `0.17753` | `0.07089` | `0.07527` | `0.04146` | `0.09913` | `0.09187` | `89.37%` | `7.7380 ± 0.131` |
 | *bartowski `IQ3_XXS`* | `15.90 GB` (`27.92 GB`†) | `0.09340` | `0.19144` | `0.06540` | `0.07073` | `0.05113` | `0.11080` | `0.09715` | `89.18%` | `7.9282 ± 0.135` |
 | **FiskQ `IQ2_S`** | `13.40 GB` (`13.40 GB`) | `0.10528` | `0.23658` | `0.07938` | `0.08431` | `0.07443` | `0.08240` | `0.11040` | `88.23%` | `7.3476 ± 0.120` |
 
@@ -95,7 +86,7 @@ Every point above was evaluated on the exact same hardware and exact same held-o
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | **`IQ4_XS`** | `18.80 GB` | `90.95%` | `87.22%` | `93.33%` | `95.69%` | `96.19%` | `92.48%` | **`92.64%`** | `0.0065` |
 | **`IQ3_S`** | `16.60 GB` | `88.93%` | `86.10%` | `92.26%` | `94.65%` | `95.50%` | `91.52%` | **`91.49%`** | `0.0089` |
-| **`IQ3_XXS`** | `15.15 GB` | `87.84%` | `83.39%` | `90.67%` | `94.37%` | `94.66%` | `90.08%` | **`90.17%`** | `0.0177` |
+| **`IQ3_XXS`** | `15.15 GB` | `87.71%` | `83.61%` | `90.59%` | `94.32%` | `94.71%` | `90.08%` | **`90.17%`** | `0.0177` |
 | **`IQ2_S`** | `13.40 GB` | `85.10%` | `80.31%` | `89.20%` | `93.03%` | `93.49%` | `88.27%` | **`88.23%`** | `0.0537` |
 
 Raw machine-readable numbers for all 8 models are in [`benchmarks.json`](./benchmarks.json).
@@ -114,7 +105,7 @@ Raw machine-readable numbers for all 8 models are in [`benchmarks.json`](./bench
 | *ISTA `GSQ-RCO Q4_K_S`* *(reported\*)* | `20.44 GB` | `95.67%` | `87.54%` | `71.81%` |
 | *ISTA `GSQ-RCO Q3_K`* *(reported\*)* | `16.61 GB` | `94.33%` | `87.37%` | `71.62%` |
 | *ISTA `GSQ-RCO IQ3_S`* *(reported\*)* | `16.61 GB` | `94.33%` | `86.20%` | `72.19%` |
-| *ISTA `GSQ-RCO IQ3_XXS`* *(reported\*)* | `15.54 GB` | `95.00%` | `87.54%` | `71.24%` |
+| *ISTA `GSQ-RCO IQ3_XXS`* *(reported\*)* | `15.05 GB` | `95.00%` | `87.54%` | `71.24%` |
 | **FiskQ `IQ3_XXS`** *(ours)* | `15.15 GB` | **`94.44%`** *(85/90; 30/30 pass@3)* | **`87.88%`** *(174/198)* | **`74.29%`** *(130/175)* |
 | *ISTA `GSQ-RCO IQ2_S`* *(reported\*)* | `13.39 GB` | `92.33%` | `86.03%` | `68.38%` |
 
@@ -187,7 +178,7 @@ FiskQ's core stages — KL-Fisher dynamic-programming allocation, CUDA GGML code
 
 ### Roadmap, Suggestions & Support
 
-- **Currently working on:** Adapting FiskQ to **NemoChonk** next. Suggestions for future models and quants are welcome and encouraged — feel free to open an issue or discussion!
+- **Multi-Model Adapters:** All 5 production adapters (Qwen4, Muse-Glimmer-1.5, Cascade-3, NemoChonk-95B, MiniCPM5) live in [`models/`](./models/) and enforce the mandatory 12-lever V11+ standard via `code/tests/verify_parity.py`. Suggestions for new models/quants are always welcome — feel free to open an issue or discussion!
 - **Provided As-Is:** This code and these quants are released **as-is** under Apache-2.0 with no obligation to maintain, update, or guarantee support for future models or engine changes.
 - **Simple Credit Request:** If you use FiskQ to produce your own quants or build on this code in your own repo/model card, please include a simple link back to [`github.com/daboisadasd/fiskq`](https://github.com/daboisadasd/fiskq) or [`huggingface.co/0xref/Qwen4-35B-A3B-FiskQ-GGUF`](https://huggingface.co/0xref/Qwen4-35B-A3B-FiskQ-GGUF) — nothing complicated!
 
