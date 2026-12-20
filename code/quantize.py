@@ -110,8 +110,10 @@ ENGINEERING NOTES: DEAD ENDS WE EMPIRICALLY TESTED SO YOU DON'T WASTE TIME
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -206,14 +208,32 @@ def build_parser() -> argparse.ArgumentParser:
             "'all-iq' / 'all' (4 IQ tiers), or 'all-k' (5 K-quant tiers)"
         ),
     )
+    p.add_argument("--repo-id", type=str, default=RECIPE["repo_id"],
+                   help="Hugging Face source BF16 Qwen4-35B-A3B repo (e.g. Qwen/Qwen4-35B-A3B or ukisai/Swift-Qwen4-35B-A3B)")
+    p.add_argument("--tag", type=str, default="",
+                   help="Output filename/model tag (default: repo basename, e.g. Swift-Qwen4-35B-A3B)")
     p.add_argument("--out-dir", type=str, default="./out",
                    help="Output folder for final verified production GGUFs")
     p.add_argument("--work-dir", type=str, default="./work",
                    help="Workspace folder for BF16 weights, PLE, caches, and intermediate files")
     p.add_argument("--model-dir", type=str, default="",
-                   help="Optional existing local BF16 HF model directory (default: <work-dir>/models/Qwen4-35B-A3B)")
+                   help="Optional existing local BF16 HF model directory (default: <work-dir>/models/<tag>)")
     p.add_argument("--alloc-json", type=str, default="",
                    help="Optional pre-solved per-tensor allocation JSON (skips profiling for single-tier runs)")
+    p.add_argument("--hf-repo", type=str, default="",
+                   help="Optional direct Hugging Face target repo (e.g. 0xref/Swift-Qwen4-35B-A3B-FiskQ-GGUF)")
+    p.add_argument("--public", action="store_true",
+                   help="Create --hf-repo as public (default: private)")
+    p.add_argument("--keep-local", action="store_true",
+                   help="Keep local final GGUFs after direct HF upload")
+    p.add_argument("--rebuild-existing", action="store_true",
+                   help="Rebuild & re-upload tiers even if already present on --hf-repo")
+    p.add_argument("--llama-dir", type=str, default="",
+                   help="Optional existing llama.cpp checkout directory (default: <work-dir>/llama.cpp)")
+    p.add_argument("--cleanup-dirs", nargs="*", default=[],
+                   help="Optional old workspace directories to delete before downloading to free disk")
+    p.add_argument("--upload-mmproj", action="store_true",
+                   help="Export & upload lossless BF16 mmproj vision projector (~0.90 GB) to --hf-repo")
     p.add_argument("--skip-eval", action="store_true",
                    help="Skip post-build 6-domain 248k-vocab KL verification")
     return p
@@ -222,6 +242,24 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> None:
     args = build_parser().parse_args()
     t_all = time.perf_counter()
+
+    repo_id = args.repo_id
+    tag = args.tag or repo_id.rstrip("/").split("/")[-1]
+    RECIPE["repo_id"] = repo_id
+    RECIPE["tag"] = tag
+
+    for old_str in args.cleanup_dirs:
+        old_p = Path(old_str)
+        if old_p.exists():
+            print(f"[Cleanup] Removing old workspace {old_p}...", flush=True)
+            shutil.rmtree(old_p, ignore_errors=True)
+
+    # Ensure transformers includes qwen4_exp / qwen4_moe support (auto-upgrade on Colab if stale)
+    try:
+        import transformers.models.qwen4_exp.modeling_qwen4_exp  # noqa: F401
+    except Exception:
+        print("[Prep] Upgrading transformers for Qwen4-35B-A3B support...", flush=True)
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--upgrade", "transformers"], check=True)
 
     expanded: list[str] = []
     for t in args.tiers:
@@ -232,13 +270,29 @@ def main() -> None:
         else:
             expanded.append(t)
     tiers = list(dict.fromkeys(expanded))
+
+    hf_uploader = None
+    existing_hf_files: set[str] = set()
+    if args.hf_repo:
+        from fiskq.hf_factory import DirectHFUploader
+        hf_uploader = DirectHFUploader(args.hf_repo, private=(not args.public))
+        existing_hf_files = set(hf_uploader.list_files())
+        if not args.rebuild_existing:
+            done = [t for t in tiers if f"{tag}-{t}.gguf" in existing_hf_files]
+            if done:
+                print(f"[HF] Skipping already-uploaded tiers: {done}", flush=True)
+            tiers = [t for t in tiers if t not in done]
+            if not tiers:
+                print("[FiskQ] All requested tiers are already uploaded!", flush=True)
+                return
+
     profile = rt.detect_gpu()
     engine_dir = rt.add_engine_to_syspath()
 
     work_dir = Path(args.work_dir).resolve()
     out_dir = Path(args.out_dir).resolve()
-    model_dir = Path(args.model_dir).resolve() if args.model_dir else (work_dir / "models" / RECIPE["tag"])
-    llama_dir = work_dir / "llama.cpp"
+    model_dir = Path(args.model_dir).resolve() if args.model_dir else (work_dir / "models" / tag)
+    llama_dir = Path(args.llama_dir).resolve() if args.llama_dir else (work_dir / "llama.cpp")
     prep_dir = work_dir / "prep"
     cache_dir = work_dir / "caches"
     alloc_dir = work_dir / "allocs"
@@ -247,7 +301,7 @@ def main() -> None:
         d.mkdir(parents=True, exist_ok=True)
 
     print(
-        f"[FiskQ] Single-GPU mode | GPU={profile.name} ({profile.sm_arch}, "
+        f"[FiskQ] Single-GPU mode | Model={repo_id} ({tag}) | GPU={profile.name} ({profile.sm_arch}, "
         f"{profile.vram_gib:.1f} GiB VRAM, fp8={profile.supports_fp8}, "
         f"vram_s2={profile.vram_resident_s2}, expert_batch={profile.expert_batch}) | tiers={tiers}",
         flush=True,
@@ -255,16 +309,30 @@ def main() -> None:
 
     # ------------------------------------------------------------------
     # Stage 0a: Prepare llama.cpp converter, HF BF16 weights, BF16 PLE,
-    #           and compact ~1.25 GB unmerged 40-layer trunk skeleton.
+    #           and compact ~2.15 GB unmerged 40-layer trunk skeleton.
     # ------------------------------------------------------------------
     llama_info = prep.build_llama_cpp(llama_dir, profile, compile_binaries=False)
-    ple_expected = prep_dir / f"{RECIPE['tag']}-ngram-BF16.gguf"
-    prep.download_hf_model(RECIPE["repo_id"], model_dir, ple_ready=ple_expected.exists())
+    ple_expected = prep_dir / f"{tag}-ngram-BF16.gguf"
+    prep.download_hf_model(repo_id, model_dir, ple_ready=ple_expected.exists())
     conv_paths = prep.convert_bf16_skeleton_and_ple(
-        model_dir, prep_dir, llama_info["llama_dir"], RECIPE["tag"]
+        model_dir, prep_dir, llama_info["llama_dir"], tag
     )
     skeleton_gguf = conv_paths["skeleton_gguf"]
     ple_gguf = rt.assert_bf16_ple(conv_paths["ple_gguf"], check_header=True)
+
+    if args.upload_mmproj and hf_uploader is not None:
+        mmproj_name = f"mmproj-{tag}-BF16.gguf"
+        if mmproj_name not in existing_hf_files:
+            mmproj_local = prep_dir / mmproj_name
+            if not mmproj_local.exists():
+                tmp_m = mmproj_local.with_suffix(".gguf.tmp")
+                print(f"[Prep] Exporting BF16 vision projector -> {mmproj_name}...", flush=True)
+                subprocess.run(
+                    [sys.executable, str(llama_info["convert_script"]), str(model_dir), "--mmproj", "--outtype", "bf16", "--outfile", str(tmp_m)],
+                    check=True,
+                )
+                os.replace(tmp_m, mmproj_local)
+            hf_uploader.upload_aux_file(mmproj_local, remote_name=mmproj_name)
 
     # ------------------------------------------------------------------
     # Stage 0b: Leak-free public teacher caches (F07 FP32 + F03 640x512).
@@ -387,7 +455,7 @@ def main() -> None:
             s2_gguf,
             final_gguf,
             tier_name=tier,
-            model_name=RECIPE["tag"],
+            model_name=tag,
         )
         print(
             f"[Release:{tier}] Verified {final_gguf.name} ({info['size_bytes']/1e9:.2f} GB, "
@@ -396,8 +464,42 @@ def main() -> None:
         )
         produced.append((tier, final_gguf))
 
-    # Optional Stage 5: 6-Domain 248k-Vocab BF16-PLE Verification
-    if not args.skip_eval and produced:
+        if hf_uploader is not None:
+            # Free intermediate Stage 1/2 files immediately to protect Colab disk!
+            for tmp_p in (s1_gguf, s2_gguf):
+                if tmp_p.exists():
+                    tmp_p.unlink()
+            ev_dict = {"file": final_gguf.name, "size_gb": round(info["size_bytes"] / 1e9, 3)}
+            if not args.skip_eval:
+                eval_script = _CODE_ROOT / "evaluate.py"
+                ev_json = out_dir / f"eval_{tier}.json"
+                _run_module(
+                    eval_script,
+                    [
+                        "--model-dir", str(model_dir),
+                        "--ple-gguf", str(ple_gguf),
+                        "--cache-dir", str(cache_dir),
+                        "--out-json", str(ev_json),
+                        "--models", f"{tier}={final_gguf}",
+                    ],
+                    f"Eval:{tier}",
+                )
+                if ev_json.exists():
+                    ev_data = json.loads(ev_json.read_text(encoding="utf-8"))
+                    if isinstance(ev_data, dict):
+                        ev_dict = ev_data.get(tier, ev_data.get("results", {}).get(tier, ev_dict))
+            hf_uploader.submit_tier(
+                final_gguf,
+                tier=tier,
+                eval_dict=ev_dict,
+                alloc_path=alloc_p,
+                remote_name=final_gguf.name,
+                delete_after=(not args.keep_local),
+            )
+
+    if hf_uploader is not None:
+        hf_uploader.wait_all()
+    elif not args.skip_eval and produced:
         eval_script = _CODE_ROOT / "evaluate.py"
         ev_args = [
             "--model-dir", str(model_dir),
