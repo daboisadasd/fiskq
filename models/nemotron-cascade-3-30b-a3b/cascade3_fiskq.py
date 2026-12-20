@@ -885,9 +885,8 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
                 acc_in.apply_channel_scale(s_in)
         an = w_fp["attn_norm.weight"]
 
-        H_in_r, _, _, _ = acc_in.finalize(gptaq_beta=0.25)
+        H_in_r, _, H_fq, _ = acc_in.finalize(gptaq_beta=1.0)
         H_in = H_in_r
-        H_fq = acc_in.h_fq_norm()
 
         if lt == "M":
             # 1. Quantize ssm_in.weight
@@ -931,9 +930,9 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
                 w_fp["ssm_out.weight"] = wo_sm
                 writer.write_tensor(f"blk.{il}.ssm_norm.weight", v11.pack_unquantized_u8(sn_new, gg.tensors[f"blk.{il}.ssm_norm.weight"].qtype))
                 acc_o.apply_channel_scale(s_o)
-            H_o_r, _, _, _ = acc_o.finalize(gptaq_beta=0.25)
+            H_o_r, _, H_o_fq, _ = acc_o.finalize(gptaq_beta=1.0)
             gn_o = f"blk.{il}.ssm_out.weight"
-            raw_o, wq_o = quantize_hessian_cdvp_qk32(alloc[gn_o], w_fp["ssm_out.weight"], H_o_r, acc_o.h_fq_norm(), gptaq_beta=0.25)
+            raw_o, wq_o = quantize_hessian_cdvp_qk32(alloc[gn_o], w_fp["ssm_out.weight"], H_o_r, H_o_fq, gptaq_beta=0.25)
             writer.write_tensor(gn_o, raw_o); w_q["ssm_out.weight"] = wq_o
 
         elif lt == "*":
@@ -957,9 +956,9 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
                 yf = pre_o(X_fp[s0:s1].to(dev), w_fp)
                 yq = pre_o(X_q[s0:s1].to(dev), w_q)
                 acc_o.update(yq, yf, is_second_half=((s0 // bs) % 2 == 1))
-            H_o_r, _, _, _ = acc_o.finalize(gptaq_beta=0.25)
+            H_o_r, _, H_o_fq, _ = acc_o.finalize(gptaq_beta=1.0)
             gn_o = f"blk.{il}.attn_output.weight"
-            raw_o, wq_o = quantize_hessian_cdvp_qk32(alloc[gn_o], w_fp["attn_output.weight"], H_o_r, acc_o.h_fq_norm(), gptaq_beta=0.25)
+            raw_o, wq_o = quantize_hessian_cdvp_qk32(alloc[gn_o], w_fp["attn_output.weight"], H_o_r, H_o_fq, gptaq_beta=0.25)
             writer.write_tensor(gn_o, raw_o); w_q["attn_output.weight"] = wq_o
 
         elif lt == "E":
@@ -990,9 +989,9 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
                 sel = torch.sigmoid(F.linear(xq.float(), gate_w)) + ep_b
                 tok_e_list.append(torch.topk(sel, k=gg.n_expert_used, dim=-1).indices.cpu())
 
-            H_sd_r, _, _, _ = acc_sd.finalize(gptaq_beta=0.25)
+            H_sd_r, _, H_sd_fq, _ = acc_sd.finalize(gptaq_beta=1.0)
             gn_sd = f"blk.{il}.ffn_down_shexp.weight"
-            raw_sd, wq_sd = quantize_hessian_cdvp_qk32(alloc[gn_sd], w_fp["ffn_down_shexp.weight"], H_sd_r, acc_sd.h_fq_norm(), gptaq_beta=0.25)
+            raw_sd, wq_sd = quantize_hessian_cdvp_qk32(alloc[gn_sd], w_fp["ffn_down_shexp.weight"], H_sd_r, H_sd_fq, gptaq_beta=0.25)
             writer.write_tensor(gn_sd, raw_sd); w_q["ffn_down_shexp.weight"] = wq_sd
 
             # 2. Routed experts: Empirical-Bayes shrunk per-expert Hessian + exact H37 ReLU^2 down Hessian!

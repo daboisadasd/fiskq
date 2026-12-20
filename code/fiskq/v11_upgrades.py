@@ -163,7 +163,9 @@ def apply_smooth_to_weights_and_norm(
     Works on 2D [out, in] and 3D [E, out, in] tensors, CPU or GPU.
     """
     sf = s.float().reshape(-1)
-    norm_new = (norm_w.float() / sf.to(norm_w.device)).to(norm_w.dtype)
+    if norm_w.numel() != sf.numel():
+        raise ValueError(f"apply_smooth_to_weights_and_norm: norm_w.numel()={norm_w.numel()} != s.numel()={sf.numel()}")
+    norm_new = (norm_w.float() / sf.to(norm_w.device).view_as(norm_w)).to(norm_w.dtype)
     scaled_w: list[torch.Tensor] = []
     for W in weights:
         sw = sf.to(W.device).view(*([1] * (W.ndim - 1)), -1)
