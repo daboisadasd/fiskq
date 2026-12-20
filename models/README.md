@@ -11,6 +11,7 @@
 | **MiniCPM5-15B-A2.5B** | Sparse SwiGLU MoE (160E, top-16) | `QK_K=256` (`Q4_K` / `IQ4_XS`) | [`models/minicpm5-15b-a2.5b/`](./minicpm5-15b-a2.5b/) | [`0xref/MiniCPM5-15B-A2.5B-FiskQ-GGUF`](https://huggingface.co/0xref/MiniCPM5-15B-A2.5B-FiskQ-GGUF) |
 | **Muse-Glimmer-1.5-30B** | 52-Layer Dense SWA + Global Attn (+ ViT-G) | `QK_K=256` (`Q5_K_XL..IQ3_XXS`) | [`models/muse-glimmer-1.5-30b/`](./muse-glimmer-1.5-30b/) | [`0xref/Muse-Glimmer-1.5-30B-FiskQ-GGUF`](https://huggingface.co/0xref/Muse-Glimmer-1.5-30B-FiskQ-GGUF) |
 | **NemoChonk-Nano-95B-A7B-Preview** | 95B Hybrid DeltaNet + DSA + 512E Latent MoE | `QK_K=256` (`Q4_K_XL..IQ2_S`) | [`models/nemochonk-nano-95b-a7b/`](./nemochonk-nano-95b-a7b/) | [`0xref/NemoChonk-Nano-95B-A7B-Preview-FiskQ-GGUF`](https://huggingface.co/0xref/NemoChonk-Nano-95B-A7B-Preview-FiskQ-GGUF) |
+| **Qwen3.5 Dense + Vision (`dust-research-v1-9b`, `Qwen3.5-9B/4B/27B`)** | Generic 3:1 Gated DeltaNet + Gated Full Attn + SwiGLU (+ ViT) | `QK_K=256` (`Q6_K_XL..IQ3_XXS`) | [`models/qwen35-dense/`](./qwen35-dense/) | *Ready for local 12–24 GB GPU or Colab* |
 
 ## Shared Core Engine (`code/fiskq/`)
 Every adapter imports directly from `../../code`:
