@@ -921,30 +921,94 @@ def solve_mckp_tier(sens_path: Path, tier_name: str, target_gb: float, k_only: b
     fixed_bytes = int(tbl["fixed_bytes"])
     if nvfp4 or tier_name == "NVFP4":
         alloc: dict[str, str] = {}
+        cur_bytes: dict[str, int] = {}
+        cur_dkl: dict[str, float] = {}
         used_b = 0
+        nv_eligible: list[str] = []
         for k in sorted(tensors.keys()):
             info = tensors[k]
             grp = info["group"]
             shp = tuple(int(x) for x in info["shape"])
             if grp == "embd":
                 fmt = "Q6_K" if "Q6_K" in info["bytes"] else "Q8_0"
-                used_b += int(info["bytes"][fmt])
+                nb = int(info["bytes"][fmt])
+                dk = float(info["dkl"].get(fmt, 0.0))
             elif grp == "attn_kv":
                 fmt = "Q8_0" if "Q8_0" in info["bytes"] else sorted(info["bytes"].keys())[-1]
-                used_b += int(info["bytes"][fmt])
+                nb = int(info["bytes"][fmt])
+                dk = float(info["dkl"].get(fmt, 0.0))
             elif shp[-1] % nv4.QK_NVFP4 == 0:
                 fmt = "NVFP4"
-                used_b += tensor_nbytes(shp, "NVFP4") + 32  # + aligned 4-byte F32 .scale tensor
+                nb = tensor_nbytes(shp, "NVFP4") + 32  # + aligned 4-byte F32 .scale tensor
+                # Exact KL-Fisher curvature proxy at 4-bit (~Q4_K distortion floor) for sensitivity-guided promotion
+                dk = float(info["dkl"].get("Q4_K", info["dkl"].get("IQ4_XS", 0.0)))
+                nv_eligible.append(k)
             else:
                 fmt = "Q8_0"
-                used_b += int(info["bytes"][fmt])
+                nb = int(info["bytes"][fmt])
+                dk = float(info["dkl"].get(fmt, 0.0))
             alloc[k] = fmt
+            cur_bytes[k] = nb
+            cur_dkl[k] = dk
+            used_b += nb
+
+        # KL-Fisher sensitivity-guided promotion: spend any remaining budget up to target_gb rescuing
+        # the highest dKL-per-byte bottleneck tensors (e.g., Layer 0 ssm_out, outlier attn_qkv_gate/attn_q)
+        # from NVFP4 -> Q6_K -> Q8_0 while keeping ~90%+ of linear weights in native Blackwell NVFP4!
+        base_dkl_sum = sum(cur_dkl[k] for k in nv_eligible)
+        budget_bytes = int(target_gb * 1e9) - fixed_bytes
+        rem = max(0, budget_bytes - used_b)
+        promo_ladder = {"NVFP4": "Q6_K", "Q6_K": "Q8_0"}
+        promoted: list[str] = []
+        while rem > 0:
+            best_gain = 0.0
+            best_move = None
+            for k in nv_eligible:
+                nxt = promo_ladder.get(alloc[k])
+                if nxt is None or nxt not in tensors[k]["bytes"] or nxt not in tensors[k]["dkl"]:
+                    continue
+                nb_nxt = int(tensors[k]["bytes"][nxt])
+                dk_nxt = float(tensors[k]["dkl"][nxt])
+                db = nb_nxt - cur_bytes[k]
+                dd = cur_dkl[k] - dk_nxt
+                if 0 < db <= rem and dd > 0.0 and (dd / db) > best_gain:
+                    best_gain = dd / db
+                    best_move = (k, nxt, nb_nxt, dk_nxt, db)
+            if best_move is None:
+                break
+            k, nxt, nb_nxt, dk_nxt, db = best_move
+            alloc[k] = nxt
+            cur_bytes[k] = nb_nxt
+            cur_dkl[k] = dk_nxt
+            used_b += db
+            rem -= db
+            if k not in promoted:
+                promoted.append(k)
+
         tot_gb = (fixed_bytes + used_b) / 1e9
         counts = dict(Counter(alloc.values()))
-        print(f"  [Qwen3.5 Alloc:{tier_name:7s}] {tot_gb:.3f} GB (native Blackwell NVFP4 + .scale) | {counts}", flush=True)
+        nv_elems = sum(math.prod(int(x) for x in tensors[k]["shape"]) for k in nv_eligible if alloc[k] == "NVFP4")
+        tot_lin_elems = max(1, sum(math.prod(int(x) for x in tensors[k]["shape"]) for k in nv_eligible))
+        nv_pct = 100.0 * nv_elems / tot_lin_elems
+        rescued_pct = 100.0 * (1.0 - sum(cur_dkl[k] for k in nv_eligible) / max(base_dkl_sum, 1e-30))
+        print(
+            f"  [Qwen3.5 Alloc:{tier_name:7s}] {tot_gb:.3f} GB (KL-Fisher Blackwell NVFP4: {nv_pct:.1f}% linear params in NVFP4, "
+            f"{len(promoted)} outlier tensors rescued -> -{rescued_pct:.1f}% pred dKL) | {counts}",
+            flush=True,
+        )
         out_dir.mkdir(parents=True, exist_ok=True)
         ap = out_dir / f"alloc_qwen35_{tier_name}.json"
-        ap.write_text(json.dumps({"tier": tier_name, "target_gb": round(tot_gb, 3), "pred_gb": round(tot_gb, 4), "pred_dkl": None, "counts": counts, "alloc": alloc}, indent=2), encoding="utf-8")
+        ap.write_text(json.dumps({
+            "tier": tier_name,
+            "target_gb": round(float(target_gb), 3),
+            "pred_gb": round(tot_gb, 4),
+            "pred_dkl": round(sum(cur_dkl.values()), 12),
+            "nvfp4_linear_param_pct": round(nv_pct, 2),
+            "rescued_tensors": promoted,
+            "rescued_dkl_pct": round(rescued_pct, 2),
+            "counts": counts,
+            "alloc": alloc,
+        }, indent=2), encoding="utf-8")
         return ap
 
     budget_bytes = int(target_gb * 1e9) - fixed_bytes
