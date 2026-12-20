@@ -146,11 +146,11 @@ class DirectHFUploader:
     """Background single-worker HF uploader with SHA-256 tracking, resume, and auto-cleanup."""
 
     def __init__(self, repo_id: str, token: str | None = None, private: bool = True):
-        from huggingface_hub import HfApi
+        from huggingface_hub import HfApi, get_token
 
         os.environ["HF_HUB_ENABLE_HF_XET"] = "1"
         self.repo_id = repo_id
-        self.token = token or os.environ.get("HF_TOKEN") or None
+        self.token = token or os.environ.get("HF_TOKEN") or get_token() or None
         if not self.token:
             raise RuntimeError(
                 "HF_TOKEN is required for direct Hugging Face uploads! "
