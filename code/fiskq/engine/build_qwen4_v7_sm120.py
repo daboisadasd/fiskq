@@ -992,7 +992,7 @@ def build_parser():
     p.add_argument("--batch-seqs", type=int, default=4)
     p.add_argument("--fast-stage1", action="store_true",
                    help="Opt into staged activations and joined initializers with checked warp search")
-    p.add_argument("--expert-batch", type=int, choices=range(1,9), default=4)
+    p.add_argument("--expert-batch", type=int, choices=range(1, 65), default=4)
     down = p.add_mutually_exclusive_group()
     down.add_argument("--down-method", choices=("reference","matched","hermite","guarded"), default="reference",
                       help="Reference by default. Both alternative estimators are experimental.")
