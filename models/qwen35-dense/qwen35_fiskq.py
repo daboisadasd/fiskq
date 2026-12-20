@@ -739,7 +739,7 @@ def build_teacher_caches(bf16_gguf: Path, hf_dir: Path, cache_dir: Path) -> None
 def build_sensitivity_table(bf16_gguf: Path, cache_dir: Path, out_path: Path) -> Path:
     if out_path.exists():
         tbl = json.loads(out_path.read_text(encoding="utf-8"))
-        if tbl.get("exact_measured_dkl") and len(tbl.get("tensors", {})) >= 200:
+        if tbl.get("exact_measured_dkl") and len(tbl.get("tensors", {})) >= 100:
             print(f"[Qwen3.5 Alloc] Reusing exact sensitivity table ({len(tbl['tensors'])} tensors)", flush=True)
             return out_path
 
@@ -1446,7 +1446,7 @@ def run_stage2_tier(
     if micro_bs is None or grad_accum is None:
         if total_gb >= 32.0:
             micro_bs, grad_accum = 4, 4
-        elif total_gb >= 20.0:
+        elif total_gb >= 15.0:
             micro_bs, grad_accum = 2, 8
         else:
             micro_bs, grad_accum = 1, 16
@@ -1472,8 +1472,8 @@ def run_stage2_tier(
 
     has_nvfp4 = any(e.qtype == nv4.GGML_TYPE_NVFP4 for e in gg.tensors.values())
     nv_gran = 16 if total_gb >= 24.0 else 64
-    # Adaptive GPU-resident byte budget: reserve headroom for activations + 248k LM head + Adam states (+ Windows DWM)
-    reserve_gb = (7.5 if has_nvfp4 else 6.5) if total_gb < 20.0 else (10.0 if (has_nvfp4 and total_gb < 40.0) else (8.0 if total_gb < 40.0 else 16.0))
+    # Adaptive GPU-resident byte budget: reserve headroom for activations + 248k LM head (6 GB fwd+bwd) + Adam + Windows DWM
+    reserve_gb = (11.5 if has_nvfp4 else 10.5) if total_gb < 20.0 else (10.0 if (has_nvfp4 and total_gb < 40.0) else (8.0 if total_gb < 40.0 else 16.0))
     gpu_raw_budget = max(0, total_vram - int(reserve_gb * (1024 ** 3)))
     gpu_raw_used = 0
 
