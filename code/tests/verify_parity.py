@@ -255,10 +255,24 @@ def test_cli_help() -> None:
 
 def test_shared_and_model_imports() -> None:
     from fiskq import hf_factory, v11_upgrades  # noqa: F401
-    assert hasattr(v11_upgrades, "SplitHessianAccumulator")
-    assert hasattr(v11_upgrades, "proximal_code_flips_any")
+    required_v11 = (
+        "SplitHessianAccumulator",
+        "select_rmsnorm_smooth_scale",
+        "apply_smooth_to_weights_and_norm",
+        "equalize_swiglu_up_down",
+        "equalize_relu2_up_down",
+        "affinity_weights",
+        "moe_eb_blend",
+        "compute_tail16",
+        "partitioned_kl_loss",
+        "build_reasoning_chat_splits",
+        "proximal_code_flips_any",
+        "measure_format_dkl_exact",
+    )
+    missing = [k for k in required_v11 if not hasattr(v11_upgrades, k)]
+    assert not missing, f"Missing mandatory V11+ standard symbols: {missing}"
     assert hasattr(hf_factory, "DirectHFUploader")
-    print("[PASS] 8. Shared V11+ upgrades & Direct-to-HF factory modules import cleanly")
+    print("[PASS] 8. All 12 mandatory V11+ standard levers & Direct-to-HF factory verified")
 
 
 def main() -> None:

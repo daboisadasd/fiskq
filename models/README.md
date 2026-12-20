@@ -20,8 +20,20 @@ Every adapter imports directly from `../../code`:
 - **`code/fiskq/engine/nvrtc_qk32.py`** — Headerless runtime-compiled CUDA `QK=32` engine (`IQ4_NL`, `MXFP4`, `Q5_0`, `Q8_0`) with exact shared-memory Gauss-Seidel Hessian Coordinate Descent (`22.6×` faster than Python CD-VP, bit-exact with `ggml-quants.c`).
 - **`code/fiskq/engine/`** — Full 10-format `QK_K=256` NVRTC kernels (`IQ1_M` through `Q8_0`), reverse-mode KL-Fisher profiler, exact MCKP dynamic-programming bit allocator, and end-to-end KL recovery.
 
-## Adding a New Model
-1. Create `models/<your-model>/` and add `../../code` and `../../code/fiskq/engine` to `sys.path`.
-2. Implement the model's exact layer forward pass (verified via a single-prompt parity check against BF16).
-3. Wire into the shared `v11_upgrades` + KL-Fisher profiler, MCKP allocator, Stage 1 CD-VP packer, and Stage 2 KL recovery.
-4. Keep all output tensors 100% stock GGML / GGUF compatible (no custom engine forks).
+## Adding a New Model — Mandatory FiskQ V11+ Production Standard
+Every new model adapter MUST wire the full shared V11+ stack from `code/fiskq/v11_upgrades.py` (never leave proven levers on the table!):
+1. **Adapter Layout:** Create `models/<your-model>/`, add `../../code`, `../../code/fiskq/engine`, and `<llama_dir>/gguf-py` (both before and after `llama.cpp` clone) to `sys.path`.
+2. **Exact Forward Parity Gate:** Verify the exact layer forward pass via a single-prompt BF16 top-5 token check before spending any quantization compute.
+3. **Exact Measured Allocator:** Profile reverse-mode KL-Fisher sensitivity using `v11.measure_format_dkl_exact` (real GPU GGML kernels, zero analytical heuristics) and solve exact DP MCKP.
+4. **Full Stage 1 Stack:**
+   - Interleaved-batch `v11.SplitHessianAccumulator` (correlation-space EB shrinkage + De-Wiener cosine normalization + matched `Delta` shrinkage, `min_damp=0.01`).
+   - Offline lossless RMSNorm channel smoothing (`v11.select_rmsnorm_smooth_scale` + `apply_smooth_to_weights_and_norm`, power-of-2 if feeding unquantized BF16 partners).
+   - Lossless FFN `up <-> down` equalization (`equalize_swiglu_up_down` for SwiGLU, `equalize_relu2_up_down` for unclamped ReLU²).
+   - For MoE: router-weighted `prob²` moments (`v11.affinity_weights(..., gamma=2)`) + MoE EB blend (`v11.moe_eb_blend(..., tau=256.0)`) + FP32 routing + `grouped_moe`.
+   - `eng.correction_passes = 3`, `sweeps = 5..6` on low-bit formats, and full correlated `D×D` EB Hessian CD-VP on `output.weight` (`lm_head`).
+5. **Full Stage 2 Stack:**
+   - `v11.partitioned_kl_loss` with 16-bucket `tail16` + Hybrid KL (`rkl_weight=0.15` on training, `0.0` on validation).
+   - Reasoning chat protection (`v11.build_reasoning_chat_splits`, 3× think-close & EOS boundary weight) + 4K LongCtx microbatch every 5 steps.
+   - Scale Soup EMA + val-gated 2-fold consensus discrete code flips (`v11.proximal_code_flips_any`, compressed `≤ 5-bit` formats only, `max_flips_per_block=1, mu_scale=3.0`).
+   - Automatic S1-vs-S2 KL winner selection + `--max-kl` / `--stop-on-cliff` release gate + `--rebuild-existing` support.
+6. **100% Stock GGUF & Repo Hygiene:** Standard GGML formats only (no custom engine forks), zero hardcoded personal paths/tokens, and passing `code/tests/verify_parity.py` + `code/tests/test_v11_upgrades.py`.
