@@ -36,6 +36,7 @@ import gguf
 import sm120_gguf_qwen4_formats as q4f
 from nemochonk_model import (
     NemoChonkGGUF,
+    dequant_mxfp4_gpu,
     rms_norm,
     run_dense_ffn,
     run_dsa_mqa_block,
@@ -132,7 +133,11 @@ def unpack_gguf_chunked(
     """Unpack a quantized GGUF tensor to BF16 on GPU (uses VRAM-resident raw_u8 on 95 GiB Blackwell!)."""
     e = gg.tensors[name]
     qt = gguf.GGMLQuantizationType(e.qtype)
-    if qt in (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.BF16, gguf.GGMLQuantizationType.F16, gguf.GGMLQuantizationType.MXFP4):
+    if qt == gguf.GGMLQuantizationType.MXFP4:
+        if gpu_raw_cache is not None and name in gpu_raw_cache:
+            return dequant_mxfp4_gpu(gpu_raw_cache[name], e.shape_pt, out_dtype=torch.bfloat16)
+        return gg.load_tensor(name, device=device, dtype=torch.bfloat16)
+    if qt in (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.BF16, gguf.GGMLQuantizationType.F16):
         if gpu_raw_cache is not None and name in gpu_raw_cache:
             return gpu_raw_cache[name]
         return gg.load_tensor(name, device=device, dtype=torch.bfloat16)
@@ -361,7 +366,7 @@ def run_nemochonk_stage2(
             if len(entry.shape_pt) <= 1 or tname.endswith(".bias"):
                 continue
             qt = gguf.GGMLQuantizationType(entry.qtype)
-            if qt in (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.BF16, gguf.GGMLQuantizationType.F16, gguf.GGMLQuantizationType.MXFP4):
+            if qt in (gguf.GGMLQuantizationType.F32, gguf.GGMLQuantizationType.BF16, gguf.GGMLQuantizationType.F16):
                 est = 2
                 for d in entry.shape_pt:
                     est *= d

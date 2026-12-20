@@ -86,16 +86,22 @@ def quantize_nemochonk_experts_slice_local(
     """
     dev = eng.device
     n_slice, inter, lat = W_up_slice.shape
+    up_is_mx = (fmt_up == "MXFP4")
+    dn_is_mx = (fmt_dn == "MXFP4")
+    if up_is_mx and dn_is_mx:
+        # Both expert matrices stay native MXFP4 (0s quant time, exact 0.0 error!)
+        return None, None, W_up_slice, W_dn_slice
+
     H_sh_g = H_shared.to(dev, dtype=torch.float32)
     H_fq_g = H_fq_shared.to(dev, dtype=torch.float32)
 
-    raw_up = torch.empty((n_slice, inter, lat // QK_K, q4f.FORMAT_META_QWEN4[fmt_up]["bytes"]), dtype=torch.uint8)
-    raw_dn = torch.empty((n_slice, lat, inter // QK_K, q4f.FORMAT_META_QWEN4[fmt_dn]["bytes"]), dtype=torch.uint8)
-    Wu_q_out = torch.empty((n_slice, inter, lat), dtype=torch.bfloat16)
-    Wd_q_out = torch.empty((n_slice, lat, inter), dtype=torch.bfloat16)
+    raw_up = None if up_is_mx else torch.empty((n_slice, inter, lat // QK_K, q4f.FORMAT_META_QWEN4[fmt_up]["bytes"]), dtype=torch.uint8)
+    raw_dn = None if dn_is_mx else torch.empty((n_slice, lat, inter // QK_K, q4f.FORMAT_META_QWEN4[fmt_dn]["bytes"]), dtype=torch.uint8)
+    Wu_q_out = W_up_slice if up_is_mx else torch.empty((n_slice, inter, lat), dtype=torch.bfloat16)
+    Wd_q_out = W_dn_slice if dn_is_mx else torch.empty((n_slice, lat, inter), dtype=torch.bfloat16)
 
-    sw_u = _sweeps_for(fmt_up)
-    sw_d = _sweeps_for(fmt_dn)
+    sw_u = 0 if up_is_mx else _sweeps_for(fmt_up)
+    sw_d = 0 if dn_is_mx else _sweeps_for(fmt_dn)
 
     for i in range(n_slice):
         p0, p1 = local_offsets[i], local_offsets[i + 1]
@@ -104,28 +110,39 @@ def quantize_nemochonk_experts_slice_local(
             toks = sorted_tok_slice[p0:p1]
             zq = zq_all.index_select(0, toks).to(dev, non_blocking=True)
             zf = zf_all.index_select(0, toks).to(dev, non_blocking=True)
-            zqf = zq.float(); zff = zf.float()
+            p_e = None
             if sorted_prob_slice is not None:
                 p_e, ess = v11.affinity_weights(sorted_prob_slice[p0:p1].to(dev), gamma=2)
-                H_e = torch.matmul((zqf * p_e[:, None]).T, zqf)
-                H_efq = torch.matmul((zff * p_e[:, None]).T, zqf)
             else:
-                p_e, ess = None, float(n_e)
-                H_e = torch.matmul(zqf.T, zqf) / n_e
-                H_efq = torch.matmul(zff.T, zqf) / n_e
-            Hr_u, Hfqb = v11.moe_eb_blend(H_e, H_efq, H_sh_g, H_fq_g, ess, tau=tau_eb, damp=0.015)
-            Hd_u = Hr_u.diagonal().clamp_min(1e-12)
+                ess = float(n_e)
         else:
-            zq = None; zf = None; p_e = None
-            Hr_u, Hd_u = _reg_hessian(H_sh_g, 0.015)
-            Hfqb = H_fq_g
-        Heff_u = (1.0 - gptaq_beta) * Hr_u + gptaq_beta * Hfqb
+            zq = None; zf = None; p_e = None; ess = 0.0
 
         Wu = W_up_slice[i].to(dev, dtype=torch.float32)
-        ru, Wuq = eng.quantize_cd_vp(fmt_up, Wu, Hr_u, Hd_u, sweeps=sw_u, HW_target=torch.matmul(Wu, Heff_u))
-        raw_up[i].copy_(ru.cpu())
-        Wuq_bf = Wuq.to(torch.bfloat16)
-        Wu_q_out[i].copy_(Wuq_bf.cpu())
+        if up_is_mx:
+            Wuq_bf = Wu.to(torch.bfloat16)
+        else:
+            if n_e >= 8:
+                zqf = zq.float(); zff = zf.float()
+                if p_e is not None:
+                    H_e = torch.matmul((zqf * p_e[:, None]).T, zqf)
+                    H_efq = torch.matmul((zff * p_e[:, None]).T, zqf)
+                else:
+                    H_e = torch.matmul(zqf.T, zqf) / n_e
+                    H_efq = torch.matmul(zff.T, zqf) / n_e
+                Hr_u, Hfqb = v11.moe_eb_blend(H_e, H_efq, H_sh_g, H_fq_g, ess, tau=tau_eb, damp=0.015)
+                Hd_u = Hr_u.diagonal().clamp_min(1e-12)
+            else:
+                Hr_u, Hd_u = _reg_hessian(H_sh_g, 0.015)
+                Hfqb = H_fq_g
+            Heff_u = (1.0 - gptaq_beta) * Hr_u + gptaq_beta * Hfqb
+            ru, Wuq = eng.quantize_cd_vp(fmt_up, Wu, Hr_u, Hd_u, sweeps=sw_u, HW_target=torch.matmul(Wu, Heff_u))
+            raw_up[i].copy_(ru.cpu())
+            Wuq_bf = Wuq.to(torch.bfloat16)
+            Wu_q_out[i].copy_(Wuq_bf.cpu())
+
+        if dn_is_mx:
+            continue
 
         # Exact H37 softcap-Squared-ReLU activation Hessian for down_exps ([4096, 4096])!
         if n_e >= 8:
@@ -504,9 +521,11 @@ def run_nemochonk_stage1(
                     sorted_prob_slice=p_sorted,
                 )
 
-                blk_raw[f"blk.{il}.ffn_up_exps.weight"] = raw_up_all
-                blk_raw[f"blk.{il}.ffn_down_exps.weight"] = raw_dn_all
-                print(f"    [MoE L{il:02d}] 512 experts ({fmt_eu}/{fmt_ed}) in {time.time()-t_exp:.1f}s (local)", flush=True)
+                if raw_up_all is not None:
+                    blk_raw[f"blk.{il}.ffn_up_exps.weight"] = raw_up_all
+                if raw_dn_all is not None:
+                    blk_raw[f"blk.{il}.ffn_down_exps.weight"] = raw_dn_all
+                print(f"    [MoE L{il:02d}] 512 experts ({fmt_eu}/{fmt_ed}) in {time.time()-t_exp:.1f}s ({'native MXFP4 passthrough' if (fmt_eu == 'MXFP4' and fmt_ed == 'MXFP4') else 'local'})", flush=True)
 
                 # 3e. Quantize ffn_latent_up using exact routed output Hessian (post-ffn_routed_norm)!
                 # Compute routed_acc for both FP and Q cleanly chunked on GPU
@@ -615,7 +634,7 @@ def run_nemochonk_stage1(
 
     # Assemble final stock GGUF cleanly from per-block checkpoints!
     print(f"[NemoChonk S1:{tier_name}] Assembling final GGUF -> {out_gguf}...", flush=True)
-    replace_types = {k: q4f.FORMAT_META_QWEN4[f]["id"] for k, f in alloc.items()}
+    replace_types = {k: q4f.FORMAT_META_QWEN4[f]["id"] for k, f in alloc.items() if f != "MXFP4"}
     staging = out_gguf.with_suffix(".gguf.partial")
     if staging.exists():
         staging.unlink()

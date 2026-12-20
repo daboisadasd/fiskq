@@ -60,8 +60,8 @@ FORMAT_BPW = {
     "MXFP4":   4.2500,   # 17 B / 32
 }
 
-EXPERT_IQ_FORMATS = ["IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K"]
-EXPERT_K_FORMATS = ["Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K"]
+EXPERT_IQ_FORMATS = ["IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "MXFP4", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K"]
+EXPERT_K_FORMATS = ["Q2_K", "Q3_K", "MXFP4", "Q4_K", "Q5_K", "Q6_K"]
 NONEXP_IQ_FORMATS = ["IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 NONEXP_K_FORMATS = ["Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 
@@ -693,11 +693,17 @@ def solve_mckp_tier(
             allowed = ["Q5_K", "Q6_K", "Q8_0"]
         opts = []
         for f in allowed:
+            if f == "MXFP4" and is_exp:
+                # Native MXFP4 passthrough: exact 0.0 re-quantization KL at 4.25 bpw!
+                # Strictly Pareto-dominates re-quantizing MXFP4 -> IQ4_XS/Q4_K/Q5_K/Q6_K.
+                nb = tensor_nbytes_for_format(shape, "MXFP4")
+                opts.append(("MXFP4", nb, int(round(nb / unit)), 0.0))
+                continue
             if f not in t["dkl"]:
                 continue
             nb = tensor_nbytes_for_format(shape, f)
             opts.append((f, nb, int(round(nb / unit)), float(t["dkl"][f])))
-        opts.sort(key=lambda x: x[2])
+        opts.sort(key=lambda x: (x[2], x[3]))
         min_u += opts[0][2]
         max_u += opts[-1][2]
         items.append((name, opts))

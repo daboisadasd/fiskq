@@ -1420,6 +1420,9 @@ def run_stage2(
         for il in range(gg.n_layers):
             pfx = f"blk.{il}."
             for sub in QUANT_NONEXP_SFX:
+                # Never discrete-flip Mamba-2 SSM projections (feed exp(softplus(dt)*A) recurrence!)
+                if sub.startswith("ssm_"):
+                    continue
                 tn = pfx + sub
                 if tn in gpu_raw and id_to_fmt[gg.tensors[tn].qtype] in ("IQ4_NL", "Q5_0"):
                     flip_targets.append((tn, id_to_fmt[gg.tensors[tn].qtype], gg.tensors[tn].shape_pt))
