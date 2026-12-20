@@ -40,7 +40,7 @@ How runtime scales with your hardware *(consumer GPUs like RTX 3080 Ti / 3090 / 
 
 - **Sweet Spot *(Quant ≤ ~60% of GPU VRAM — e.g. 7B–15B on 16 GB, 30B on 32 GB)*:** Full speed. Stage 2 stays GPU-resident and finishes in **~15–45 min per tier**.
 - **Partial RAM Offload *(Quant ≈ 60%–150% of GPU VRAM — e.g. 30B on 16–24 GB)*:** Stage 1 stays fast (1 layer at a time), while Stage 2 streams overflow blocks over PCIe from host RAM. Expect **~1–3 hours per tier** — slower, but completely doable overnight at home.
-- **Steep Offload Falloff *(Quant >> GPU VRAM — e.g. 95B–670B+ on a single 16–24 GB card)*:** Technically runnable if you have the host RAM, but PCIe bandwidth becomes the bottleneck and runtime stretches from **many hours to multi-day** per tier. For 95B+ models, renting a single high-VRAM cloud GPU for an hour or two is far more practical; 400B–670B+ frontier models (like DeepSeek-V3/V4) really want multi-GPU sharding to finish in reasonable time.
+- **Steep Offload Falloff *(Quant >> GPU VRAM — e.g. 95B–600B+ on a single 16–24 GB card)*:** Technically runnable if you have the host RAM, but PCIe bandwidth becomes the bottleneck and runtime stretches from **many hours to multi-day** per tier. For 95B+ models, renting a single high-VRAM cloud GPU for an hour or two is far more practical; 400B+ frontier MoEs (e.g. DeepSeek-V4.1-scale checkpoints) really want multi-GPU sharding to finish in reasonable time.
 - **Disk Space:** Roughly **base checkpoint + 1 output quant** (~25 GB for a 9B, ~85 GB for a 30B, ~105 GB for a 95B MXFP4). Raw `.safetensors` shards are automatically deleted right after BF16 GGUF conversion, and finished tiers can be removed immediately after upload.
 
 **Key practical limitations to keep in mind:**
