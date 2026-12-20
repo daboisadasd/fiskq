@@ -34,16 +34,14 @@ FiskQ runs on a single consumer GPU (16+ GB VRAM) or single Colab GPU using leak
 
 ## Hardware Requirements & Practical Limitations
 
-FiskQ is built to stream layers one at a time in Stage 1 and pin/offload weights to host RAM in Stage 2, so VRAM is rarely a hard physical ceiling — **the real trade-off is wall-clock time (plus host RAM and disk space to hold the base checkpoint and calibration state).** The bigger the model relative to your GPU, the more weight transfers spill over PCIe and the longer each tier takes. Quantizing a 400B–670B+ frontier model like DeepSeek-V3/V4 on a single 16 GB machine isn't impossible in theory, it's just impractically slow (and still needs enough host RAM/NVMe to stage the weights).
+FiskQ streams layers one at a time in Stage 1 (`< 8 GB` VRAM even on 95B models) and automatically offloads overflow weights to host RAM in Stage 2, so GPU VRAM is rarely a hard physical ceiling — **the real trade-off is wall-clock time as model size outgrows your GPU.**
 
-Realistic guidelines for running the quantizer itself *(inference of the finished stock GGUFs is much smaller and runs on CPU / Metal / CUDA / Vulkan)*:
+How runtime scales with your hardware *(consumer GPUs like RTX 3080 Ti / 3090 / 4090 / 5070 Ti / 5090; inference of the finished stock GGUFs is much smaller and runs on CPU / Metal / CUDA / Vulkan)*:
 
-| Model Scale | Comfortable VRAM *(runs slower on less via RAM offload)* | Host RAM / Disk | Typical Time / Tier |
-|---|---:|---:|---|
-| **7B–15B** *(e.g. Qwen3.5-9B, Dust-9B, MiniCPM5-15B)* | **12–16 GB** | 32–64 GB / ~60 GB | ~20–45 min *(RTX 3080 Ti / 4090 / 5070 Ti)* |
-| **30B–35B** *(e.g. Qwen4-35B, Muse-30B, Cascade-3-30B)* | **24–80 GB** *(S1: <8 GB; S2 fastest at 48–80 GB)* | 64–128 GB / ~150 GB | ~20–40 min *(A100-80GB / PRO 6000; hours on 16–24 GB)* |
-| **90B–120B MoE** *(e.g. NemoChonk-95B)* | **80–96 GB** *(A100 / H100 / PRO 6000)* | 128+ GB / ~200 GB | ~35–60 min *(A100-80GB / PRO 6000; much slower on smaller GPUs)* |
-| **400B–670B+ Frontier** *(e.g. DeepSeek-V3/R1/V4)* | **Multi-GPU recommended** *(single GPU = impractically slow)* | 512+ GB / 1+ TB | Multi-day on a single GPU; needs multi-GPU/node sharding to be practical |
+- **Sweet Spot *(Quant ≤ ~60% of GPU VRAM — e.g. 7B–15B on 16 GB, 30B on 32 GB)*:** Full speed. Stage 2 stays GPU-resident and finishes in **~15–45 min per tier**.
+- **Partial RAM Offload *(Quant ≈ 60%–150% of GPU VRAM — e.g. 30B on 16–24 GB)*:** Stage 1 stays fast (1 layer at a time), while Stage 2 streams overflow blocks over PCIe from host RAM. Expect **~1–3 hours per tier** — slower, but completely doable overnight at home.
+- **Steep Offload Falloff *(Quant >> GPU VRAM — e.g. 95B–670B+ on a single 16–24 GB card)*:** Technically runnable if you have the host RAM, but PCIe bandwidth becomes the bottleneck and runtime stretches from **many hours to multi-day** per tier. For 95B+ models, renting a single high-VRAM cloud GPU for an hour or two is far more practical; 400B–670B+ frontier models (like DeepSeek-V3/V4) really want multi-GPU sharding to finish in reasonable time.
+- **Disk Space:** Roughly **base checkpoint + 1 output quant** (~25 GB for a 9B, ~85 GB for a 30B, ~105 GB for a 95B MXFP4). Raw `.safetensors` shards are automatically deleted right after BF16 GGUF conversion, and finished tiers can be removed immediately after upload.
 
 **Key practical limitations to keep in mind:**
 - **NVIDIA CUDA only for quantization (`sm_80`–`sm_120`, Ampere through Blackwell):** The quantizer compiles custom NVRTC CUDA kernels. *Running* the resulting stock GGUFs has no vendor lock-in — they run anywhere `llama.cpp` runs (CPU, Apple Metal, ROCm, Vulkan, CUDA).
