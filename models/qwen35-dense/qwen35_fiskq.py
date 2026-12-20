@@ -178,7 +178,11 @@ class Qwen35GGUF:
 
         p = str(self.kv.get("general.architecture", "qwen35"))
         self.arch = p
-        self.n_layers = int(self.kv[f"{p}.block_count"])
+        n_block_all = int(self.kv[f"{p}.block_count"])
+        n_nextn = int(self.kv.get(f"{p}.nextn_predict_layers", 0))
+        self.n_layers = max(1, n_block_all - n_nextn)
+        while self.n_layers > 0 and f"blk.{self.n_layers - 1}.attn_norm.weight" not in self.tensors:
+            self.n_layers -= 1
         self.n_embd = int(self.kv[f"{p}.embedding_length"])
         self.n_ff = int(self.kv[f"{p}.feed_forward_length"])
         self.n_heads = int(self.kv[f"{p}.attention.head_count"])
