@@ -2,7 +2,7 @@
 
 **FiskQ** *(Fisher-Knapsack Quantization)* is an open-source, single-GPU quantization engine and stock-GGUF model factory built as an at-home extension of the work pioneered by [**ISTA-DASLab (`GSQ+RCO`)**](https://huggingface.co/ISTA-DASLab) — it genuinely could not have been built without their research and open-source releases.
 
-Every quant produced by FiskQ uses **100% standard GGML block formats** (`Q8_0` through `IQ1_M` + `MXFP4`) and runs out of the box in stock **`llama.cpp`** (and standard GGUF frontends like Ollama / LM Studio), as well as **`Strata`**, **`vLLM`** (`vllm-gguf-plugin`), and **`SGLang`** (`--load-format gguf`) wherever the backend supports the model architecture — with **zero custom quantization formats or runtime forks**.
+Every quant produced by FiskQ uses **100% standard GGML block formats** (`Q8_0` through `IQ1_M`, `MXFP4`, and native Blackwell `NVFP4`) and runs out of the box in stock **`llama.cpp`** (and standard GGUF frontends like Ollama / LM Studio), as well as **`Strata`**, **`vLLM`** (`vllm-gguf-plugin`), and **`SGLang`** (`--load-format gguf`) wherever the backend supports the model architecture — with **zero custom quantization formats or runtime forks**.
 
 ---
 
@@ -32,15 +32,36 @@ FiskQ runs on a single consumer GPU (16+ GB VRAM) or single Colab GPU using leak
 
 ---
 
+## Hardware Requirements & Practical Limitations
+
+FiskQ is designed for **high-accuracy single-GPU quantization** (not instant RTN conversion), so compute, VRAM, and host RAM scale with model size. **You cannot quantize a 400B–670B+ frontier model like DeepSeek-V3/V4 on 16 GB of RAM/VRAM.** Realistic requirements for running the quantizer itself (inference of the finished GGUFs is much smaller and runs on CPU / Metal / CUDA / Vulkan):
+
+| Model Scale | Quantizer VRAM | Host System RAM | Free Disk | Typical Time / Tier |
+|---|---:|---:|---:|---|
+| **7B–15B** *(e.g. Qwen3.5-9B, Dust-9B, MiniCPM5-15B)* | **12–16 GB** *(1 GPU)* | 32–64 GB | ~60 GB | ~20–45 min *(RTX 3080 Ti / 4090 / 5070 Ti)* |
+| **30B–35B** *(e.g. Qwen4-35B, Muse-30B, Cascade-3-30B)* | **24–80 GB** *(S1: <8 GB; S2 best on 48–80 GB)* | 64–128 GB | ~150 GB | ~20–40 min *(A100-80GB / PRO 6000)* |
+| **90B–120B MoE** *(e.g. NemoChonk-95B)* | **80–96 GB** *(A100 / H100 / PRO 6000)* | 128+ GB | ~200 GB | ~35–60 min *(A100-80GB / PRO 6000)* |
+| **400B–670B+ Frontier** *(e.g. DeepSeek-V3/R1/V4)* | **Out of single-GPU scope** | 512+ GB | 1+ TB | Requires multi-GPU / multi-node sharding *(not yet supported)* |
+
+**Key practical limitations to keep in mind:**
+- **NVIDIA CUDA only for quantization (`sm_80`–`sm_120`, Ampere through Blackwell):** The quantizer compiles custom NVRTC CUDA kernels. *Running* the resulting stock GGUFs has no vendor lock-in — they run anywhere `llama.cpp` runs (CPU, Apple Metal, ROCm, Vulkan, CUDA).
+- **Per-architecture adapters required:** Because FiskQ runs exact forward/backward passes matched 1-to-1 against `llama.cpp` (Gated DeltaNet, Mamba-2, PLE, Wide-Residual, etc.), adding a new model family requires writing a small adapter under `models/` rather than a blind generic converter.
+- **Slower than `llama-quantize`:** Running full-Hessian CD-VP + GPTAQ + end-to-end KL recovery takes minutes to an hour per tier rather than 30 seconds — trading one-time offline compute for permanent inference quality.
+- **No magic below the bit-width cliff:** Every architecture has a physical entropy floor (compact dense / small MoE models typically degrade sharply below ~3.5 bpw, while large sparse MoEs hold up down to ~2.5–3.0 bpw). FiskQ's `--max-kl` / `--stop-on-cliff` gate automatically stops sweeps rather than shipping degraded quants.
+- **Extreme-low-bit (`< 3 bpw`) domain sensitivity & lossless vision:** At `< 3 bpw`, highly specialized outputs (e.g. exact coordinates or niche syntax) can degrade faster than general text if absent from calibration. Multimodal vision towers (`mmproj`) are intentionally kept lossless BF16/F16 rather than quantized.
+
+---
+
 ## Repository Layout & Quick Start
 
 ```text
 ├── code/                  # Shared FiskQ V11+ core engine, NVRTC CUDA kernels, tests & CLI
-│   ├── fiskq/             # v11_upgrades.py, hf_factory.py, engine/ (SM120/SM80 NVRTC + grouped_moe)
-│   ├── tests/             # verify_parity.py (8-check CI gate) & test_v11_upgrades.py (8 bit-exact tests)
+│   ├── fiskq/             # v11_upgrades.py, hf_factory.py, engine/ (SM120/SM80 NVRTC + NVFP4 + grouped_moe)
+│   ├── tests/             # verify_parity.py (8-check CI gate) & test_v11_upgrades.py (11 bit-exact tests)
 │   └── quantize.py        # Reference single-GPU Qwen4 pipeline
 ├── models/                # Per-architecture adapters, turnkey Colab sweeps & model READMEs
 │   ├── qwen4-35b-a3b/
+│   ├── qwen35-dense/      # Qwen3.5 dense + vision (incl. Dust-9B & native Blackwell NVFP4)
 │   ├── muse-glimmer-1.5-30b/
 │   ├── nemotron-cascade-3-30b-a3b/
 │   ├── nemochonk-nano-95b-a7b/
