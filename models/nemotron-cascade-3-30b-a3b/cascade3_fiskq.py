@@ -1232,7 +1232,7 @@ def run_stage2(
                 continue
             sub = tname[len(pfx):]
             fmt = id_to_fmt.get(e.qtype)
-            if sub in ("attn_norm.weight", "ssm_norm.weight"):
+            if sub == "attn_norm.weight":
                 p = nn.Parameter(gpu_f32[tname].clone())
                 lm["norms"][sub] = p
                 norm_params.append(p)

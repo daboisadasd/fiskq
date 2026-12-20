@@ -264,6 +264,15 @@ def main():
             ev_s1 = ev_s2 = winner_ev
             winner_stage = "REUSED"
         else:
+            if args.rebuild_existing:
+                for stale in (
+                    out_dir / f"Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-{t}-S1.gguf",
+                    out_dir / f"Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-{t}-S1.gguf.partial",
+                    out_dir / f"Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-{t}-S2.gguf",
+                    final_local,
+                ):
+                    if stale.exists():
+                        stale.unlink()
             s1_gguf = c3.run_stage1_tier(t, alloc_paths[t], bf16_gguf, cache_dir, out_dir)
             gc.collect(); torch.cuda.empty_cache()
             ev_s1 = c3.evaluate_gguf_kl(s1_gguf, cache_dir)
