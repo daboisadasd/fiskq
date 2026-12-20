@@ -726,10 +726,13 @@ def proximal_code_flips_qk32(
     max_flips_per_block: int = 1,
     mu_scale: float = 3.0,
     min_rel_gain: float = 1e-2,
+    max_frac: float | None = 0.0005,
 ) -> tuple[torch.Tensor, int]:
     """
     2-fold consensus proximal gradient discrete code flips (`q -> q +- 1`) for QK=32 formats
     (`IQ4_NL`, `Q5_0`, `Q8_0`). Never modifies `d` scales!
+    `max_frac` caps total simultaneous flips per tensor to top-gain candidates (default 0.05%)
+    to prevent second-order drift on 8x-denser QK=32 blocks.
     """
     if fmt == "IQ4_NL":
         q, step = extract_iq4nl_codes_and_steps(raw_u8, s_d)
@@ -783,6 +786,16 @@ def proximal_code_flips_qk32(
     if n_flips == 0:
         return raw_u8, 0
 
+    if max_frac is not None and max_frac > 0.0:
+        max_total = max(1, int(q.numel() * float(max_frac)))
+        if n_flips > max_total:
+            flat_v = top_v.masked_fill(~valid_top, -float("inf")).reshape(-1)
+            _, keep_flat = torch.topk(flat_v, k=max_total, sorted=False)
+            keep_mask = torch.zeros_like(flat_v, dtype=torch.bool)
+            keep_mask.scatter_(0, keep_flat, True)
+            valid_top = keep_mask.view_as(valid_top)
+            n_flips = max_total
+
     q_new = q.clone()
     picked = torch.where(valid_top, q_cand.gather(-1, top_idx), q_new.gather(-1, top_idx))
     q_new.scatter_(-1, top_idx, picked)
@@ -801,6 +814,7 @@ def proximal_code_flips_any(
     max_flips_per_block: int = 1,
     mu_scale: float = 3.0,
     min_rel_gain: float = 1e-2,
+    max_frac: float | None = 0.0005,
 ) -> tuple[torch.Tensor, int]:
     """
     Unified 2-fold consensus discrete code flip dispatcher across compressed GGML formats:
@@ -812,7 +826,7 @@ def proximal_code_flips_any(
         return proximal_code_flips_qk32(
             fmt, raw_u8, ga, gb, s_d=s_d,
             max_flips_per_block=max(1, min(max_flips_per_block, 1)),
-            mu_scale=mu_scale, min_rel_gain=min_rel_gain,
+            mu_scale=mu_scale, min_rel_gain=min_rel_gain, max_frac=max_frac,
         )
     import qwen4_v9_codes as v9c
     if fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_XS"):

@@ -46,6 +46,8 @@ def grouped_moe_ffn(
     *,
     w_gate: torch.Tensor | None = None,# [E, I, D_in] for SwiGLU (None for 2-matrix MoE)
     s_exp: torch.Tensor | None = None, # [E] optional Stage 2 per-expert output scale
+    s_up_row: torch.Tensor | None = None,  # [E, I] optional Stage 2 per-expert per-row up scale
+    s_dn_row: torch.Tensor | None = None,  # [E, D_out] optional Stage 2 per-expert per-row down scale
     act: str = "relu2",                # "relu2" | "softcap_relu2" | "swiglu"
     relu_clamp: float = 16.0,
     force_fallback: bool = False,
@@ -66,6 +68,8 @@ def grouped_moe_ffn(
     w_s = flat_wt[order]
 
     s_exp_c = s_exp.clamp(0.5, 2.0).float() if s_exp is not None else None
+    s_up_c = s_up_row.clamp(0.5, 2.0).float() if s_up_row is not None else None
+    s_dn_c = s_dn_row.clamp(0.5, 2.0).float() if s_dn_row is not None else None
 
     if not force_fallback and _can_use_grouped_mm(x_flat, w_up) and _can_use_grouped_mm(x_flat, w_down):
         try:
@@ -76,12 +80,18 @@ def grouped_moe_ffn(
                 assert w_gate is not None, "w_gate is required for act='swiglu'"
                 g = torch._grouped_mm(x_perm, w_gate.transpose(-1, -2), offs=offs)
                 u = torch._grouped_mm(x_perm, w_up.transpose(-1, -2), offs=offs)
+                if s_up_c is not None:
+                    u = (u.float() * s_up_c.index_select(0, e_s)).to(u.dtype)
                 h = F.silu(g) * u
             else:
                 u = torch._grouped_mm(x_perm, w_up.transpose(-1, -2), offs=offs)
+                if s_up_c is not None:
+                    u = (u.float() * s_up_c.index_select(0, e_s)).to(u.dtype)
                 h = _apply_act_2mat(u, act, relu_clamp)
 
             y_perm = torch._grouped_mm(h, w_down.transpose(-1, -2), offs=offs).float()
+            if s_dn_c is not None:
+                y_perm = y_perm * s_dn_c.index_select(0, e_s)
             if s_exp_c is not None:
                 y_perm = y_perm * s_exp_c.index_select(0, e_s).unsqueeze(-1)
 
@@ -108,10 +118,18 @@ def grouped_moe_ffn(
         xe = x_flat.index_select(0, tids)
         if act == "swiglu":
             assert gt_list is not None
-            h = F.silu(F.linear(xe, gt_list[eid])) * F.linear(xe, up_list[eid])
+            ue = F.linear(xe, up_list[eid])
+            if s_up_c is not None:
+                ue = (ue.float() * s_up_c[eid]).to(ue.dtype)
+            h = F.silu(F.linear(xe, gt_list[eid])) * ue
         else:
-            h = _apply_act_2mat(F.linear(xe, up_list[eid]), act, relu_clamp)
+            ue = F.linear(xe, up_list[eid])
+            if s_up_c is not None:
+                ue = (ue.float() * s_up_c[eid]).to(ue.dtype)
+            h = _apply_act_2mat(ue, act, relu_clamp)
         ye = F.linear(h, dn_list[eid]).float()
+        if s_dn_c is not None:
+            ye = ye * s_dn_c[eid]
         if s_exp_c is not None:
             ye = ye * s_exp_c[eid]
         acc.index_add_(0, tids, ye * wts.unsqueeze(-1))

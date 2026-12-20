@@ -145,6 +145,50 @@ def main():
     assert abs(p_a.sum().item() - 1.0) < 1e-6 and 1.0 <= ess_a <= 4.0
     print(f"[PASS 7] SwiGLU & ReLU^2 equalization (0-ULP invariant), Hybrid RKL ({l_hyb.item():.4f}), & MoE affinity EB OK!")
 
+    # 8. Grouped-MoE Per-Row Stage 2 Expert Scales (s_up_row, s_dn_row) <-> fold_scales_qk32 Exact Equivalence + max_frac Cap!
+    from fiskq.engine.grouped_moe import grouped_moe_ffn
+    import qk32_engine as q32
+    E_t, I_t, D_t, N_t, K_t = 4, 64, 64, 16, 2
+    x_m = torch.randn(N_t, D_t, device=dev, dtype=torch.bfloat16)
+    top_i = torch.randint(0, E_t, (N_t, K_t), device=dev)
+    top_w = torch.softmax(torch.randn(N_t, K_t, device=dev), dim=-1)
+    wu_f = torch.randn(E_t, I_t, D_t, device=dev) * 0.1
+    wd_f = torch.randn(E_t, D_t, I_t, device=dev) * 0.1
+    raw_u = torch.stack([q32.quantize_imatrix_qk32("IQ4_NL", wu_f[e], torch.ones(D_t, device=dev), n_iter=2)[0] for e in range(E_t)], dim=0)
+    raw_d = torch.stack([q32.quantize_imatrix_qk32("IQ4_NL", wd_f[e], torch.ones(I_t, device=dev), n_iter=2)[0] for e in range(E_t)], dim=0)
+    wu_q = q32.unpack_qk32("IQ4_NL", raw_u, (E_t, I_t, D_t), torch.bfloat16)
+    wd_q = q32.unpack_qk32("IQ4_NL", raw_d, (E_t, D_t, I_t), torch.bfloat16)
+    s_u = torch.nn.Parameter(0.85 + 0.30 * torch.rand(E_t, I_t, device=dev))
+    s_d = torch.nn.Parameter(0.85 + 0.30 * torch.rand(E_t, D_t, device=dev))
+    y_live = grouped_moe_ffn(x_m, top_i, top_w, wu_q, wd_q, s_up_row=s_u, s_dn_row=s_d, act="relu2")
+    y_live.float().pow(2).mean().backward()
+    assert s_u.grad is not None and s_d.grad is not None and torch.isfinite(s_u.grad).all() and torch.isfinite(s_d.grad).all()
+    with torch.no_grad():
+        y_fb = grouped_moe_ffn(x_m, top_i, top_w, wu_q, wd_q, s_up_row=s_u, s_dn_row=s_d, act="relu2", force_fallback=True)
+        sb_u = s_u.detach().cpu().unsqueeze(-1).expand(E_t, I_t, D_t // 32)
+        sb_d = s_d.detach().cpu().unsqueeze(-1).expand(E_t, D_t, I_t // 32)
+        raw_u_fold = q32.fold_scales_qk32(raw_u.cpu(), "IQ4_NL", sb_u).to(dev)
+        raw_d_fold = q32.fold_scales_qk32(raw_d.cpu(), "IQ4_NL", sb_d).to(dev)
+        wu_fold = q32.unpack_qk32("IQ4_NL", raw_u_fold, (E_t, I_t, D_t), torch.bfloat16)
+        wd_fold = q32.unpack_qk32("IQ4_NL", raw_d_fold, (E_t, D_t, I_t), torch.bfloat16)
+        y_fold = grouped_moe_ffn(x_m, top_i, top_w, wu_fold, wd_fold, act="relu2")
+        # Also verify exact FP32 fold equivalence (rules out any (E, R, C//32) layout bug!)
+        wu_f32 = q32.unpack_qk32("IQ4_NL", raw_u, (E_t, I_t, D_t), torch.float32)
+        wd_f32 = q32.unpack_qk32("IQ4_NL", raw_d, (E_t, D_t, I_t), torch.float32)
+        y_live_f32 = grouped_moe_ffn(x_m.float(), top_i, top_w, wu_f32, wd_f32, s_up_row=s_u, s_dn_row=s_d, act="relu2", force_fallback=True)
+        y_fold_f32 = grouped_moe_ffn(x_m.float(), top_i, top_w, q32.unpack_qk32("IQ4_NL", raw_u_fold, (E_t, I_t, D_t), torch.float32), q32.unpack_qk32("IQ4_NL", raw_d_fold, (E_t, D_t, I_t), torch.float32), act="relu2", force_fallback=True)
+        diff_fb = (y_live.detach().float() - y_fb.float()).abs().max().item()
+        rel_fold_f32 = ((y_live_f32 - y_fold_f32).norm() / y_live_f32.norm().clamp_min(1e-6)).item()
+        rel_fold_bf16 = ((y_live.detach().float() - y_fold.float()).norm() / y_live.detach().float().norm().clamp_min(1e-6)).item()
+        assert diff_fb < 5e-3 and rel_fold_f32 < 2e-3 and rel_fold_bf16 < 1.5e-2, f"MoE per-row scale fold mismatch: fb={diff_fb}, f32={rel_fold_f32}, bf16={rel_fold_bf16}"
+        # Verify max_frac strictly caps QK=32 flips
+        W_cap = torch.randn(64, 256, device=dev) * 0.2
+        W_cap_t = W_cap + torch.randn_like(W_cap) * 0.02
+        r_cap, wq_cap = q32.quantize_imatrix_qk32("IQ4_NL", W_cap, torch.ones(256, device=dev), n_iter=2)
+        _, nf_cap = v11.proximal_code_flips_qk32("IQ4_NL", r_cap, wq_cap.float() - W_cap_t, wq_cap.float() - W_cap_t, mu_scale=0.5, max_frac=0.001)
+        assert 0 < nf_cap <= max(1, int(W_cap.numel() * 0.001)), f"max_frac cap violated: {nf_cap}"
+    print(f"[PASS 8] Grouped-MoE per-row S2 fold equivalence (fb={diff_fb:.2e}, f32={rel_fold_f32:.2e}, bf16={rel_fold_bf16:.2e}) & QK=32 max_frac cap ({nf_cap}) OK!")
+
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 
 

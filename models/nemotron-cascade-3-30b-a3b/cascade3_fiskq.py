@@ -356,7 +356,14 @@ def run_attn_block(x_norm: torch.Tensor, w: dict[str, torch.Tensor], gg: Cascade
     return F.linear(attn.transpose(1, 2).reshape(B, T, nh * hd), w["attn_output.weight"])
 
 
-def run_moe_block(x_norm: torch.Tensor, w: dict[str, torch.Tensor], gg: Cascade3GGUF, s_exp: torch.Tensor | None = None) -> torch.Tensor:
+def run_moe_block(
+    x_norm: torch.Tensor,
+    w: dict[str, torch.Tensor],
+    gg: Cascade3GGUF,
+    s_exp: torch.Tensor | None = None,
+    s_up_row: torch.Tensor | None = None,
+    s_dn_row: torch.Tensor | None = None,
+) -> torch.Tensor:
     B, T, D = x_norm.shape
     N = B * T
     xf = x_norm.reshape(N, D)
@@ -379,7 +386,7 @@ def run_moe_block(x_norm: torch.Tensor, w: dict[str, torch.Tensor], gg: Cascade3
     routed = grouped_moe_ffn(
         xf, top_idx, top_w,
         w["ffn_up_exps.weight"], w["ffn_down_exps.weight"],
-        s_exp=s_exp, act="relu2",
+        s_exp=s_exp, s_up_row=s_up_row, s_dn_row=s_dn_row, act="relu2",
     )
     return (routed + sh).view(B, T, D)
 
@@ -466,7 +473,49 @@ def build_teacher_caches(bf16_gguf: Path, model_dir: Path, cache_dir: Path) -> N
     if val_p.exists() and tr_p.exists() and cal_p.exists():
         tr_chk = torch.load(tr_p, map_location="cpu", weights_only=False)
         if "tail16" in tr_chk.get("fineweb", {}) and "chat" in tr_chk and "longctx" in tr_chk:
-            print(f"[Cascade3 Teacher] Reusing existing V11+ caches (tail16 + chat + longctx) in {cache_dir}", flush=True)
+            if tr_chk["longctx"].get("lc_val_skip") == 3000:
+                print(f"[Cascade3 Teacher] Reusing existing V11+ caches (tail16 + chat + longctx@3000) in {cache_dir}", flush=True)
+                return
+            # Fast in-place patch: only re-run the 12 4K longctx sequences to align lc_val with v1 skip_docs=3000!
+            print(f"[Cascade3 Teacher] Fast-patching longctx cache to exact v1 skip_docs=3000 (~40s)...", flush=True)
+            t_lc = time.time()
+            tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+            lc_tr_it = iter(load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True))
+            lc_tr, seen_tr = _stream_chunks(lc_tr_it, tok, lambda r: r["text"], 4096, 4, skip_docs=2000)
+            assert seen_tr < 3000, f"lc_tr overlapped lc_val (seen_tr={seen_tr} >= 3000)"
+            lc_val_it = iter(load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True))
+            lc_val, _ = _stream_chunks(lc_val_it, tok, lambda r: r["text"], 4096, 8, skip_docs=3000)
+            dev = torch.device("cuda")
+            gg = Cascade3GGUF(bf16_gguf)
+            emb = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
+            h_lc = emb[torch.cat([lc_tr, lc_val], dim=0)].contiguous()
+            del emb
+            for il in range(gg.n_layers):
+                w = load_layer_weights(gg, il, dev)
+                for s0 in range(0, h_lc.shape[0], 2):
+                    s1_i = min(s0 + 2, h_lc.shape[0])
+                    h_lc[s0:s1_i].copy_(forward_layer(h_lc[s0:s1_i].to(dev), w, gg, il).cpu())
+                del w
+            out_norm = gg.load_tensor("output_norm.weight", dev, torch.float32)
+            out_w = gg.load_tensor("output.weight", dev, torch.bfloat16)
+            B_lc, T_lc, _ = h_lc.shape
+            ti_lc = torch.empty((B_lc, T_lc, 64), dtype=torch.int32)
+            tlp_lc = torch.empty((B_lc, T_lc, 64), dtype=torch.float32)
+            for b in range(B_lc):
+                hg = rms_norm(h_lc[b : b + 1].to(dev), out_norm, gg.rms_eps)[0]
+                for t0_i in range(0, T_lc, 512):
+                    t1_i = min(t0_i + 512, T_lc)
+                    lp = F.log_softmax(F.linear(hg[t0_i:t1_i], out_w).float(), dim=-1)
+                    v, idx = torch.topk(lp, 64, dim=-1)
+                    ti_lc[b, t0_i:t1_i] = idx.to(torch.int32).cpu()
+                    tlp_lc[b, t0_i:t1_i] = v.cpu()
+            gg.close()
+            val_chk = torch.load(val_p, map_location="cpu", weights_only=False)
+            val_chk["longctx"] = {"ids": lc_val, "top_idx": ti_lc[4:12], "top_lp": tlp_lc[4:12]}
+            tr_chk["longctx"] = {"ids": lc_tr, "top_idx": ti_lc[0:4], "top_lp": tlp_lc[0:4], "lc_val_skip": 3000}
+            torch.save(val_chk, val_p)
+            torch.save(tr_chk, tr_p)
+            print(f"[Cascade3 Teacher] Patched longctx@3000 in {time.time()-t_lc:.1f}s!", flush=True)
             return
         print(f"[Cascade3 Teacher] Upgrading existing caches in {cache_dir} with V11+ 16-bucket tail16 + reasoning chat...", flush=True)
 
@@ -494,9 +543,11 @@ def build_teacher_caches(bf16_gguf: Path, model_dir: Path, cache_dir: Path) -> N
     bos = tok.bos_token_id if tok.bos_token_id is not None else 1
     wt2_val = torch.tensor([[bos] + wt2_ids[i * 511 : (i + 1) * 511] for i in range(16)], dtype=torch.long)
 
-    lc_it = iter(load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True))
-    lc_tr, _ = _stream_chunks(lc_it, tok, lambda r: r["text"], 4096, 4, skip_docs=2500)
-    lc_val, _ = _stream_chunks(lc_it, tok, lambda r: r["text"], 4096, 8, skip_docs=500)
+    lc_tr_it = iter(load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True))
+    lc_tr, seen_tr = _stream_chunks(lc_tr_it, tok, lambda r: r["text"], 4096, 4, skip_docs=2000)
+    assert seen_tr < 3000, f"lc_tr overlapped lc_val (seen_tr={seen_tr} >= 3000)"
+    lc_val_it = iter(load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True))
+    lc_val, _ = _stream_chunks(lc_val_it, tok, lambda r: r["text"], 4096, 8, skip_docs=3000)
 
     chat_splits = v11.build_reasoning_chat_splits(tok, n_train=48, n_val=16, max_len=1024, boundary_weight=3.0)
 
@@ -566,7 +617,7 @@ def build_teacher_caches(bf16_gguf: Path, model_dir: Path, cache_dir: Path) -> N
     tr_dict = {
         "fineweb":   {"ids": fw_tr, "top_idx": ti_512[0:48],  "top_lp": tlp_512[0:48]},
         "code_math": {"ids": cm_tr, "top_idx": ti_512[48:80], "top_lp": tlp_512[48:80]},
-        "longctx":   {"ids": lc_tr, "top_idx": ti_lc[0:4],    "top_lp": tlp_lc[0:4]},
+        "longctx":   {"ids": lc_tr, "top_idx": ti_lc[0:4],    "top_lp": tlp_lc[0:4], "lc_val_skip": 3000},
     }
     if t16_512 is not None:
         tr_dict["fineweb"]["tail16"] = t16_512[0:48]
@@ -1171,7 +1222,11 @@ def run_stage2(
     layer_meta: list[dict] = []
     for il in range(gg.n_layers):
         pfx = f"blk.{il}."
-        lm = {"scales": {}, "norms": {}, "s_exp": None, "down_fmt": None}
+        lm = {
+            "scales": {}, "norms": {},
+            "s_up_row": None, "up_fmt": None,
+            "s_dn_row": None, "down_fmt": None,
+        }
         for tname, e in gg.tensors.items():
             if not tname.startswith(pfx):
                 continue
@@ -1181,9 +1236,16 @@ def run_stage2(
                 p = nn.Parameter(gpu_f32[tname].clone())
                 lm["norms"][sub] = p
                 norm_params.append(p)
+            elif sub == "ffn_up_exps.weight" and fmt and QK32_META[fmt]["has_fp16_d"]:
+                # Per-expert per-row canonical FP16 block scale [E, I] -> folds 1-to-1 into QK=32 d!
+                p = nn.Parameter(torch.ones((e.shape_pt[0], e.shape_pt[1]), device=dev, dtype=torch.float32))
+                lm["s_up_row"] = p
+                lm["up_fmt"] = fmt
+                exp_params.append(p)
             elif sub == "ffn_down_exps.weight" and fmt and QK32_META[fmt]["has_fp16_d"]:
-                p = nn.Parameter(torch.ones((e.shape_pt[0],), device=dev, dtype=torch.float32))
-                lm["s_exp"] = p
+                # Per-expert per-row canonical FP16 block scale [E, D] -> folds 1-to-1 into QK=32 d!
+                p = nn.Parameter(torch.ones((e.shape_pt[0], e.shape_pt[1]), device=dev, dtype=torch.float32))
+                lm["s_dn_row"] = p
                 lm["down_fmt"] = fmt
                 exp_params.append(p)
             elif sub in QUANT_NONEXP_SFX and fmt and QK32_META[fmt]["has_fp16_d"]:
@@ -1193,7 +1255,8 @@ def run_stage2(
         layer_meta.append(lm)
 
     n_sc = sum(p.numel() for p in scale_params)
-    print(f"[Cascade3 S2] Ready in {time.time()-t0:.1f}s | GPU-resident={len(gpu_raw)} | scales={n_sc/1e6:.2f}M | tail16={has_t16} | chat={chat_tr is not None} | VRAM={torch.cuda.memory_allocated()/1e9:.2f} GB", flush=True)
+    n_ex = sum(p.numel() for p in exp_params)
+    print(f"[Cascade3 S2] Ready in {time.time()-t0:.1f}s | GPU-resident={len(gpu_raw)} | nonexp_scales={n_sc/1e6:.2f}M | exp_row_scales={n_ex/1e6:.2f}M | tail16={has_t16} | chat={chat_tr is not None} | VRAM={torch.cuda.memory_allocated()/1e9:.2f} GB", flush=True)
 
     opt = torch.optim.AdamW(
         [
@@ -1238,7 +1301,7 @@ def run_stage2(
                 return x_in + run_mamba2_block(xn, w, gg)
             if lt == "*":
                 return x_in + run_attn_block(xn, w, gg, il)
-            return x_in + run_moe_block(xn, w, gg, s_exp=lm["s_exp"])
+            return x_in + run_moe_block(xn, w, gg, s_up_row=lm["s_up_row"], s_dn_row=lm["s_dn_row"])
         return fn
 
     layer_fns = [make_layer_fn(il) for il in range(gg.n_layers)]
@@ -1336,11 +1399,17 @@ def run_stage2(
             for sub, (p_s, fmt, sh) in lm["scales"].items():
                 sb = p_s.detach().clamp(0.5, 2.0).cpu().expand(*sh[:-1], sh[-1] // QK32)
                 gpu_raw[pfx + sub] = fold_scales_qk32(gpu_raw[pfx + sub].cpu(), fmt, sb).to(dev)
-            if lm["s_exp"] is not None:
+            if lm["s_up_row"] is not None:
+                tn = pfx + "ffn_up_exps.weight"
+                e = gg.tensors[tn]
+                n_exp, r_u, c_u = e.shape_pt
+                sb = lm["s_up_row"].detach().clamp(0.5, 2.0).cpu().unsqueeze(-1).expand(n_exp, r_u, c_u // QK32)
+                gpu_raw[tn] = fold_scales_qk32(gpu_raw[tn].cpu(), lm["up_fmt"], sb).to(dev)
+            if lm["s_dn_row"] is not None:
                 tn = pfx + "ffn_down_exps.weight"
                 e = gg.tensors[tn]
                 n_exp, r_d, c_d = e.shape_pt
-                sb = lm["s_exp"].detach().clamp(0.5, 2.0).cpu().view(n_exp, 1, 1).expand(n_exp, r_d, c_d // QK32)
+                sb = lm["s_dn_row"].detach().clamp(0.5, 2.0).cpu().unsqueeze(-1).expand(n_exp, r_d, c_d // QK32)
                 gpu_raw[tn] = fold_scales_qk32(gpu_raw[tn].cpu(), lm["down_fmt"], sb).to(dev)
 
     # V11+ Upgrade 4: Val-gated 2-Fold Consensus Discrete Integer Code Flips (q -> q +- 1) on QK=32!
@@ -1436,7 +1505,7 @@ def run_stage2(
             if ga is None or gb is None:
                 continue
             r_in = gpu_raw[tn].view(sh[0], sh[1] // QK32, QK32_META[fmt]["bytes"])
-            r_out, nf = v11.proximal_code_flips_any(fmt, r_in, ga, gb, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
+            r_out, nf = v11.proximal_code_flips_any(fmt, r_in, ga, gb, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.0002)
             if nf > 0:
                 gpu_raw[tn] = r_out.reshape_as(gpu_raw[tn])
                 tot_flips += nf
@@ -1474,7 +1543,10 @@ def run_stage2(
                 write_at(pfx + sub, pack_cont(gpu_f32[pfx + sub], gg.tensors[pfx + sub].qtype))
             for sub in lm["scales"]:
                 write_at(pfx + sub, gpu_raw[pfx + sub].cpu().numpy().tobytes())
-            if lm["s_exp"] is not None:
+            if lm["s_up_row"] is not None:
+                tn = pfx + "ffn_up_exps.weight"
+                write_at(tn, gpu_raw[tn].cpu().numpy().tobytes())
+            if lm["s_dn_row"] is not None:
                 tn = pfx + "ffn_down_exps.weight"
                 write_at(tn, gpu_raw[tn].cpu().numpy().tobytes())
 
