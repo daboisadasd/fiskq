@@ -718,8 +718,8 @@ def profile_and_allocate(gguf_path: Path, cache_dir: Path, alloc_dir: Path, n_pr
 
 def _sweeps_for(fmt: str) -> int:
     if fmt in ("IQ2_XXS", "IQ2_XS", "IQ2_S"): return 6
-    if fmt in ("IQ3_XXS", "IQ3_S", "Q2_K", "Q3_K"): return 4
-    return 2
+    if fmt in ("IQ3_XXS", "IQ3_S", "Q2_K", "Q3_K"): return 5
+    return 3
 
 
 def _reg_hessian(H: torch.Tensor, damp: float = 0.01) -> tuple[torch.Tensor, torch.Tensor]:
@@ -751,6 +751,7 @@ def run_stage1_tier(
 
     dev = torch.device("cuda")
     eng = q4f.SM120Qwen4FormatEngine(dev)
+    eng.correction_passes = 3
     gg = MuseGlimmerGGUF(gguf_path, eng=eng)
 
     replace_types = {k: q4f.FORMAT_META_QWEN4[f]["id"] for k, f in alloc.items()}
@@ -857,7 +858,7 @@ def run_stage1_tier(
             F_fp[s0:s1].copy_((xf_in + af).cpu())
             F_q[s0:s1].copy_((xq_in + aq).cpu())
 
-        # 3. FFN Gate + Up (Split-Half EB Hessian + Offline Lossless Channel Smoothing on ffn_norm!)
+        # 3. FFN Gate + Up (Split-Half EB + Offline Channel Smoothing on ffn_norm + Lossless SwiGLU up<->down Equalization!)
         acc_ff = v11.SplitHessianAccumulator(D, dev)
         for s0 in range(0, n_seq, bs):
             s1 = min(s0 + bs, n_seq)
@@ -872,12 +873,24 @@ def run_stage1_tier(
             writer.write_tensor(f"blk.{il}.ffn_norm.weight", v11.pack_unquantized_u8(fn_new, gg.tensors[f"blk.{il}.ffn_norm.weight"].qtype))
             acc_ff.apply_channel_scale(s_f)
         Hr_f, Hd_f, Heff_f, _ = acc_ff.finalize(gptaq_beta=0.25)
-        for sub in ("ffn_gate.weight", "ffn_up.weight"):
-            q_linear(sub, Hr_f, Hd_f, Heff_f)
+        q_linear("ffn_gate.weight", Hr_f, Hd_f, Heff_f)
+
+        # Gold Qwen4 lossless SwiGLU up<->down equalization (flattens 19,968-dim SwiGLU outliers before quantizing up & down!)
+        Di = w_fp["ffn_down.weight"].shape[1]  # 19968
+        sw_a2 = torch.zeros((Di,), device=dev, dtype=torch.float32)
+        for s0 in range(0, n_seq, bs):
+            s1 = min(s0 + bs, n_seq)
+            hq_s = rms_norm(F_q[s0:s1].to(dev), w_q["ffn_norm.weight"], gg.rms_eps)
+            sw_a = (F.silu(F.linear(hq_s, w_q["ffn_gate.weight"])) * F.linear(hq_s, w_fp["ffn_up.weight"])).reshape(-1, Di).float()
+            sw_a2.add_(sw_a.square().sum(dim=0))
+        _, wfu_eq, wfd_eq = v11.equalize_swiglu_up_down((sw_a2 / float(N_tok)).sqrt(), w_fp["ffn_up.weight"], w_fp["ffn_down.weight"])
+        w_fp["ffn_up.weight"] = wfu_eq
+        w_fp["ffn_down.weight"] = wfd_eq
+        del sw_a2
+        q_linear("ffn_up.weight", Hr_f, Hd_f, Heff_f)
         del acc_ff, Hr_f, Hd_f, Heff_f
 
         # 4. FFN Down (Split-Half EB + H37 exact post-SwiGLU activations!)
-        Di = w_fp["ffn_down.weight"].shape[1]  # 19968
         acc_dn = v11.SplitHessianAccumulator(Di, dev)
         for s0 in range(0, n_seq, bs):
             s1 = min(s0 + bs, n_seq)
@@ -906,22 +919,24 @@ def run_stage1_tier(
         if il % 4 == 0 or il == gg.n_layers - 1:
             print(f"  [Glimmer1.5 S1:{tier_name}] L{il:02d}/{gg.n_layers-1} in {time.time()-t_l:.1f}s (elapsed {(time.time()-t0)/60:.1f}m)", flush=True)
 
-    # Final LM head quantization with exact post-output_norm diagonal Hessian
+    # Final LM head quantization with full correlated D x D EB Hessian CD-VP + GPTAQ!
     out_norm = gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32)
-    Hd_lm = torch.zeros((gg.n_embd,), device=dev, dtype=torch.float32)
+    acc_lm = v11.SplitHessianAccumulator(gg.n_embd, dev)
     for s0 in range(0, n_seq, bs):
         s1 = min(s0 + bs, n_seq)
-        hq = rms_norm(X_q[s0:s1].to(dev), out_norm, gg.rms_eps).reshape(-1, gg.n_embd).float()
-        Hd_lm.add_(hq.pow(2).sum(dim=0))
-    Hd_lm = (Hd_lm / N_tok).clamp(min=1e-8)
-
+        hf_l = rms_norm(X_fp[s0:s1].to(dev), out_norm, gg.rms_eps).reshape(-1, gg.n_embd)
+        hq_l = rms_norm(X_q[s0:s1].to(dev), out_norm, gg.rms_eps).reshape(-1, gg.n_embd)
+        acc_lm.update(hq_l, hf_l, is_second_half=((s0 // bs) % 2 == 1))
+    Hr_lm, Hd_lm, Heff_lm, _ = acc_lm.finalize(gptaq_beta=0.25)
     lm_fp = gg.load_tensor("output.weight", device="cpu", dtype=torch.bfloat16)
     fmt_lm = alloc["output.weight"]
     lm_chunks = []
-    for r0 in range(0, lm_fp.shape[0], 8192):
-        r1 = min(r0 + 8192, lm_fp.shape[0])
-        rc, _ = eng.quantize_imatrix_fast(fmt_lm, lm_fp[r0:r1].to(dev, dtype=torch.float32), Hd_lm)
+    for r0 in range(0, lm_fp.shape[0], 16384):
+        r1 = min(r0 + 16384, lm_fp.shape[0])
+        W_c = lm_fp[r0:r1].to(dev, dtype=torch.float32)
+        rc, _ = eng.quantize_cd_vp(fmt_lm, W_c, Hr_lm, Hd_lm, sweeps=_sweeps_for(fmt_lm), HW_target=torch.matmul(W_c, Heff_lm))
         lm_chunks.append(rc.cpu())
+    del acc_lm, Hr_lm, Hd_lm, Heff_lm
     writer.write_tensor("output.weight", torch.cat(lm_chunks, dim=0))
     writer.close()
     os.replace(staging, out_gguf)
@@ -1024,6 +1039,7 @@ def run_stage2_tier(
     has_t16 = ("tail16" in tc["fineweb"]) and ("tail16" in tc["code_math"])
     tr_t16 = torch.cat([tc["fineweb"]["tail16"], tc["code_math"]["tail16"]], dim=0) if has_t16 else None
     chat_tr = tc.get("chat")
+    lc_tr = tc.get("longctx")
     del tc
 
     # On 80 GB A100/H100, 100% of compressed GGUF bytes (~10-16 GB) live directly in VRAM!
@@ -1139,7 +1155,7 @@ def run_stage2_tier(
             if gg.softcap and gg.softcap > 0.0:
                 logits = gg.softcap * torch.tanh(logits / gg.softcap)
             t16_c = t16_flat[c0:c1] if t16_flat is not None else None
-            ckl = v11.partitioned_kl_loss(logits, ti_flat[c0:c1], tlp_flat[c0:c1], tail16=t16_c, weights=wc)
+            ckl = v11.partitioned_kl_loss(logits, ti_flat[c0:c1], tlp_flat[c0:c1], tail16=t16_c, weights=wc, rkl_weight=0.15)
             frac = (wc.sum() / wt_tot) if wc is not None else (float(c1 - c0) / float(B0 * T0))
             mb_loss = mb_loss + ckl * frac
         return mb_loss
@@ -1153,7 +1169,10 @@ def run_stage2_tier(
         n_ord_ga = (grad_accum // 2) if chat_tr is not None else grad_accum
 
         for ga in range(grad_accum):
-            if ga < n_ord_ga:
+            if lc_tr is not None and (step % 5 == 0) and ga == 0:
+                li = (step // 5) % lc_tr["ids"].shape[0]
+                mb_loss = _compute_mb_loss(lc_tr["ids"][li : li + 1], lc_tr["top_idx"][li : li + 1], lc_tr["top_lp"][li : li + 1])
+            elif ga < n_ord_ga:
                 idx_b = perm[ga * micro_bs : (ga + 1) * micro_bs]
                 mb_loss = _compute_mb_loss(
                     tr_ids[idx_b], tr_ti[idx_b], tr_tlp[idx_b],
@@ -1345,6 +1364,7 @@ def evaluate_gguf_kl(gguf_path: Path, cache_dir: Path) -> dict[str, Any]:
     val_d = torch.load(cache_dir / "teacher_glimmer15_f07_val.pt", map_location="cpu", weights_only=False)
     dev = torch.device("cuda")
     eng = q4f.SM120Qwen4FormatEngine(dev)
+    eng.correction_passes = 3
     gg = MuseGlimmerGGUF(gguf_path, eng=eng)
     emb = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
 

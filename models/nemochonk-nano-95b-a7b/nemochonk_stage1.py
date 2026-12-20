@@ -77,6 +77,7 @@ def quantize_nemochonk_experts_slice_local(
     gptaq_beta: float = 0.25,
     tau_eb: float = 256.0,
     relu_clamp: float = 16.0,
+    sorted_prob_slice: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Exact V11 Hessian CD-VP + GPTAQ + H37 softcap-Squared-ReLU activation caching
@@ -104,16 +105,20 @@ def quantize_nemochonk_experts_slice_local(
             zq = zq_all.index_select(0, toks).to(dev, non_blocking=True)
             zf = zf_all.index_select(0, toks).to(dev, non_blocking=True)
             zqf = zq.float(); zff = zf.float()
-            H_e = torch.matmul(zqf.T, zqf) / n_e
-            H_efq = torch.matmul(zff.T, zqf) / n_e
-            w_eb = n_e / (n_e + tau_eb)
-            Hb = w_eb * H_e + (1.0 - w_eb) * H_sh_g
-            Hfqb = w_eb * H_efq + (1.0 - w_eb) * H_fq_g
+            if sorted_prob_slice is not None:
+                p_e, ess = v11.affinity_weights(sorted_prob_slice[p0:p1].to(dev), gamma=2)
+                H_e = torch.matmul((zqf * p_e[:, None]).T, zqf)
+                H_efq = torch.matmul((zff * p_e[:, None]).T, zqf)
+            else:
+                p_e, ess = None, float(n_e)
+                H_e = torch.matmul(zqf.T, zqf) / n_e
+                H_efq = torch.matmul(zff.T, zqf) / n_e
+            Hr_u, Hfqb = v11.moe_eb_blend(H_e, H_efq, H_sh_g, H_fq_g, ess, tau=tau_eb, damp=0.015)
+            Hd_u = Hr_u.diagonal().clamp_min(1e-12)
         else:
-            zq = None; zf = None
-            Hb = H_sh_g; Hfqb = H_fq_g
-
-        Hr_u, Hd_u = _reg_hessian(Hb, 0.015)
+            zq = None; zf = None; p_e = None
+            Hr_u, Hd_u = _reg_hessian(H_sh_g, 0.015)
+            Hfqb = H_fq_g
         Heff_u = (1.0 - gptaq_beta) * Hr_u + gptaq_beta * Hfqb
 
         Wu = W_up_slice[i].to(dev, dtype=torch.float32)
@@ -132,8 +137,13 @@ def quantize_nemochonk_experts_slice_local(
                 c1 = min(c0 + 2048, n_e)
                 aq = softcap_squared_relu(F.linear(zq[c0:c1], Wuq_bf), relu_clamp).float()
                 af = softcap_squared_relu(F.linear(zf[c0:c1], Wu_bf), relu_clamp).float()
-                H_d.addmm_(aq.T, aq, alpha=1.0 / n_e)
-                H_dfq.addmm_(af.T, aq, alpha=1.0 / n_e)
+                if p_e is not None:
+                    pw = p_e[c0:c1, None]
+                    H_d.addmm_((aq * pw).T, aq)
+                    H_dfq.addmm_((af * pw).T, aq)
+                else:
+                    H_d.addmm_(aq.T, aq, alpha=1.0 / n_e)
+                    H_dfq.addmm_(af.T, aq, alpha=1.0 / n_e)
             Hr_d, Hd_d = _reg_hessian(H_d, 0.02)
             Heff_d = (1.0 - gptaq_beta) * Hr_d + gptaq_beta * H_dfq
         else:
@@ -179,6 +189,7 @@ def run_nemochonk_stage1(
 
     dev = torch.device("cuda")
     eng = q4f.SM120Qwen4FormatEngine(dev)
+    eng.correction_passes = 3
     gg = NemoChonkGGUF(gguf_path, format_engine=eng)
 
     # Resume state if checkpoint exists!
@@ -465,10 +476,12 @@ def run_nemochonk_stage1(
                     top_w_all[t0_i:t1_i].copy_(tw.cpu())
 
                 flat_e = top_idx_all.reshape(-1)
+                flat_w = top_w_all.reshape(-1)
                 flat_t = torch.arange(N_tok, dtype=torch.int32).unsqueeze(1).expand(N_tok, gg.n_expert_used).reshape(-1)
                 order = torch.argsort(flat_e)
                 e_sorted = flat_e[order]
                 t_sorted = flat_t[order].long()
+                p_sorted = flat_w[order]
                 counts = torch.bincount(e_sorted, minlength=gg.n_expert).tolist()
                 offsets = [0]
                 for c in counts:
@@ -480,7 +493,7 @@ def run_nemochonk_stage1(
                 W_dn_cpu = w_fp["ffn_down_exps.weight"]
                 torch.cuda.empty_cache()
 
-                # 3d. Quantize all routed experts on local GPU
+                # 3d. Quantize all routed experts on local GPU (Gold Qwen4 gamma=2 router weights + EB blend!)
                 t_exp = time.time()
                 raw_up_all, raw_dn_all, Wuq_all, Wdq_all = quantize_nemochonk_experts_slice_local(
                     eng,
@@ -488,6 +501,7 @@ def run_nemochonk_stage1(
                     zq_all, zf_all, H_lat, H_lat_fq,
                     t_sorted, offsets,
                     fmt_eu, fmt_ed, gptaq_beta=gptaq_beta, relu_clamp=gg.relu_clamp,
+                    sorted_prob_slice=p_sorted,
                 )
 
                 blk_raw[f"blk.{il}.ffn_up_exps.weight"] = raw_up_all
@@ -577,21 +591,25 @@ def run_nemochonk_stage1(
         torch.cuda.empty_cache()
         print(f"  [NemoChonk S1:{tier_name}] Block {il:02d}/{gg.n_trunk-1} ({'GDP' if is_gdp else 'DSA'}{'+MoE' if has_moe else ('+Dense' if has_ffn else '')}) in {time.time()-t_l:.1f}s | elapsed={(time.time()-t_all)/60:.1f}m", flush=True)
 
-    # Quantize output.weight with final post-norm imatrix Hessian
+    # Quantize output.weight with full correlated D x D EB Hessian CD-VP + GPTAQ!
     hc_head = gg.load_tensor("hc_head_read.weight", device=dev, dtype=torch.float32)
     out_norm = gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32)
-    Hd_lm = torch.zeros(D, device=dev, dtype=torch.float32)
+    acc_lm = v11.SplitHessianAccumulator(D, dev)
     for s0 in range(0, n_seq, bs):
         s1 = min(s0 + bs, n_seq)
-        hq = wide_read(S_q[s0:s1].to(dev), hc_head, out_norm, gg.rms_eps).reshape(-1, D).float()
-        Hd_lm.add_(hq.pow(2).sum(dim=0), alpha=1.0 / N_tok)
+        hf_l = wide_read(S_fp[s0:s1].to(dev), hc_head, out_norm, gg.rms_eps).reshape(-1, D)
+        hq_l = wide_read(S_q[s0:s1].to(dev), hc_head, out_norm, gg.rms_eps).reshape(-1, D)
+        acc_lm.update(hq_l, hf_l, is_second_half=((s0 // bs) % 2 == 1))
+    Hr_lm, Hd_lm, Heff_lm, _ = acc_lm.finalize(gptaq_beta=gptaq_beta)
     out_w_cpu = gg.load_tensor("output.weight", device="cpu", dtype=torch.bfloat16)
     fmt_lm = alloc["output.weight"]
     lm_chunks = []
-    for r0 in range(0, out_w_cpu.shape[0], 8192):
-        r1 = min(r0 + 8192, out_w_cpu.shape[0])
-        rc, _ = eng.quantize_imatrix_fast(fmt_lm, out_w_cpu[r0:r1].to(dev, dtype=torch.float32), Hd_lm)
+    for r0 in range(0, out_w_cpu.shape[0], 16384):
+        r1 = min(r0 + 16384, out_w_cpu.shape[0])
+        W_c = out_w_cpu[r0:r1].to(dev, dtype=torch.float32)
+        rc, _ = eng.quantize_cd_vp(fmt_lm, W_c, Hr_lm, Hd_lm, sweeps=_sweeps_for(fmt_lm), HW_target=torch.matmul(W_c, Heff_lm))
         lm_chunks.append(rc.cpu())
+    del acc_lm, Hr_lm, Hd_lm, Heff_lm
     raw_lm = torch.cat(lm_chunks, dim=0)
     del lm_chunks, out_w_cpu, S_fp, S_q
 

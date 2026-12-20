@@ -224,6 +224,8 @@ def main():
         return
 
     bf16_gguf = ensure_bf16_gguf(hf_dir, prep_dir, cleanup_prev=args.cleanup_prev)
+    if str(LLAMA_DIR / "gguf-py") not in sys.path and (LLAMA_DIR / "gguf-py").exists():
+        sys.path.insert(0, str(LLAMA_DIR / "gguf-py"))
 
     import cascade3_fiskq as c3
 

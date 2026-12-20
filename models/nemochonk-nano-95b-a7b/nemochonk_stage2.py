@@ -529,7 +529,7 @@ def run_nemochonk_stage2(
                     continue
                 logits = F.linear(h_flat[c0:c1], lm_w)
                 t16_c = t16_f[c0:c1] if t16_f is not None else None
-                ckl = v11.partitioned_kl_loss(logits, ti_f[c0:c1], tlp_f[c0:c1], tail16=t16_c, weights=wc)
+                ckl = v11.partitioned_kl_loss(logits, ti_f[c0:c1], tlp_f[c0:c1], tail16=t16_c, weights=wc, rkl_weight=0.15)
                 mb_loss = mb_loss + ckl * (wc.sum() / wt_sum)
 
             (mb_loss / grad_accum).backward()

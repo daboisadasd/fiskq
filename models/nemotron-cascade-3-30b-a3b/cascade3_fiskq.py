@@ -495,7 +495,8 @@ def build_teacher_caches(bf16_gguf: Path, model_dir: Path, cache_dir: Path) -> N
     wt2_val = torch.tensor([[bos] + wt2_ids[i * 511 : (i + 1) * 511] for i in range(16)], dtype=torch.long)
 
     lc_it = iter(load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True))
-    lc_val, _ = _stream_chunks(lc_it, tok, lambda r: r["text"], 4096, 8, skip_docs=3000)
+    lc_tr, lc_it = _stream_chunks(lc_it, tok, lambda r: r["text"], 4096, 4, skip_docs=2500)
+    lc_val, _ = _stream_chunks(lc_it, tok, lambda r: r["text"], 4096, 8, skip_docs=500)
 
     chat_splits = v11.build_reasoning_chat_splits(tok, n_train=48, n_val=16, max_len=1024, boundary_weight=3.0)
 
@@ -508,7 +509,7 @@ def build_teacher_caches(bf16_gguf: Path, model_dir: Path, cache_dir: Path) -> N
 
     all_512 = torch.cat([fw_tr, cm_tr, fw_val, wt2_val, cm_val], dim=0)  # [128, 512]
     h_512 = emb[all_512].contiguous()
-    h_lc = emb[lc_val].contiguous()
+    h_lc = emb[torch.cat([lc_tr, lc_val], dim=0)].contiguous()  # [12, 4096]
     h_ctr = emb[chat_splits["train"]["ids"]].contiguous() if chat_splits else None
     h_cva = emb[chat_splits["val"]["ids"]].contiguous() if chat_splits else None
     del emb
@@ -560,11 +561,12 @@ def build_teacher_caches(bf16_gguf: Path, model_dir: Path, cache_dir: Path) -> N
         "fineweb":   {"ids": fw_val,  "top_idx": ti_512[80:96],  "top_lp": tlp_512[80:96]},
         "wikitext2": {"ids": wt2_val, "top_idx": ti_512[96:112], "top_lp": tlp_512[96:112]},
         "code_math": {"ids": cm_val,  "top_idx": ti_512[112:128],"top_lp": tlp_512[112:128]},
-        "longctx":   {"ids": lc_val,  "top_idx": ti_lc,          "top_lp": tlp_lc},
+        "longctx":   {"ids": lc_val,  "top_idx": ti_lc[4:12],    "top_lp": tlp_lc[4:12]},
     }
     tr_dict = {
         "fineweb":   {"ids": fw_tr, "top_idx": ti_512[0:48],  "top_lp": tlp_512[0:48]},
         "code_math": {"ids": cm_tr, "top_idx": ti_512[48:80], "top_lp": tlp_512[48:80]},
+        "longctx":   {"ids": lc_tr, "top_idx": ti_lc[0:4],    "top_lp": tlp_lc[0:4]},
     }
     if t16_512 is not None:
         tr_dict["fineweb"]["tail16"] = t16_512[0:48]
@@ -962,20 +964,15 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
             writer.write_tensor(gn_o, raw_o); w_q["attn_output.weight"] = wq_o
 
         elif lt == "E":
-            # 1. Shared expert up + down (with Split-Half EB + exact H37 ReLU^2 activation Hessian)
-            gn_su = f"blk.{il}.ffn_up_shexp.weight"
-            raw_su, wq_su = quantize_hessian_cdvp_qk32(alloc[gn_su], w_fp["ffn_up_shexp.weight"], H_in_r, H_fq, gptaq_beta=0.25)
-            writer.write_tensor(gn_su, raw_su); w_q["ffn_up_shexp.weight"] = wq_su
-
+            # 1. Shared expert up + down: exact lossless ReLU^2 up<->down equalization + Split-Half EB!
             sh_inter = w_fp["ffn_up_shexp.weight"].shape[0]
-            acc_sd = v11.SplitHessianAccumulator(sh_inter, dev)
-
-            # Simultaneously route tokens for all 128 routed experts!
             gate_w = w_fp["ffn_gate_inp.weight"].float()
             ep_b = w_fp["exp_probs_b.bias"].float()
             all_xn_q = torch.empty((N_tok, D), dtype=torch.bfloat16)
             all_xn_f = torch.empty((N_tok, D), dtype=torch.bfloat16)
             tok_e_list = []
+            tok_p_list = []
+            sh_a2 = torch.zeros((sh_inter,), device=dev, dtype=torch.float32)
             for s0 in range(0, n_seq, bs):
                 s1 = min(s0 + bs, n_seq)
                 p0, p1 = s0 * seq_len, s1 * seq_len
@@ -983,19 +980,39 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
                 xq = rms_norm(X_q[s0:s1].to(dev), an, gg.rms_eps).reshape(-1, D)
                 all_xn_f[p0:p1].copy_(xf.cpu())
                 all_xn_q[p0:p1].copy_(xq.cpu())
-                af = F.relu(F.linear(xf, w_fp["ffn_up_shexp.weight"])).pow(2)
-                aq = F.relu(F.linear(xq, w_q["ffn_up_shexp.weight"])).pow(2)
+                sh_a2.add_(F.relu(F.linear(xq, w_fp["ffn_up_shexp.weight"])).pow(2).float().square().sum(dim=0))
+                raw_sig = torch.sigmoid(F.linear(xq.float(), gate_w))
+                ti_b = torch.topk(raw_sig + ep_b, k=gg.n_expert_used, dim=-1).indices
+                tp_b = raw_sig.gather(1, ti_b)
+                tp_b = tp_b / tp_b.sum(dim=-1, keepdim=True).clamp(min=1e-20)
+                tok_e_list.append(ti_b.cpu())
+                tok_p_list.append(tp_b.cpu())
+
+            _, wsu_eq, wsd_eq = v11.equalize_relu2_up_down(
+                (sh_a2 / float(N_tok)).sqrt(), w_fp["ffn_up_shexp.weight"], w_fp["ffn_down_shexp.weight"]
+            )
+            w_fp["ffn_up_shexp.weight"] = wsu_eq
+            w_fp["ffn_down_shexp.weight"] = wsd_eq
+            gn_su = f"blk.{il}.ffn_up_shexp.weight"
+            raw_su, wq_su = quantize_hessian_cdvp_qk32(alloc[gn_su], wsu_eq, H_in_r, H_fq, gptaq_beta=0.25)
+            writer.write_tensor(gn_su, raw_su); w_q["ffn_up_shexp.weight"] = wq_su
+
+            acc_sd = v11.SplitHessianAccumulator(sh_inter, dev)
+            for s0 in range(0, n_seq, bs):
+                s1 = min(s0 + bs, n_seq)
+                p0, p1 = s0 * seq_len, s1 * seq_len
+                af = F.relu(F.linear(all_xn_f[p0:p1].to(dev), wsu_eq)).pow(2)
+                aq = F.relu(F.linear(all_xn_q[p0:p1].to(dev), wq_su)).pow(2)
                 acc_sd.update(aq, af, is_second_half=((s0 // bs) % 2 == 1))
-                sel = torch.sigmoid(F.linear(xq.float(), gate_w)) + ep_b
-                tok_e_list.append(torch.topk(sel, k=gg.n_expert_used, dim=-1).indices.cpu())
 
             H_sd_r, _, H_sd_fq, _ = acc_sd.finalize(gptaq_beta=1.0)
             gn_sd = f"blk.{il}.ffn_down_shexp.weight"
-            raw_sd, wq_sd = quantize_hessian_cdvp_qk32(alloc[gn_sd], w_fp["ffn_down_shexp.weight"], H_sd_r, H_sd_fq, gptaq_beta=0.25)
+            raw_sd, wq_sd = quantize_hessian_cdvp_qk32(alloc[gn_sd], wsd_eq, H_sd_r, H_sd_fq, gptaq_beta=0.25)
             writer.write_tensor(gn_sd, raw_sd); w_q["ffn_down_shexp.weight"] = wq_sd
 
-            # 2. Routed experts: Empirical-Bayes shrunk per-expert Hessian + exact H37 ReLU^2 down Hessian!
+            # 2. Routed experts: Router-weighted (gamma=2) EB Hessian + lossless ReLU^2 up<->down equalization!
             top_e = torch.cat(tok_e_list, dim=0)  # [N_tok, 6]
+            top_p = torch.cat(tok_p_list, dim=0)  # [N_tok, 6]
             n_exp = gg.n_experts
             inter = w_fp["ffn_up_exps.weight"].shape[1]
             fmt_u = alloc[f"blk.{il}.ffn_up_exps.weight"]
@@ -1006,10 +1023,12 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
             Wd_q_all = torch.empty((n_exp, D, inter), device=dev, dtype=torch.bfloat16)
 
             flat_e = top_e.reshape(-1)
+            flat_p = top_p.reshape(-1)
             flat_t = torch.arange(N_tok).unsqueeze(1).expand(N_tok, gg.n_expert_used).reshape(-1)
             order = torch.argsort(flat_e)
             e_sorted = flat_e[order]
             t_sorted = flat_t[order]
+            p_sorted = flat_p[order]
             counts = torch.bincount(e_sorted, minlength=n_exp).tolist()
             pos = 0
             tau_eb = 256.0
@@ -1018,31 +1037,36 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
                 wd = w_fp["ffn_down_exps.weight"][eid]
                 if cnt >= 8:
                     tids = t_sorted[pos : pos + cnt]
+                    p_e, ess = v11.affinity_weights(p_sorted[pos : pos + cnt].to(dev), gamma=2)
                     xq_e = all_xn_q.index_select(0, tids).to(dev)
                     xf_e = all_xn_f.index_select(0, tids).to(dev)
                     xqf, xff = xq_e.float(), xf_e.float()
-                    He = torch.matmul(xqf.T, xqf) / cnt
-                    Hfq_e = torch.matmul(xff.T, xqf) / cnt
-                    alpha = cnt / (cnt + tau_eb)
-                    Hu = _reg_h(alpha * He + (1.0 - alpha) * H_in)
-                    Hufq = alpha * Hfq_e + (1.0 - alpha) * H_fq
+                    xw = xqf * p_e[:, None]
+                    He = torch.matmul(xw.T, xqf)
+                    Hfq_e = torch.matmul((xff * p_e[:, None]).T, xqf)
+                    Hu, Hufq = v11.moe_eb_blend(He, Hfq_e, H_in, H_fq, ess, tau=tau_eb, damp=0.01)
+                    # Exact lossless unclamped ReLU^2 up<->down channel equalization!
+                    a_raw = F.relu(F.linear(xq_e, wu)).pow(2).float()
+                    a_rms = (a_raw.square().T @ p_e).sqrt()
+                    _, wu_eq, wd_eq = v11.equalize_relu2_up_down(a_rms, wu, wd)
                 else:
-                    xq_e = xf_e = None
+                    xq_e = xf_e = p_e = None
                     Hu, Hufq = H_in_r, H_fq
+                    wu_eq, wd_eq = wu, wd
                 pos += cnt
 
-                ru, wuq = quantize_hessian_cdvp_qk32(fmt_u, wu, Hu, Hufq, gptaq_beta=0.25)
+                ru, wuq = quantize_hessian_cdvp_qk32(fmt_u, wu_eq, Hu, Hufq, gptaq_beta=0.25)
                 raw_u_all[eid].copy_(ru.cpu())
                 Wu_q_all[eid].copy_(wuq)
 
                 if xq_e is not None:
                     aq = F.relu(F.linear(xq_e, wuq)).pow(2).float()
-                    af = F.relu(F.linear(xf_e, wu)).pow(2).float()
-                    Hd = _reg_h(torch.matmul(aq.T, aq) / cnt)
-                    Hdfq = torch.matmul(af.T, aq) / cnt
-                    rd, wdq = quantize_hessian_cdvp_qk32(fmt_d, wd, Hd, Hdfq, gptaq_beta=0.25)
+                    af = F.relu(F.linear(xf_e, wu_eq)).pow(2).float()
+                    Hd = _reg_h(torch.matmul((aq * p_e[:, None]).T, aq))
+                    Hdfq = torch.matmul((af * p_e[:, None]).T, aq)
+                    rd, wdq = quantize_hessian_cdvp_qk32(fmt_d, wd_eq, Hd, Hdfq, gptaq_beta=0.25)
                 else:
-                    rd, wdq = quantize_imatrix_qk32(fmt_d, wd, torch.ones((inter,), device=dev), n_iter=3)
+                    rd, wdq = quantize_imatrix_qk32(fmt_d, wd_eq, torch.ones((inter,), device=dev), n_iter=3)
                 raw_d_all[eid].copy_(rd.cpu())
                 Wd_q_all[eid].copy_(wdq)
 
@@ -1062,20 +1086,23 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
         if il % 4 == 0 or il == gg.n_layers - 1:
             print(f"  [Cascade3 S1:{tier_name}] L{il:02d}/{gg.n_layers-1} ({lt}) in {time.time()-tl:.1f}s (elapsed {(time.time()-t0)/60:.1f}m)", flush=True)
 
-    # Quantize output.weight with final post-norm imatrix Hessian
+    # Quantize output.weight with full correlated D x D EB Hessian CD-VP + GPTAQ!
     out_norm = gg.load_tensor("output_norm.weight", dev, torch.float32)
-    Hd_lm = torch.zeros((D,), device=dev, dtype=torch.float32)
+    acc_lm = v11.SplitHessianAccumulator(D, dev)
     for s0 in range(0, n_seq, bs):
         s1 = min(s0 + bs, n_seq)
-        hq = rms_norm(X_q[s0:s1].to(dev), out_norm, gg.rms_eps).reshape(-1, D).float()
-        Hd_lm.add_(hq.pow(2).sum(dim=0), alpha=1.0 / N_tok)
+        hf_l = rms_norm(X_fp[s0:s1].to(dev), out_norm, gg.rms_eps).reshape(-1, D)
+        hq_l = rms_norm(X_q[s0:s1].to(dev), out_norm, gg.rms_eps).reshape(-1, D)
+        acc_lm.update(hq_l, hf_l, is_second_half=((s0 // bs) % 2 == 1))
+    H_lm_r, _, H_lm_fq, _ = acc_lm.finalize(gptaq_beta=1.0)
     out_w_cpu = gg.load_tensor("output.weight", "cpu", torch.bfloat16)
     fmt_lm = alloc["output.weight"]
     lm_chunks = []
     for r0 in range(0, out_w_cpu.shape[0], 16384):
         r1 = min(r0 + 16384, out_w_cpu.shape[0])
-        rc, _ = quantize_imatrix_qk32(fmt_lm, out_w_cpu[r0:r1].to(dev), Hd_lm, n_iter=2)
+        rc, _ = quantize_hessian_cdvp_qk32(fmt_lm, out_w_cpu[r0:r1].to(dev), H_lm_r, H_lm_fq, gptaq_beta=0.25)
         lm_chunks.append(rc.cpu())
+    del acc_lm, H_lm_r, H_lm_fq
     writer.write_tensor("output.weight", torch.cat(lm_chunks, dim=0))
     writer.close()
     os.replace(staging, out_gguf)
@@ -1111,6 +1138,7 @@ def run_stage2(
     has_t16 = ("tail16" in tr["fineweb"]) and ("tail16" in tr["code_math"])
     all_t16 = torch.cat([tr["fineweb"]["tail16"], tr["code_math"]["tail16"]], dim=0) if has_t16 else None
     chat_tr = tr.get("chat")
+    lc_tr = tr.get("longctx")
     del tr
 
     id_to_fmt = {39: "MXFP4", 20: "IQ4_NL", 6: "Q5_0", 8: "Q8_0"}
@@ -1242,7 +1270,7 @@ def run_stage2(
                 continue
             logits = F.linear(h[c0:c1], lm_w)
             t16_c = t16_f[c0:c1] if t16_f is not None else None
-            chunk_kl = v11.partitioned_kl_loss(logits, ti_f[c0:c1], tlp_f[c0:c1], tail16=t16_c, weights=wc)
+            chunk_kl = v11.partitioned_kl_loss(logits, ti_f[c0:c1], tlp_f[c0:c1], tail16=t16_c, weights=wc, rkl_weight=0.15)
             frac = (wc.sum() / wt_tot) if wc is not None else (float(c1 - c0) / float(h.shape[0]))
             mb_loss = mb_loss + chunk_kl * frac
         return mb_loss
@@ -1257,7 +1285,10 @@ def run_stage2(
         loss_val = 0.0
         n_ord_ga = (grad_accum // 2) if chat_tr is not None else grad_accum
         for ga in range(grad_accum):
-            if ga < n_ord_ga:
+            if lc_tr is not None and (step % 5 == 0) and ga == 0:
+                li = (step // 5) % lc_tr["ids"].shape[0]
+                mb_loss = _compute_mb_loss(lc_tr["ids"][li : li + 1], lc_tr["top_idx"][li : li + 1], lc_tr["top_lp"][li : li + 1])
+            elif ga < n_ord_ga:
                 idx = perm[ga * bs : (ga + 1) * bs]
                 mb_loss = _compute_mb_loss(
                     all_ids[idx], all_ti[idx], all_tlp[idx],

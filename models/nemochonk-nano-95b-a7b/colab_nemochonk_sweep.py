@@ -209,6 +209,8 @@ def main():
     os.environ["NEMOCHONK_OUT_DIR"] = str(out_dir)
 
     mxfp4_gguf, model_dir = ensure_prereqs(prep_dir, cleanup_prev=args.cleanup_prev)
+    if str(LLAMA_DIR / "gguf-py") not in sys.path and (LLAMA_DIR / "gguf-py").exists():
+        sys.path.insert(0, str(LLAMA_DIR / "gguf-py"))
 
     import torch
     props = torch.cuda.get_device_properties(0)

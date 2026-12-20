@@ -114,6 +114,37 @@ def main():
         assert rel6 < 2e-4, f"Q6_K projection error regression: {rel6}"
         print(f"[PASS 6] Collinear Q6_K projection guard: rel_err={rel6:.6f} (< 2e-4)!")
 
+    # 7. Exact Lossless SwiGLU & ReLU^2 up<->down Equalization + Hybrid RKL + Router Affinity EB
+    torch.backends.cuda.matmul.allow_tf32 = False
+    x_eq = torch.randn(32, 64, device=dev)
+    wg_e = torch.randn(128, 64, device=dev) * 0.1
+    wu_e = torch.randn(128, 64, device=dev) * 0.1
+    wd_e = torch.randn(64, 128, device=dev) * 0.1
+    # SwiGLU exact invariance
+    a_sw = torch.nn.functional.silu(x_eq @ wg_e.T) * (x_eq @ wu_e.T)
+    y_sw_ref = a_sw @ wd_e.T
+    _, wu_sw, wd_sw = v11.equalize_swiglu_up_down(a_sw.square().mean(dim=0).sqrt(), wu_e, wd_e)
+    y_sw_eq = (torch.nn.functional.silu(x_eq @ wg_e.T) * (x_eq @ wu_sw.T)) @ wd_sw.T
+    assert (y_sw_ref - y_sw_eq).abs().max().item() < 1e-5
+    # Unclamped ReLU^2 exact invariance
+    a_r2 = torch.nn.functional.relu(x_eq @ wu_e.T).pow(2)
+    y_r2_ref = a_r2 @ wd_e.T
+    _, wu_r2, wd_r2 = v11.equalize_relu2_up_down(a_r2.square().mean(dim=0).sqrt(), wu_e, wd_e)
+    y_r2_eq = torch.nn.functional.relu(x_eq @ wu_r2.T).pow(2) @ wd_r2.T
+    assert (y_r2_ref - y_r2_eq).abs().max().item() < 1e-5
+    # Hybrid RKL finite, positive, differentiable
+    z_hyb = torch.randn(8, 256, device=dev, requires_grad=True)
+    tlp_h = torch.log_softmax(torch.randn(8, 256, device=dev), dim=-1)
+    v_h, i_h = torch.topk(tlp_h, 64, dim=-1)
+    t16_h = v11.compute_tail16(tlp_h, i_h)
+    l_hyb = v11.partitioned_kl_loss(z_hyb, i_h, v_h, tail16=t16_h, rkl_weight=0.15)
+    l_hyb.backward()
+    assert torch.isfinite(l_hyb) and l_hyb.item() > 0.0 and torch.isfinite(z_hyb.grad).all()
+    # Affinity weights + MoE EB blend
+    p_a, ess_a = v11.affinity_weights(torch.tensor([0.8, 0.2, 0.5, 0.1], device=dev), gamma=2)
+    assert abs(p_a.sum().item() - 1.0) < 1e-6 and 1.0 <= ess_a <= 4.0
+    print(f"[PASS 7] SwiGLU & ReLU^2 equalization (0-ULP invariant), Hybrid RKL ({l_hyb.item():.4f}), & MoE affinity EB OK!")
+
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 
 

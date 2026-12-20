@@ -204,6 +204,7 @@ class SplitHessianAccumulator:
         self.H_a = torch.zeros((self.d_in, self.d_in), device=self.device, dtype=torch.float32)
         self.H_b = torch.zeros((self.d_in, self.d_in), device=self.device, dtype=torch.float32)
         self.H_fq = torch.zeros((self.d_in, self.d_in), device=self.device, dtype=torch.float32)
+        self.fp_diag = torch.zeros((self.d_in,), device=self.device, dtype=torch.float32)
         self.n_a = 0
         self.n_b = 0
 
@@ -220,6 +221,7 @@ class SplitHessianAccumulator:
         if x_fp is not None:
             xf = x_fp.reshape(-1, self.d_in).float()
             self.H_fq.addmm_(xf.T, xq)
+            self.fp_diag.add_(xf.square().sum(dim=0))
 
     @torch.no_grad()
     def act_var(self) -> torch.Tensor:
@@ -237,6 +239,7 @@ class SplitHessianAccumulator:
         self.H_a.mul_(inv_s[:, None]).mul_(inv_s[None, :])
         self.H_b.mul_(inv_s[:, None]).mul_(inv_s[None, :])
         self.H_fq.mul_(inv_s[:, None]).mul_(inv_s[None, :])
+        self.fp_diag.mul_(inv_s.square())
 
     @torch.no_grad()
     def finalize(
@@ -262,7 +265,20 @@ class SplitHessianAccumulator:
         H_diag = H_full.diagonal().clone()
 
         has_fq = (gptaq_beta > 0.0 and self.H_fq.abs().max().item() > 0.0)
-        Delta = (self.H_fq * inv_n - H_full) if has_fq else None
+        if has_fq:
+            H_fq_n = self.H_fq * inv_n
+            # Gold Qwen4 De-Wiener cosine normalization (eliminates deep-layer Wiener norm shrinkage!)
+            norm2_fp = float(self.fp_diag.sum().item()) * inv_n
+            if norm2_fp > 1e-12:
+                tr_qq = float(H_diag.sum().item())
+                tr_fq = float(H_fq_n.diagonal().sum().item())
+                cos_fq = tr_fq / max((norm2_fp * max(tr_qq, 1e-12)) ** 0.5, 1e-12)
+                if 0.50 < cos_fq < 1.0:
+                    H_fq_n.mul_(1.0 / max(cos_fq, 0.85))
+            Delta = H_fq_n - H_full
+            del H_fq_n
+        else:
+            Delta = None
 
         if self.n_a >= 32 and self.n_b >= 32:
             inv_sqrt = H_diag.clamp_min(1e-12).rsqrt()
@@ -302,7 +318,103 @@ class SplitHessianAccumulator:
 
 
 # ===========================================================================
-# 3. 16-Bucket Conditional Tail KL + Reasoning Chat Stage 2 Builder (V8.5)
+# 2b. Exact Lossless FFN up<->down Equalization (SwiGLU & Unclamped ReLU^2)
+#     + Gold Qwen4 Router-Weighted MoE Moments & EB Shrinkage
+# ===========================================================================
+@torch.no_grad()
+def equalize_swiglu_up_down(
+    act_rms: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down: torch.Tensor,
+    *,
+    beta: float = -0.25,
+    clamp_range: tuple[float, float] = (0.35, 3.0),
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Exact 0-error SwiGLU up<->down channel equalization (`f(x) = W_dn @ (silu(W_g x) * (W_u x))`):
+      s = (act_rms / median(act_rms))^beta
+      W_up' = diag(s) @ W_up,   W_down' = W_down @ diag(1 / s)
+    Returns (s [inter] FP32, w_up_scaled, w_down_scaled).
+    """
+    rms = act_rms.float().clamp_min(1e-6)
+    med = rms.median().clamp_min(1e-6)
+    s = (rms / med).pow(beta).clamp(clamp_range[0], clamp_range[1])
+    wu_s = (w_up.float() * s.to(w_up.device)[:, None]).to(w_up.dtype)
+    wd_s = (w_down.float() * (1.0 / s.to(w_down.device))[None, :]).to(w_down.dtype)
+    return s, wu_s, wd_s
+
+
+@torch.no_grad()
+def equalize_relu2_up_down(
+    act_rms: torch.Tensor,
+    w_up: torch.Tensor,
+    w_down: torch.Tensor,
+    *,
+    beta: float = -0.125,
+    clamp_range: tuple[float, float] = (0.50, 2.0),
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Exact 0-error UNCLAMPED ReLU^2 up<->down channel equalization (`f(x) = W_dn @ relu(W_u x)^2`):
+      Because relu(s * u)^2 == s^2 * relu(u)^2 for s > 0:
+        W_up' = diag(s) @ W_up,   W_down' = W_down @ diag(1 / s^2)
+      NOTE: Only valid for unclamped ReLU^2 (e.g. Cascade-3). Do NOT apply to clamped ReLU^2!
+    Returns (s [inter] FP32, w_up_scaled, w_down_scaled).
+    """
+    rms = act_rms.float().clamp_min(1e-6)
+    med = rms.median().clamp_min(1e-6)
+    s = (rms / med).pow(beta).clamp(clamp_range[0], clamp_range[1])
+    wu_s = (w_up.float() * s.to(w_up.device)[:, None]).to(w_up.dtype)
+    wd_s = (w_down.float() * (1.0 / s.to(w_down.device).square())[None, :]).to(w_down.dtype)
+    return s, wu_s, wd_s
+
+
+@torch.no_grad()
+def affinity_weights(prob: torch.Tensor, gamma: int = 2) -> tuple[torch.Tensor, float]:
+    """Gold Qwen4 self-normalized router affinity weights (prob^gamma) and Kish effective sample size."""
+    if not prob.numel():
+        return prob.float(), 0.0
+    w = prob.float().clamp_min(1e-12)
+    if gamma == 2:
+        w = w * w
+    elif gamma == 0:
+        w = torch.ones_like(w)
+    s = float(w.sum().item())
+    if s <= 1e-12:
+        p = torch.full_like(w, 1.0 / float(w.numel()))
+        return p, float(w.numel())
+    p = w / s
+    ess = 1.0 / max(float((p * p).sum().item()), 1e-12)
+    return p, ess
+
+
+@torch.no_grad()
+def moe_eb_blend(
+    H_exp: torch.Tensor,
+    H_fq_exp: torch.Tensor | None,
+    H_global: torch.Tensor,
+    H_fq_global: torch.Tensor | None,
+    ess: float,
+    *,
+    tau: float = 256.0,
+    damp: float = 0.01,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """
+    Gold Qwen4 MoE Empirical-Bayes shrinkage: smoothly blends rare experts' noisy Hessians
+    toward the layer's global Hessian with weight w = ess / (ess + tau), then adds `damp * mean_diag`.
+    """
+    w = float(ess) / (float(ess) + float(tau)) if (tau > 0.0 and ess > 0.0) else (1.0 if ess > 0.0 else 0.0)
+    H_b = w * H_exp.float() + (1.0 - w) * H_global.float()
+    d_add = damp * float(H_b.diagonal().mean().clamp_min(1e-8).item())
+    H_b.diagonal().add_(d_add)
+    if H_fq_exp is None or H_fq_global is None:
+        return H_b, None
+    Hfq_b = w * H_fq_exp.float() + (1.0 - w) * H_fq_global.float()
+    Hfq_b.diagonal().add_(d_add)
+    return H_b, Hfq_b
+
+
+# ===========================================================================
+# 3. 16-Bucket Conditional Tail KL + Hybrid FKL/RKL + Reasoning Chat (V8.5/V11)
 # ===========================================================================
 @torch.no_grad()
 def compute_tail16(log_probs_f32: torch.Tensor, top_ids: torch.Tensor) -> torch.Tensor | None:
@@ -326,11 +438,13 @@ def partitioned_kl_loss(
     *,
     tail16: torch.Tensor | None = None,
     weights: torch.Tensor | None = None,
+    rkl_weight: float = 0.0,
 ) -> torch.Tensor:
     """
-    Differentiable exact 65-way (+ optional 16-bucket conditional tail) FP32 KL loss.
-    Matches V8.5 `partition()` mathematically while integrating natively with PyTorch autograd:
-      KL_base  = sum_k p_k (log p_k - log q_k) + p_tail (log p_tail - log q_tail)
+    Differentiable exact 65-way (+ optional 16-bucket conditional tail + optional Hybrid RKL) FP32 KL loss.
+    Matches V8.5/V11 mathematically while integrating natively with PyTorch autograd:
+      FKL_base = sum_k p_k (log p_k - log q_k) + p_tail (log p_tail - log q_tail)
+      RKL_base = sum_k q_k (log q_k - log p_k) + q_tail (log q_tail - log p_tail)  [when rkl_weight > 0]
       KL_extra = alpha * p_tail * sum_{b=0}^{15} P(b|tail) log(P(b|tail) / Q(b|tail))
                  where alpha = p_tail / (p_tail + 0.05)
     """
@@ -353,12 +467,29 @@ def partitioned_kl_loss(
     logZ = total_Z.log()
     exp_tail_sum = (total_Z - exp_top.sum(dim=-1, keepdim=True)).clamp_min(1e-30)
 
-    kl = (p * (lp_p_norm - (z_top - logZ))).sum(dim=-1)
-    kl = kl + torch.where(
-        p_tail.squeeze(-1) > 1e-12,
-        p_tail.squeeze(-1) * (p_tail.squeeze(-1).clamp_min(1e-30).log() - (exp_tail_sum.squeeze(-1).log() - logZ.squeeze(-1))),
-        torch.zeros_like(kl),
+    lq_top = z_top - logZ
+    lq_tail = exp_tail_sum.squeeze(-1).log() - logZ.squeeze(-1)
+    pt = p_tail.squeeze(-1)
+
+    fkl = (p * (lp_p_norm - lq_top)).sum(dim=-1)
+    fkl = fkl + torch.where(
+        pt > 1e-12,
+        pt * (pt.clamp_min(1e-30).log() - lq_tail),
+        torch.zeros_like(fkl),
     )
+
+    if rkl_weight > 0.0:
+        q_top = exp_top / total_Z
+        q_tail = (exp_tail_sum / total_Z).squeeze(-1).clamp_min(1e-30)
+        rkl = (q_top * (lq_top - lp_p_norm)).sum(dim=-1)
+        rkl = rkl + torch.where(
+            pt > 1e-12,
+            q_tail * (lq_tail - pt.clamp_min(1e-30).log()),
+            torch.zeros_like(rkl),
+        )
+        kl = (1.0 - rkl_weight) * fkl + rkl_weight * rkl
+    else:
+        kl = fkl
 
     if tail16 is not None and z.shape[-1] % TAIL_BUCKETS == 0:
         # Zero out top-k entries before summing mod-16 buckets (differentiable via scatter!)
@@ -367,10 +498,9 @@ def partitioned_kl_loss(
         mt = tail16.float()
         mt_sum = mt.sum(dim=-1, keepdim=True)
         mt_norm = mt / mt_sum.clamp_min(1e-30)
-        pt = p_tail.squeeze(-1)
         alpha = torch.where(mt_sum.squeeze(-1) > 0.0, pt / (pt + 0.05), torch.zeros_like(pt))
         extra = (mt_norm * (mt_norm.clamp_min(1e-30).log() - (bz.log() - exp_tail_sum.log()))).sum(dim=-1)
-        kl = kl + alpha * pt * extra
+        kl = kl + (1.0 - rkl_weight) * alpha * pt * extra
 
     if weights is not None:
         w = weights.float()
