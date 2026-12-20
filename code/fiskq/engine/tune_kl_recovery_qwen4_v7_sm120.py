@@ -288,15 +288,18 @@ def masked_moe_adamw_step(
     if not bool(hit.any().item()):
         return
     hit_idx = torch.nonzero(hit, as_tuple=False).squeeze(-1)
-    hit_cpu = hit_idx.cpu()
-    exp_steps[hit_cpu] += 1
-    st = exp_steps[hit_cpu].to(device=dev, dtype=torch.float32)
+    hit_st = hit_idx.to(exp_steps.device)
+    exp_steps[hit_st] += 1
+    st = exp_steps[hit_st].to(device=dev, dtype=torch.float32)
     bc1 = (1.0 - (beta1 ** st)).view(-1, 1, 1)
     bc2_s = (1.0 - (beta2 ** st)).sqrt().view(-1, 1, 1)
 
-    p_h = p_cpu[hit_cpu].to(device=dev, dtype=torch.float32)
-    m_h = m_cpu_bf[hit_cpu].to(device=dev, dtype=torch.float32)
-    v_h = v_cpu_bf[hit_cpu].to(device=dev, dtype=torch.float32)
+    hit_p = hit_idx.to(p_cpu.device)
+    hit_m = hit_idx.to(m_cpu_bf.device)
+    hit_v = hit_idx.to(v_cpu_bf.device)
+    p_h = p_cpu[hit_p].to(device=dev, dtype=torch.float32)
+    m_h = m_cpu_bf[hit_m].to(device=dev, dtype=torch.float32)
+    v_h = v_cpu_bf[hit_v].to(device=dev, dtype=torch.float32)
     g_h = g[hit_idx]
 
     m_h.mul_(beta1).add_(g_h, alpha=1.0 - beta1)
@@ -310,9 +313,9 @@ def masked_moe_adamw_step(
     p_h.sub_((lr / bc1) * (m_h / denom))
     p_h.clamp_(clamp_range[0], clamp_range[1])
 
-    p_cpu[hit_cpu] = p_h.cpu()
-    m_cpu_bf[hit_cpu] = m_h.to("cpu", dtype=torch.bfloat16)
-    v_cpu_bf[hit_cpu] = v_h.to("cpu", dtype=torch.bfloat16)
+    p_cpu[hit_p] = p_h.to(p_cpu.device, dtype=p_cpu.dtype)
+    m_cpu_bf[hit_m] = m_h.to(m_cpu_bf.device, dtype=m_cpu_bf.dtype)
+    v_cpu_bf[hit_v] = v_h.to(v_cpu_bf.device, dtype=v_cpu_bf.dtype)
 
 
 @torch.no_grad()

@@ -1731,8 +1731,17 @@ def run_stage2_tier(
             (mb_loss / grad_accum).backward()
             loss_val += float(mb_loss.item()) / grad_accum
 
+        if not math.isfinite(loss_val) or loss_val > 10.0:
+            print(f"  [Qwen3.5 S2] step {step:02d}/{steps} | SPIKE GUARD: train_KL={loss_val:.5f} -> skipping optimizer step!", flush=True)
+            opt.zero_grad(set_to_none=True)
+            sched.step()
+            continue
         mgpu.clip_grad_norm_multi_device(scale_params + norm_params + ssm_params, 1.0)
         opt.step()
+        with torch.no_grad():
+            for ld in layers_meta:
+                if "ssm_a" in ld["ssm"]:
+                    ld["ssm"]["ssm_a"].clamp_(max=-1e-5)
         sched.step()
         if step >= ema_start:
             with torch.no_grad():
