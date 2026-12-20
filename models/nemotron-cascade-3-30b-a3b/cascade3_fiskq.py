@@ -465,8 +465,8 @@ def build_teacher_caches(bf16_gguf: Path, model_dir: Path, cache_dir: Path) -> N
     cal_p = cache_dir / "calib_cascade3_512x512.pt"
     if val_p.exists() and tr_p.exists() and cal_p.exists():
         tr_chk = torch.load(tr_p, map_location="cpu", weights_only=False)
-        if "tail16" in tr_chk.get("fineweb", {}) and "chat" in tr_chk:
-            print(f"[Cascade3 Teacher] Reusing existing V11+ caches (with tail16 + chat) in {cache_dir}", flush=True)
+        if "tail16" in tr_chk.get("fineweb", {}) and "chat" in tr_chk and "longctx" in tr_chk:
+            print(f"[Cascade3 Teacher] Reusing existing V11+ caches (tail16 + chat + longctx) in {cache_dir}", flush=True)
             return
         print(f"[Cascade3 Teacher] Upgrading existing caches in {cache_dir} with V11+ 16-bucket tail16 + reasoning chat...", flush=True)
 
@@ -495,7 +495,7 @@ def build_teacher_caches(bf16_gguf: Path, model_dir: Path, cache_dir: Path) -> N
     wt2_val = torch.tensor([[bos] + wt2_ids[i * 511 : (i + 1) * 511] for i in range(16)], dtype=torch.long)
 
     lc_it = iter(load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True))
-    lc_tr, lc_it = _stream_chunks(lc_it, tok, lambda r: r["text"], 4096, 4, skip_docs=2500)
+    lc_tr, _ = _stream_chunks(lc_it, tok, lambda r: r["text"], 4096, 4, skip_docs=2500)
     lc_val, _ = _stream_chunks(lc_it, tok, lambda r: r["text"], 4096, 8, skip_docs=500)
 
     chat_splits = v11.build_reasoning_chat_splits(tok, n_train=48, n_val=16, max_len=1024, boundary_weight=3.0)
