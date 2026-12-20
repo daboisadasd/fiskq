@@ -1496,7 +1496,7 @@ def run_stage2_tier(
     if micro_bs is None or grad_accum is None:
         if min_gb >= 32.0:
             micro_bs, grad_accum = 4, 4
-        elif min_gb >= 15.0:
+        elif min_gb >= 20.0:
             micro_bs, grad_accum = 2, 8
         else:
             micro_bs, grad_accum = 1, 16
@@ -1538,7 +1538,7 @@ def run_stage2_tier(
         d_vram = torch.cuda.get_device_properties(d).total_memory
         d_gb = d_vram / (1024 ** 3)
         if d == head_dev:
-            res_gb = (11.5 if has_nvfp4 else 10.5) if d_gb < 20.0 else (10.0 if (has_nvfp4 and d_gb < 40.0) else (8.0 if d_gb < 40.0 else 16.0))
+            res_gb = (9.5 if has_nvfp4 else 8.5) if d_gb < 20.0 else (10.0 if (has_nvfp4 and d_gb < 40.0) else (8.0 if d_gb < 40.0 else 16.0))
         else:
             res_gb = (5.5 if has_nvfp4 else 4.5) if d_gb < 20.0 else (6.0 if d_gb < 40.0 else 10.0)
         gpu_raw_budget[d_idx] = max(0, d_vram - int(res_gb * (1024 ** 3)))
