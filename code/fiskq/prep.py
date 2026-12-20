@@ -444,6 +444,52 @@ chg.main()
     return sp
 
 
+def export_mmproj_bf16(
+    model_dir: str | Path,
+    out_path: str | Path,
+    llama_dir: str | Path,
+) -> Path:
+    """Exports the lossless BF16 multimodal vision projector (--mmproj --outtype bf16),
+    safely skipping any pure-PLE HF shards that were already pruned after ngram-BF16 export."""
+    mdir = Path(model_dir)
+    op = Path(out_path)
+    tmp_op = op.with_suffix(".gguf.tmp")
+    if tmp_op.exists():
+        tmp_op.unlink()
+
+    helper_code = r'''
+import json as _json, os, sys
+from pathlib import Path
+
+llama_dir, model_dir, out_file = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, llama_dir)
+sys.path.insert(0, os.path.join(llama_dir, "gguf-py"))
+
+_orig_json_load = _json.load
+def _filtered_json_load(fp, *a, **kw):
+    obj = _orig_json_load(fp, *a, **kw)
+    if isinstance(obj, dict) and isinstance(obj.get("weight_map"), dict) and str(getattr(fp, "name", "")).endswith("model.safetensors.index.json"):
+        mdir_p = Path(fp.name).parent
+        wm = obj["weight_map"]
+        obj["weight_map"] = {
+            k: s for k, s in wm.items()
+            if (mdir_p / s).exists() or ("ngram_embedding" not in k)
+        }
+    return obj
+_json.load = _filtered_json_load
+
+import convert_hf_to_gguf as chg
+sys.argv = ["convert_hf_to_gguf.py", model_dir, "--mmproj", "--outtype", "bf16", "--outfile", out_file]
+chg.main()
+'''
+    t0 = time.perf_counter()
+    print(f"[Prep] Exporting BF16 vision projector -> {op.name}...", flush=True)
+    _run([sys.executable, "-c", helper_code, str(llama_dir), str(mdir), str(tmp_op)])
+    os.replace(tmp_op, op)
+    print(f"[Prep] BF16 mmproj ready ({op.stat().st_size / 1e9:.2f} GB) in {time.perf_counter() - t0:.1f}s!", flush=True)
+    return op
+
+
 def convert_bf16_skeleton_and_ple(
     model_dir: str | Path,
     out_dir: str | Path,

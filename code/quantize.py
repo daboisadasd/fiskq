@@ -325,13 +325,7 @@ def main() -> None:
         if mmproj_name not in existing_hf_files:
             mmproj_local = prep_dir / mmproj_name
             if not mmproj_local.exists():
-                tmp_m = mmproj_local.with_suffix(".gguf.tmp")
-                print(f"[Prep] Exporting BF16 vision projector -> {mmproj_name}...", flush=True)
-                subprocess.run(
-                    [sys.executable, str(llama_info["convert_script"]), str(model_dir), "--mmproj", "--outtype", "bf16", "--outfile", str(tmp_m)],
-                    check=True,
-                )
-                os.replace(tmp_m, mmproj_local)
+                prep.export_mmproj_bf16(model_dir, mmproj_local, llama_info["llama_dir"])
             hf_uploader.upload_aux_file(mmproj_local, remote_name=mmproj_name)
 
     # ------------------------------------------------------------------
