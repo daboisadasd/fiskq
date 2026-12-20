@@ -460,7 +460,9 @@ def build_teacher_caches(gguf_path: Path, model_dir: Path, cache_dir: Path, topk
     lc_all = _stream_docs(load_dataset("HuggingFaceFW/fineweb-edu", "sample-10BT", split="train", streaming=True), tok, lambda r: r.get("text", ""), 4096, 12, skip_docs=5000)
     chat_splits = v11.build_reasoning_chat_splits(tok, n_train=48, n_val=16, max_len=1024, boundary_weight=3.0)
 
-    calib_512 = torch.cat([fw_all[:128], code_all[:64], math_all[:64]], dim=0)  # 256 x 512 = 131K tokens
+    div_cal = v11.stream_diverse_calib_chunks(tok, seq_len=512, n_tool=24, n_multi=24)
+    cal_parts = [fw_all[:128], code_all[:64], math_all[:64]] + ([div_cal] if div_cal is not None else [])
+    calib_512 = torch.cat(cal_parts, dim=0)  # 256..304 x 512 (general + code + math + tool + multilingual!)
     torch.save(calib_512, calib_p)
 
     fw_tr, fw_va = fw_all[128:176], fw_all[176:192]
@@ -1227,7 +1229,7 @@ def run_stage2_tier(
     if code_flips:
         t_cf = time.time()
         val_d = torch.load(cache_dir / "teacher_glimmer15_f07_val.pt", map_location="cpu", weights_only=False)
-        supported_cf = {"Q3_K", "Q4_K", "Q5_K", "IQ4_XS"}
+        supported_cf = {"Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_XS"}
         flip_wraps = [
             wrap for ld in layers_meta for wrap in ld["quant"].values()
             if wrap.fmt in supported_cf
@@ -1310,11 +1312,17 @@ def run_stage2_tier(
                             continue
                         backup_cpu[wrap.name] = wrap.raw_cpu.clone()
                         r_dev = wrap.raw_fast if wrap.on_gpu else wrap.raw_cpu.to(dev)
-                        r_new, nf = v11.proximal_code_flips_any(wrap.fmt, r_dev, ga, gb, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
-                        if nf > 0:
-                            wrap.raw_cpu = r_new.cpu()
-                            if wrap.on_gpu: wrap.raw_fast = r_new
-                            tot_flips += nf
+                        nf_tot = 0
+                        if wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
+                            r_dev, n_sb = v11.proximal_subblock_updates_k(wrap.fmt, r_dev, ga, gb, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.02)
+                            nf_tot += n_sb
+                        if wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "IQ4_XS"):
+                            r_dev, nf = v11.proximal_code_flips_any(wrap.fmt, r_dev, ga, gb, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
+                            nf_tot += nf
+                        if nf_tot > 0:
+                            wrap.raw_cpu = r_dev.cpu()
+                            if wrap.on_gpu: wrap.raw_fast = r_dev
+                            tot_flips += nf_tot
                 del g_folds
 
             val_after = _quick_val_kl_muse()

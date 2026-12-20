@@ -189,6 +189,46 @@ def main():
         assert 0 < nf_cap <= max(1, int(W_cap.numel() * 0.001)), f"max_frac cap violated: {nf_cap}"
     print(f"[PASS 8] Grouped-MoE per-row S2 fold equivalence (fb={diff_fb:.2e}, f32={rel_fold_f32:.2e}, bf16={rel_fold_bf16:.2e}) & QK=32 max_frac cap ({nf_cap}) OK!")
 
+    # 9. Zero-VRAM Sub-Block (sc, m) Integer Updates (Q3_K/Q4_K/Q5_K/Q6_K) + softcap_relu2 Grouped-MoE Scales!
+    if dev.type == "cuda":
+        import qwen4_v9_codes as v9c
+        W_sb = torch.randn(64, 512, device=dev) * 0.18
+        W_sb_t = W_sb * 1.06 + 0.008  # scale + offset shift specifically stresses sub-block (sc, m)!
+        for fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
+            r0, wq0 = eng.quantize_imatrix_fast(fmt, W_sb, torch.ones(512, device=dev))
+            # Verify bit-exact scale pack/unpack round-trip identity
+            if fmt in ("Q4_K", "Q5_K"):
+                sc0, m0 = v9c._unpack_k_scales_6bit(r0)
+                r_rt = v11._pack_k_scales_6bit(r0, sc0, m0)
+                assert torch.equal(r0, r_rt), f"{fmt} 6-bit scale pack/unpack round-trip mismatch!"
+            elif fmt == "Q3_K":
+                s = r0[..., 96:108].to(torch.int32)
+                lo = torch.cat([s[..., 0:8] & 0x0F, (s[..., 0:8] >> 4) & 0x0F], dim=-1)
+                hb = s[..., 8:12]
+                hi = torch.cat([hb & 3, (hb >> 2) & 3, (hb >> 4) & 3, (hb >> 6) & 3], dim=-1)
+                sc0 = (lo | (hi << 4)) - 32
+                r_rt = v11._pack_q3k_scales_6bit(r0, sc0)
+                assert torch.equal(r0, r_rt), "Q3_K 6-bit scale pack/unpack round-trip mismatch!"
+            g_sb = wq0.float() - W_sb_t
+            r1, n_sb = v11.proximal_subblock_updates_k(fmt, r0, g_sb, g_sb, mu_scale=0.5, min_rel_gain=1e-4, max_frac=0.10)
+            assert n_sb > 0, f"{fmt} sub-block updates returned 0"
+            wq1 = eng.unpack_scaled_bf16_any(fmt, r1)[0].float()
+            mse0 = (wq0.float() - W_sb_t).square().mean().item()
+            mse1 = (wq1 - W_sb_t).square().mean().item()
+            assert mse1 < mse0, f"{fmt} sub-block update did not reduce MSE: {mse0:.6f} -> {mse1:.6f}"
+            print(f"[PASS 9:{fmt:4s}] Sub-block (sc,m) updates ({n_sb:4d}) strictly reduced MSE ({mse0:.5f} -> {mse1:.5f})!")
+
+    # Also verify softcap_relu2 grouped_moe_ffn with per-row scales (NemoChonk S2 path!)
+    s_u2 = torch.nn.Parameter(0.9 + 0.2 * torch.rand(E_t, I_t, device=dev))
+    s_d2 = torch.nn.Parameter(0.9 + 0.2 * torch.rand(E_t, D_t, device=dev))
+    y_sc = grouped_moe_ffn(x_m, top_i, top_w, wu_q, wd_q, s_up_row=s_u2, s_dn_row=s_d2, act="softcap_relu2", relu_clamp=16.0)
+    y_sc.float().pow(2).mean().backward()
+    assert s_u2.grad is not None and s_d2.grad is not None and torch.isfinite(s_u2.grad).all() and torch.isfinite(s_d2.grad).all()
+    with torch.no_grad():
+        y_sc_fb = grouped_moe_ffn(x_m, top_i, top_w, wu_q, wd_q, s_up_row=s_u2, s_dn_row=s_d2, act="softcap_relu2", relu_clamp=16.0, force_fallback=True)
+        assert (y_sc.detach().float() - y_sc_fb.float()).abs().max().item() < 5e-3
+    print("[PASS 9:MoE ] NemoChonk softcap_relu2 grouped_moe per-row scales fwd/bwd exact parity OK!")
+
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 
 

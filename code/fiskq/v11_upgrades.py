@@ -946,3 +946,277 @@ def propose_pass2_repairs(
             changes.append((donor, new_up, alloc[t_up]))
             used_cold.add(donor)
     return changes
+
+
+# ===========================================================================
+# 7. Zero-VRAM 2-Fold Consensus Sub-Block Scale/Min Refinement (Q4_K/Q5_K/Q3_K/Q6_K)
+# ===========================================================================
+@torch.no_grad()
+def _pack_k_scales_6bit(raw_u8: torch.Tensor, sc: torch.Tensor, m: torch.Tensor, inplace: bool = False) -> torch.Tensor:
+    """Bit-exact inverse of `_unpack_k_scales_6bit` for Q4_K / Q5_K scales[4:16]."""
+    out = raw_u8 if inplace else raw_u8.clone()
+    sci = sc.to(torch.int32).clamp(0, 63)
+    mi = m.to(torch.int32).clamp(0, 63)
+    sc_lo, sc_hi = sci[..., 0:4], sci[..., 4:8]
+    m_lo, m_hi = mi[..., 0:4], mi[..., 4:8]
+    out[..., 4:8] = ((sc_lo & 63) | (((sc_hi >> 4) & 3) << 6)).to(torch.uint8)
+    out[..., 8:12] = ((m_lo & 63) | (((m_hi >> 4) & 3) << 6)).to(torch.uint8)
+    out[..., 12:16] = ((sc_hi & 0xF) | ((m_hi & 0xF) << 4)).to(torch.uint8)
+    return out
+
+
+@torch.no_grad()
+def _pack_q3k_scales_6bit(raw_u8: torch.Tensor, sc_signed: torch.Tensor, inplace: bool = False) -> torch.Tensor:
+    """Bit-exact inverse of Q3_K 16x6-bit sub-block scales in bytes [96:108]."""
+    out = raw_u8 if inplace else raw_u8.clone()
+    u = (sc_signed.to(torch.int32).clamp(-32, 31) + 32)  # [..., 16] in 0..63
+    out[..., 96:104] = ((u[..., 0:8] & 0xF) | ((u[..., 8:16] & 0xF) << 4)).to(torch.uint8)
+    h = (u >> 4) & 3
+    out[..., 104:108] = (
+        h[..., 0:4]
+        | (h[..., 4:8] << 2)
+        | (h[..., 8:12] << 4)
+        | (h[..., 12:16] << 6)
+    ).to(torch.uint8)
+    return out
+
+
+@torch.no_grad()
+def _apply_top_frac_mask(valid: torch.Tensor, gain: torch.Tensor, max_frac: float | None) -> torch.Tensor:
+    """Restrict boolean `valid` mask to at most `max_frac` highest-gain entries across the tensor."""
+    if max_frac is None or max_frac <= 0.0:
+        return valid
+    n_valid = int(valid.sum().item())
+    max_total = max(1, int(valid.numel() * float(max_frac)))
+    if n_valid <= max_total:
+        return valid
+    flat_g = gain.masked_fill(~valid, -float("inf")).reshape(-1)
+    _, keep = torch.topk(flat_g, k=max_total, sorted=False)
+    mask = torch.zeros_like(flat_g, dtype=torch.bool)
+    mask.scatter_(0, keep, True)
+    return mask.view_as(valid)
+
+
+@torch.no_grad()
+def proximal_subblock_updates_k(
+    fmt: str,
+    raw_u8: torch.Tensor,
+    ga: torch.Tensor,
+    gb: torch.Tensor,
+    *,
+    mu_scale: float = 3.0,
+    min_rel_gain: float = 1e-2,
+    max_frac: float | None = 0.02,
+) -> tuple[torch.Tensor, int]:
+    """
+    Zero-persistent-VRAM 2-fold consensus proximal integer refinement on quantized K-quant
+    sub-block scales `sc` (and mins `m` for Q4_K/Q5_K):
+      - Q4_K / Q5_K: 8x finer 6-bit `sc[0..7]` and `m[0..7]` per 256-weight superblock (0..63)
+      - Q3_K:        16x finer 6-bit signed `sc[0..15]` (-32..31)
+      - Q6_K:        16x finer 8-bit signed `sc[0..15]` (-128..127)
+    Folds 1-to-1 into stock GGML bytes with 0 extra GGUF bytes and fits on 16 GB consumer GPUs!
+    """
+    import qwen4_v9_codes as v9c
+
+    if fmt in ("Q4_K", "Q5_K"):
+        R, n_sb, _ = raw_u8.shape
+        q, _ = (v9c.extract_q4k_codes_and_steps(raw_u8) if fmt == "Q4_K" else v9c.extract_q5k_codes_and_steps(raw_u8))
+        sc, m = v9c._unpack_k_scales_6bit(raw_u8)  # [R, n_sb, 8] float32
+        d = raw_u8[..., 0:2].contiguous().view(torch.float16).squeeze(-1).float().unsqueeze(-1)       # [R, n_sb, 1]
+        dmin = raw_u8[..., 2:4].contiguous().view(torch.float16).squeeze(-1).float().unsqueeze(-1)    # [R, n_sb, 1]
+        ga_b = ga.float().reshape(R, n_sb, 8, 32)
+        gb_b = gb.float().reshape(R, n_sb, 8, 32)
+        qf = q.float()
+
+        # 1) Sub-block scale `sc` step (+-1 -> dW = dir * d * q)
+        dW_sc_unit = d.unsqueeze(-1) * qf
+        gsc_a = (ga_b * dW_sc_unit).sum(dim=-1)
+        gsc_b = (gb_b * dW_sc_unit).sum(dim=-1)
+        gsc_m = 0.5 * (gsc_a + gsc_b)
+        gsc_dis = 0.5 * (gsc_a - gsc_b).abs()
+        dir_sc = -torch.sign(gsc_m)
+        sc_cand = (sc + dir_sc).clamp(0.0, 63.0)
+        dsc = sc_cand - sc
+        dW2_sc = dW_sc_unit.square().sum(dim=-1).clamp_min(1e-18)
+        gsc_rms = gsc_m.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+        dW_rms_sc = dW2_sc.mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+        mu_sc = mu_scale * (gsc_rms / dW_rms_sc)
+        gain_sc = -gsc_m * dsc - gsc_dis * dsc.abs() - 0.5 * mu_sc * dsc.square() * dW2_sc
+        ok_sc = (dsc != 0) & (gsc_a * dsc < 0.0) & (gsc_b * dsc < 0.0) & torch.isfinite(gain_sc) & (gain_sc > min_rel_gain * gsc_rms)
+        ok_sc = _apply_top_frac_mask(ok_sc, gain_sc, max_frac)
+
+        # 2) Sub-block min `m` step (+-1 -> dW = -dir * dmin)
+        gm_a = -(ga_b.sum(dim=-1) * dmin)
+        gm_b = -(gb_b.sum(dim=-1) * dmin)
+        gm_m = 0.5 * (gm_a + gm_b)
+        gm_dis = 0.5 * (gm_a - gm_b).abs()
+        dir_m = -torch.sign(gm_m)
+        m_cand = (m + dir_m).clamp(0.0, 63.0)
+        dm = m_cand - m
+        dW2_m = (32.0 * dmin.square()).expand_as(m).clamp_min(1e-18)
+        gm_rms = gm_m.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+        dW_rms_m = dW2_m.mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+        mu_m = mu_scale * (gm_rms / dW_rms_m)
+        gain_m = -gm_m * dm - gm_dis * dm.abs() - 0.5 * mu_m * dm.square() * dW2_m
+        ok_m = (dm != 0) & (gm_a * dm < 0.0) & (gm_b * dm < 0.0) & torch.isfinite(gain_m) & (gain_m > min_rel_gain * gm_rms)
+        ok_m = _apply_top_frac_mask(ok_m, gain_m, max_frac)
+
+        n_upd = int(ok_sc.sum().item()) + int(ok_m.sum().item())
+        if n_upd == 0:
+            return raw_u8, 0
+        sc_new = torch.where(ok_sc, sc_cand, sc)
+        m_new = torch.where(ok_m, m_cand, m)
+        return _pack_k_scales_6bit(raw_u8, sc_new, m_new, inplace=False), n_upd
+
+    if fmt in ("Q3_K", "Q6_K"):
+        R, n_sb, _ = raw_u8.shape
+        if fmt == "Q3_K":
+            q, _ = v9c.extract_q3k_codes_and_steps(raw_u8)
+            d = raw_u8[..., 108:110].contiguous().view(torch.float16).squeeze(-1).float().unsqueeze(-1)
+            s = raw_u8[..., 96:108].to(torch.int32)
+            lo = torch.cat([s[..., 0:8] & 0x0F, (s[..., 0:8] >> 4) & 0x0F], dim=-1)
+            hb = s[..., 8:12]
+            hi = torch.cat([hb & 3, (hb >> 2) & 3, (hb >> 4) & 3, (hb >> 6) & 3], dim=-1)
+            sc = ((lo | (hi << 4)) - 32).float()
+            lo_b, hi_b = -32.0, 31.0
+        else:
+            q, _ = v9c.extract_q6k_codes_and_steps(raw_u8)
+            d = raw_u8[..., 208:210].contiguous().view(torch.float16).squeeze(-1).float().unsqueeze(-1)
+            sc = raw_u8[..., 192:208].contiguous().view(torch.int8).float()
+            lo_b, hi_b = -128.0, 127.0
+
+        ga_b = ga.float().reshape(R, n_sb, 16, 16)
+        gb_b = gb.float().reshape(R, n_sb, 16, 16)
+        dW_sc_unit = d.unsqueeze(-1) * q.float()
+        gsc_a = (ga_b * dW_sc_unit).sum(dim=-1)
+        gsc_b = (gb_b * dW_sc_unit).sum(dim=-1)
+        gsc_m = 0.5 * (gsc_a + gsc_b)
+        gsc_dis = 0.5 * (gsc_a - gsc_b).abs()
+        dir_sc = -torch.sign(gsc_m)
+        sc_cand = (sc + dir_sc).clamp(lo_b, hi_b)
+        dsc = sc_cand - sc
+        dW2_sc = dW_sc_unit.square().sum(dim=-1).clamp_min(1e-18)
+        gsc_rms = gsc_m.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+        dW_rms_sc = dW2_sc.mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+        mu_sc = mu_scale * (gsc_rms / dW_rms_sc)
+        gain_sc = -gsc_m * dsc - gsc_dis * dsc.abs() - 0.5 * mu_sc * dsc.square() * dW2_sc
+        ok_sc = (dsc != 0) & (gsc_a * dsc < 0.0) & (gsc_b * dsc < 0.0) & torch.isfinite(gain_sc) & (gain_sc > min_rel_gain * gsc_rms)
+        ok_sc = _apply_top_frac_mask(ok_sc, gain_sc, max_frac)
+        n_upd = int(ok_sc.sum().item())
+        if n_upd == 0:
+            return raw_u8, 0
+        sc_new = torch.where(ok_sc, sc_cand, sc)
+        if fmt == "Q3_K":
+            return _pack_q3k_scales_6bit(raw_u8, sc_new, inplace=False), n_upd
+        out = raw_u8.clone()
+        out[..., 192:208] = sc_new.to(torch.int32).clamp(-128, 127).to(torch.int8).view(torch.uint8)
+        return out, n_upd
+
+    return raw_u8, 0
+
+
+# ===========================================================================
+# 8. Diverse Public Calibration (Tool-Calling JSON + Multilingual) & Optional On-Policy
+# ===========================================================================
+def stream_diverse_calib_chunks(
+    tokenizer,
+    seq_len: int = 512,
+    n_tool: int = 32,
+    n_multi: int = 32,
+) -> torch.Tensor | None:
+    """
+    Stream public, leak-free Tool-Calling JSON + Multilingual text chunks for calibration breadth
+    (zero BF16 generation compute — runs on any 16 GB consumer GPU in ~5-10s!).
+    Returns [N, seq_len] int64 tensor, or None if datasets are unreachable.
+    """
+    from datasets import load_dataset
+
+    seqs: list[list[int]] = []
+
+    def _collect(ds_iter, text_fn, want: int):
+        got = 0
+        for row in ds_iter:
+            txt = text_fn(row)
+            if not txt or len(txt) < seq_len * 2:
+                continue
+            ids = tokenizer.encode(txt, add_special_tokens=True)
+            if len(ids) < seq_len:
+                continue
+            seqs.append(ids[:seq_len])
+            got += 1
+            if got >= want:
+                break
+
+    if n_tool > 0:
+        for repo, cfg, text_fn in [
+            ("Salesforce/xlam-function-calling-60k", None, lambda r: f"Tools:\n{r.get('tools','')}\n\nQuery:\n{r.get('query','')}\n\nCall:\n{r.get('answers','')}"),
+            ("glaiveai/glaive-function-calling-v2", None, lambda r: f"{r.get('system','')}\n\n{r.get('chat','')}"),
+        ]:
+            try:
+                ds = load_dataset(repo, cfg, split="train", streaming=True) if cfg else load_dataset(repo, split="train", streaming=True)
+                before = len(seqs)
+                _collect(iter(ds), text_fn, n_tool)
+                if len(seqs) - before >= n_tool // 2:
+                    break
+            except Exception:
+                continue
+
+    if n_multi > 0:
+        for repo, cfg in [
+            ("wikimedia/wikipedia", "20231101.de"),
+            ("wikimedia/wikipedia", "20231101.fr"),
+            ("wikimedia/wikipedia", "20231101.es"),
+            ("wikimedia/wikipedia", "20231101.ja"),
+        ]:
+            per_lang = max(4, n_multi // 4)
+            try:
+                ds = load_dataset(repo, cfg, split="train", streaming=True)
+                _collect(iter(ds), lambda r: r.get("text") or "", per_lang)
+            except Exception:
+                continue
+
+    if not seqs:
+        return None
+    return torch.tensor(seqs, dtype=torch.long)
+
+
+@torch.no_grad()
+def generate_on_policy_sequences(
+    next_token_logits_fn,
+    tokenizer,
+    prompts: list[str],
+    *,
+    max_new_tokens: int = 256,
+    seq_len: int = 512,
+    temperature: float = 0.8,
+) -> torch.Tensor | None:
+    """
+    Strictly OPT-IN on-policy BF16 teacher rollout sampler (`--on-policy-samples N`, default 0).
+    Samples short greedy/temperature rollouts directly from the base model so Stage 1 Hessians
+    and Stage 2 KL match the target model's own generation trajectory.
+    """
+    if not prompts:
+        return None
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_id is None:
+        pad_id = eos_id if eos_id is not None else 0
+    rows: list[list[int]] = []
+    for p in prompts:
+        ids = tokenizer.encode(p, add_special_tokens=True)[: max(16, seq_len - max_new_tokens)]
+        for _ in range(max_new_tokens):
+            if len(ids) >= seq_len:
+                break
+            logits = next_token_logits_fn(ids).float()
+            if temperature > 0.0:
+                probs = torch.softmax(logits / temperature, dim=-1)
+                nxt = int(torch.multinomial(probs, num_samples=1).item())
+            else:
+                nxt = int(logits.argmax(dim=-1).item())
+            ids.append(nxt)
+            if eos_id is not None and nxt == eos_id:
+                break
+        if len(ids) < seq_len:
+            ids = ids + [int(pad_id)] * (seq_len - len(ids))
+        rows.append(ids[:seq_len])
+    return torch.tensor(rows, dtype=torch.long) if rows else None

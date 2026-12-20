@@ -551,7 +551,8 @@ def build_teacher_caches(bf16_gguf: Path, model_dir: Path, cache_dir: Path) -> N
 
     chat_splits = v11.build_reasoning_chat_splits(tok, n_train=48, n_val=16, max_len=1024, boundary_weight=3.0)
 
-    calib = torch.cat([fw_cal, cm_cal], dim=0)  # [512, 512]
+    div_cal = v11.stream_diverse_calib_chunks(tok, seq_len=512, n_tool=32, n_multi=32)
+    calib = torch.cat([fw_cal, cm_cal] + ([div_cal] if div_cal is not None else []), dim=0)  # [512..576, 512]
     torch.save(calib, cal_p)
 
     dev = torch.device("cuda")
@@ -1515,11 +1516,87 @@ def run_stage2(
         val_after = _quick_val_kl_gpu()
         if val_after < val_before:
             print(f"  [Cascade3 S2 Flips] ACCEPTED {tot_flips:,} discrete flips | val_KL {val_before:.5f} -> {val_after:.5f} ({time.time()-t_cf:.1f}s)", flush=True)
+            val_before = val_after
         else:
             for tn, orig in backup_raw.items():
                 gpu_raw[tn] = orig
             print(f"  [Cascade3 S2 Flips] ROLLED BACK {tot_flips:,} flips (val_KL {val_before:.5f} -> {val_after:.5f}, {time.time()-t_cf:.1f}s)", flush=True)
         del backup_raw, grads_folds
+
+        # Top-K Hottest Compressed MoE Expert Discrete Flip Pass (1 layer at a time -> <3 GB transient VRAM!)
+        hot_exp_layers = [
+            il for il in range(gg.n_layers)
+            if gg.layer_types[il] == "E"
+            and f"blk.{il}.ffn_down_exps.weight" in gpu_raw
+            and id_to_fmt[gg.tensors[f"blk.{il}.ffn_down_exps.weight"].qtype] in ("IQ4_NL", "Q5_0")
+        ][-6:]
+        if hot_exp_layers:
+            t_ef = time.time()
+            tot_ef, acc_ef = 0, 0
+            for il_e in hot_exp_layers:
+                tn_e = f"blk.{il_e}.ffn_down_exps.weight"
+                fmt_e = id_to_fmt[gg.tensors[tn_e].qtype]
+                sh_e = gg.tensors[tn_e].shape_pt
+                with torch.no_grad():
+                    w_exp_p = nn.Parameter(unpack_qk32(fmt_e, gpu_raw[tn_e], sh_e, torch.bfloat16))
+
+                def _make_ef_layer(il_c: int):
+                    pfx = f"blk.{il_c}."; lt = gg.layer_types[il_c]
+                    def fn(x_in: torch.Tensor) -> torch.Tensor:
+                        w = {}
+                        for tn, e in gg.tensors.items():
+                            if not tn.startswith(pfx): continue
+                            sub = tn[len(pfx):]
+                            if tn == tn_e:
+                                w[sub] = w_exp_p
+                            elif tn in gpu_raw:
+                                with torch.no_grad():
+                                    w[sub] = unpack_qk32(id_to_fmt[e.qtype], gpu_raw[tn], e.shape_pt, torch.bfloat16)
+                            else:
+                                w[sub] = gpu_f32[tn]
+                        xn = rms_norm(x_in, w["attn_norm.weight"], gg.rms_eps)
+                        return x_in + (run_mamba2_block(xn, w, gg) if lt == "M" else (run_attn_block(xn, w, gg, il_c) if lt == "*" else run_moe_block(xn, w, gg)))
+                    return fn
+
+                ef_fns = [_make_ef_layer(il) for il in range(gg.n_layers)]
+                g_ef = []
+                for fold_slice in (slice(0, 16), slice(16, 32)):
+                    w_exp_p.grad = None
+                    f_ids = all_ids[fold_slice]; f_ti = all_ti[fold_slice]; f_tlp = all_tlp[fold_slice]
+                    for s0 in range(0, f_ids.shape[0], 4):
+                        s1 = min(s0 + 4, f_ids.shape[0])
+                        x = emb_cpu[f_ids[s0:s1]].to(dev, dtype=torch.bfloat16).requires_grad_(True)
+                        for il in range(gg.n_layers):
+                            x = checkpoint(ef_fns[il], x, use_reentrant=False)
+                        h = rms_norm(x, gpu_f32["output_norm.weight"], gg.rms_eps).reshape(-1, gg.d_model)
+                        with torch.no_grad():
+                            lm_w0 = unpack_qk32(lm_fmt, gpu_raw["output.weight"], lm_e.shape_pt, torch.bfloat16) if lm_fmt else gpu_f32["output.weight"].to(torch.bfloat16)
+                        ti_f = f_ti[s0:s1].reshape(-1, 64).to(dev, dtype=torch.long)
+                        tlp_f = f_tlp[s0:s1].reshape(-1, 64).to(dev, dtype=torch.float32)
+                        mb = torch.zeros((), device=dev, dtype=torch.float32)
+                        for c0 in range(0, h.shape[0], 512):
+                            c1 = min(c0 + 512, h.shape[0])
+                            mb = mb + v11.partitioned_kl_loss(F.linear(h[c0:c1], lm_w0), ti_f[c0:c1], tlp_f[c0:c1]) * (c1 - c0) / h.shape[0]
+                        (mb / 4.0).backward()
+                    g_ef.append(w_exp_p.grad.detach().clone() if w_exp_p.grad is not None else None)
+                del w_exp_p, ef_fns
+                if g_ef[0] is not None and g_ef[1] is not None:
+                    orig_raw = gpu_raw[tn_e].clone()
+                    n_e, r_e, c_e = sh_e
+                    r_in = gpu_raw[tn_e].view(n_e * r_e, c_e // QK32, QK32_META[fmt_e]["bytes"])
+                    r_out, nf_e = v11.proximal_code_flips_any(fmt_e, r_in, g_ef[0].view(n_e * r_e, c_e), g_ef[1].view(n_e * r_e, c_e), max_flips_per_block=1, mu_scale=3.5, min_rel_gain=2e-2, max_frac=0.0002)
+                    if nf_e > 0:
+                        gpu_raw[tn_e] = r_out.reshape_as(gpu_raw[tn_e])
+                        v_try = _quick_val_kl_gpu()
+                        if v_try < val_before:
+                            val_before = v_try
+                            tot_ef += nf_e
+                            acc_ef += 1
+                        else:
+                            gpu_raw[tn_e] = orig_raw
+                del g_ef
+                torch.cuda.empty_cache()
+            print(f"  [Cascade3 S2 HotExp] {acc_ef}/{len(hot_exp_layers)} MoE layers accepted ({tot_ef:,} expert flips) | val_KL={val_before:.5f} ({time.time()-t_ef:.1f}s)", flush=True)
 
     # Write final updated gpu_raw & gpu_f32 cleanly into stock GGUF copy!
     tmp_out = out_gguf.with_suffix(".gguf.tmp")
