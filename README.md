@@ -2,7 +2,7 @@
 
 **FiskQ** *(Fisher-Knapsack Quantization)* is an open-source, single-GPU quantization engine and stock-GGUF model factory built as an at-home extension of the work pioneered by [**ISTA-DASLab (`GSQ+RCO`)**](https://huggingface.co/ISTA-DASLab) — it genuinely could not have been built without their research and open-source releases.
 
-Every quant produced by FiskQ uses **100% standard GGML block formats** (`Q8_0` through `IQ1_M` + `MXFP4`) and runs out of the box in stock **`llama.cpp`**, **`Strata`**, and any compatible GGUF engine with **zero custom runtime forks**.
+Every quant produced by FiskQ uses **100% standard GGML block formats** (`Q8_0` through `IQ1_M` + `MXFP4`) and runs out of the box in stock **`llama.cpp`** (and standard GGUF frontends like Ollama / LM Studio), as well as **`Strata`**, **`vLLM`** (`vllm-gguf-plugin`), and **`SGLang`** (`--load-format gguf`) wherever the backend supports the model architecture — with **zero custom quantization formats or runtime forks**.
 
 ---
 
