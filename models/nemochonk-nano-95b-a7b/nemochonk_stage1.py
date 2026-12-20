@@ -202,6 +202,7 @@ def run_nemochonk_stage1(
     out_dir: Path = DEFAULT_OUT_DIR,
     n_calib_seqs: int = 512,
     gptaq_beta: float = 0.25,
+    stream_ckpt_every: int = 10,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_gguf = out_dir / f"NemoChonk-Nano-95B-A7B-FiskQ-{tier_name}-S1.gguf"
@@ -291,16 +292,18 @@ def run_nemochonk_stage1(
             acc_a.update(cq, cf, is_second_half=((s0 // bs) % 2 == 1))
         Hr_a, Hd_a, Heff_a, _ = acc_a.finalize(gptaq_beta=gptaq_beta)
         in_projs = ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight") if is_gdp else ("attn_q.weight", "attn_k.weight", "attn_v.weight")
+        in_fmts = tuple(alloc[f"blk.{il}.{sfx}"] for sfx in in_projs if f"blk.{il}.{sfx}" in alloc)
+        h_cache_a = eng.prepare_projection_cache(Hr_a, in_fmts) if in_fmts else None
         for sfx in in_projs:
             gn = f"blk.{il}.{sfx}"
             if gn not in alloc:
                 continue
             fmt = alloc[gn]
             W = w_fp[sfx].float()
-            raw, Wq = eng.quantize_cd_vp(fmt, W, Hr_a, Hd_a, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W, Heff_a))
+            raw, Wq = eng.quantize_cd_vp(fmt, W, Hr_a, Hd_a, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W, Heff_a), h_cache=h_cache_a)
             blk_raw[gn] = raw.cpu()
             w_q[sfx] = Wq.to(torch.bfloat16)
-        del acc_a, Hr_a, Hd_a, Heff_a
+        del acc_a, Hr_a, Hd_a, Heff_a, h_cache_a
 
         # --- Step 2: Mixer output projection (Split-Half EB Hessian + Offline Channel Smoothing on GDP ssm_norm!) ---
         o_in = w_fp["attn_output.weight"].shape[1]
@@ -541,34 +544,43 @@ def run_nemochonk_stage1(
                 print(f"    [MoE L{il:02d}] 512 experts ({fmt_eu}/{fmt_ed}) in {time.time()-t_exp:.1f}s ({'native MXFP4 passthrough' if (fmt_eu == 'MXFP4' and fmt_ed == 'MXFP4') else 'local'})", flush=True)
 
                 # 3e. Quantize ffn_latent_up using exact routed output Hessian (post-ffn_routed_norm)!
-                # Compute routed_acc for both FP and Q cleanly chunked on GPU
-                lat_fp_acc = torch.zeros((N_tok, lat), dtype=torch.float32)
-                lat_q_acc = torch.zeros((N_tok, lat), dtype=torch.float32)
-                flat_w = top_w_all.reshape(-1)[order]
+                # Accumulate routed_acc directly on GPU (eliminates 1024 CPU index_add_ stalls & duplicate MXFP4 copies!)
+                lat_fp_acc = torch.zeros((N_tok, lat), device=dev, dtype=torch.float32)
+                lat_q_acc = torch.zeros((N_tok, lat), device=dev, dtype=torch.float32)
+                zq_dev = zq_all.to(dev, non_blocking=True)
+                zf_dev = zf_all.to(dev, non_blocking=True)
+                t_sorted_dev = t_sorted.to(dev, non_blocking=True)
+                flat_w_dev = top_w_all.reshape(-1)[order].to(dev, non_blocking=True)
+                same_up = (Wuq_all is W_up_cpu)
+                same_dn = (Wdq_all is W_dn_cpu)
                 for ei in range(gg.n_expert):
                     p0, p1 = offsets[ei], offsets[ei + 1]
                     if p0 == p1:
                         continue
-                    toks = t_sorted[p0:p1]
-                    wts = flat_w[p0:p1].to(dev).unsqueeze(-1)
+                    toks = t_sorted_dev[p0:p1]
+                    wts = flat_w_dev[p0:p1].unsqueeze(-1)
+                    wu_fp_e = W_up_cpu[ei].to(dev, non_blocking=True)
+                    wd_fp_e = W_dn_cpu[ei].to(dev, non_blocking=True)
+                    wu_q_e = wu_fp_e if same_up else Wuq_all[ei].to(dev, non_blocking=True)
+                    wd_q_e = wd_fp_e if same_dn else Wdq_all[ei].to(dev, non_blocking=True)
                     # Q expert
-                    zq = zq_all.index_select(0, toks).to(dev)
-                    aq = softcap_squared_relu(F.linear(zq, Wuq_all[ei].to(dev)), gg.relu_clamp)
-                    yq = F.linear(aq, Wdq_all[ei].to(dev)).float() * wts
-                    lat_q_acc.index_add_(0, toks, yq.cpu())
+                    zq = zq_dev.index_select(0, toks)
+                    aq = softcap_squared_relu(F.linear(zq, wu_q_e), gg.relu_clamp)
+                    yq = F.linear(aq, wd_q_e).float() * wts
+                    lat_q_acc.index_add_(0, toks, yq)
                     # FP expert
-                    zf = zf_all.index_select(0, toks).to(dev)
-                    af = softcap_squared_relu(F.linear(zf, W_up_cpu[ei].to(dev)), gg.relu_clamp)
-                    yf = F.linear(af, W_dn_cpu[ei].to(dev)).float() * wts
-                    lat_fp_acc.index_add_(0, toks, yf.cpu())
+                    zf = zf_dev.index_select(0, toks)
+                    af = softcap_squared_relu(F.linear(zf, wu_fp_e), gg.relu_clamp)
+                    yf = F.linear(af, wd_fp_e).float() * wts
+                    lat_fp_acc.index_add_(0, toks, yf)
+                del zq_dev, zf_dev, t_sorted_dev, flat_w_dev
 
                 acc_lu = v11.SplitHessianAccumulator(lat, dev)
                 rn_w = w_fp["ffn_routed_norm.weight"]
-                half_tok = N_tok // 2
                 for t0_i in range(0, N_tok, 8192):
                     t1_i = min(t0_i + 8192, N_tok)
-                    lf = rms_norm(lat_fp_acc[t0_i:t1_i].to(dev, dtype=torch.bfloat16), rn_w, gg.rms_eps)
-                    lq = rms_norm(lat_q_acc[t0_i:t1_i].to(dev, dtype=torch.bfloat16), rn_w, gg.rms_eps)
+                    lf = rms_norm(lat_fp_acc[t0_i:t1_i].to(torch.bfloat16), rn_w, gg.rms_eps)
+                    lq = rms_norm(lat_q_acc[t0_i:t1_i].to(torch.bfloat16), rn_w, gg.rms_eps)
                     acc_lu.update(lq, lf, is_second_half=((t0_i // 8192) % 2 == 1))
                 Hr_lu, Hd_lu, Heff_lu, _ = acc_lu.finalize(gptaq_beta=gptaq_beta)
                 gn_lu = f"blk.{il}.ffn_latent_up.weight"; fmt_lu = alloc[gn_lu]
@@ -586,8 +598,8 @@ def run_nemochonk_stage1(
                     hq = wide_read(smq, w_q["hc_ffn_read.weight"], w_q["ffn_norm.weight"], gg.rms_eps)
                     sh_f = F.linear(softcap_squared_relu(F.linear(hf, w_fp["ffn_up_shexp.weight"]), gg.relu_clamp), w_fp["ffn_down_shexp.weight"])
                     sh_q = F.linear(softcap_squared_relu(F.linear(hq, w_q["ffn_up_shexp.weight"]), gg.relu_clamp), w_q["ffn_down_shexp.weight"])
-                    rt_f = F.linear(rms_norm(lat_fp_acc[t0_i:t1_i].to(dev, dtype=torch.bfloat16), rn_w, gg.rms_eps), w_fp["ffn_latent_up.weight"]).view(s1 - s0, seq_len, D)
-                    rt_q = F.linear(rms_norm(lat_q_acc[t0_i:t1_i].to(dev, dtype=torch.bfloat16), rn_w, gg.rms_eps), w_q["ffn_latent_up.weight"]).view(s1 - s0, seq_len, D)
+                    rt_f = F.linear(rms_norm(lat_fp_acc[t0_i:t1_i].to(torch.bfloat16), rn_w, gg.rms_eps), w_fp["ffn_latent_up.weight"]).view(s1 - s0, seq_len, D)
+                    rt_q = F.linear(rms_norm(lat_q_acc[t0_i:t1_i].to(torch.bfloat16), rn_w, gg.rms_eps), w_q["ffn_latent_up.weight"]).view(s1 - s0, seq_len, D)
                     S_fp[s0:s1].copy_(wide_write(smf, w_fp["hc_ffn_mix.weight"], w_fp["hc_ffn_write.weight"], sh_f + rt_f).cpu())
                     S_q[s0:s1].copy_(wide_write(smq, w_q["hc_ffn_mix.weight"], w_q["hc_ffn_write.weight"], sh_q + rt_q).cpu())
                 del lat_fp_acc, lat_q_acc, zq_all, zf_all, top_idx_all, top_w_all, Wuq_all, Wdq_all, W_up_cpu, W_dn_cpu
@@ -611,13 +623,15 @@ def run_nemochonk_stage1(
                 S_fp[s0:s1].copy_(wide_write(sf0, w_fp["hc_attn_mix.weight"], w_fp["hc_attn_write.weight"], yf).cpu())
                 S_q[s0:s1].copy_(wide_write(sq0, w_q["hc_attn_mix.weight"], w_q["hc_attn_write.weight"], yq).cpu())
 
-        # Atomic per-block checkpoint so pausing/restarting NEVER loses progress!
+        # Save quantized block tensor bytes; only dump the 12.9 GB running_streams.pt every `stream_ckpt_every` blocks
+        # (saving 12.9 GB every block = 515 GB/tier throttles GCE Persistent Disk IOPS down to ~35 MB/s!)
         tmp_blk = blk_ckpt.with_suffix(".pt.tmp")
         torch.save(blk_raw, tmp_blk)
         os.replace(tmp_blk, blk_ckpt)
-        tmp_st = state_pt.with_suffix(".pt.tmp")
-        torch.save({"next_il": il + 1, "S_fp": S_fp, "S_q": S_q}, tmp_st)
-        os.replace(tmp_st, state_pt)
+        if stream_ckpt_every > 0 and ((il + 1) % stream_ckpt_every == 0) and (il + 1 < gg.n_trunk):
+            tmp_st = state_pt.with_suffix(".pt.tmp")
+            torch.save({"next_il": il + 1, "S_fp": S_fp, "S_q": S_q}, tmp_st)
+            os.replace(tmp_st, state_pt)
 
         del w_fp, w_q, blk_raw
         torch.cuda.empty_cache()

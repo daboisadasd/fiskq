@@ -193,6 +193,7 @@ def main():
     ap.add_argument("--keep-local", action="store_true", help="Keep local finished GGUF after upload")
     ap.add_argument("--rebuild-existing", action="store_true", help="Rebuild & re-upload tiers even if already present on HF/Drive or locally")
     ap.add_argument("--resume-ckpt", action="store_true", help="With --rebuild-existing, keep existing Stage 1 block checkpoints (ckpt_<tier>) to resume mid-tier")
+    ap.add_argument("--stream-ckpt-every", type=int, default=10, help="Save 12.9 GB running_streams.pt only every N blocks (default 10; 0 disables stream dump to avoid GCE disk throttling)")
     ap.add_argument("--no-drive", action="store_true")
     args = ap.parse_args()
 
@@ -317,6 +318,7 @@ def main():
             cache_dir=cache_dir,
             out_dir=out_dir,
             n_calib_seqs=args.n_calib_seqs,
+            stream_ckpt_every=args.stream_ckpt_every,
         )
         ckpt_dir = out_dir / f"ckpt_{t}"
         if ckpt_dir.exists():
