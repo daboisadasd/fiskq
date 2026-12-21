@@ -525,6 +525,10 @@ def quantize_one_qwen4_layer_v7(
             raw, W_gq = v9.qronos_iq_alt_refine(eng, fmt, W_g, H_reg1, H_diag1, HW_t, sweeps=_sweeps_for(fmt), refine_passes=1, h_cache=h_cache1)
         else:
             raw, W_gq = eng.quantize_cd_vp(fmt, W_g, H_reg1, H_diag1, sweeps=_sweeps_for(fmt), HW_target=HW_t, h_cache=h_cache1)
+        if v10_h11_refit:
+            raw, W_gq, _ = v9.refit_superblock_d_inplace(
+                fmt, raw, W_gq, H_reg1, (HW_t if HW_t is not None else torch.mm(W_g, H_reg1)), ridge=1e-2,
+            )
         if writer is not None:
             writer.write_tensor(gname, raw)
         if hf_n == "linear_attn.in_proj_z":
@@ -596,6 +600,10 @@ def quantize_one_qwen4_layer_v7(
         raw_ao, W_gq = v9.qronos_iq_alt_refine(eng, fmt_ao, W_g, Hr_u, Hd_u, HW_t, sweeps=_sweeps_for(fmt_ao), refine_passes=1)
     else:
         raw_ao, W_gq = eng.quantize_cd_vp(fmt_ao, W_g, Hr_u, Hd_u, sweeps=_sweeps_for(fmt_ao), HW_target=HW_t)
+    if v10_h11_refit:
+        raw_ao, W_gq, _ = v9.refit_superblock_d_inplace(
+            fmt_ao, raw_ao, W_gq, Hr_u, (HW_t if HW_t is not None else torch.mm(W_g, Hr_u)), ridge=1e-2,
+        )
     if writer is not None:
         writer.write_tensor(ao_gname, raw_ao)
     mods[ao_name].weight.copy_((W_gq[:, inv_v_perm].contiguous() if is_lin else W_gq).to(torch.bfloat16))

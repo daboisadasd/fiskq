@@ -813,7 +813,7 @@ def qronos_iq_alt_refine_batch(
 
 
 @torch.no_grad()
-def refit_superblock_d_inplace(
+def _refit_single_d_inplace(
     fmt: str,
     raw_u8: torch.Tensor,
     Q_f: torch.Tensor,
@@ -893,6 +893,40 @@ def refit_superblock_d_inplace(
         raw_out = raw_dev if raw_u8.device == dev else raw_dev.to(raw_u8.device)
         return raw_out, Q_out, n_acc
     return raw_u8, Qf, 0
+
+
+@torch.no_grad()
+def refit_superblock_d_inplace(
+    fmt: str,
+    raw_u8: torch.Tensor,
+    Q_f: torch.Tensor,
+    H_gram: torch.Tensor,
+    C_gram: torch.Tensor,
+    ridge: float = 1e-2,
+    clamp_range: tuple[float, float] = (0.70, 1.40),
+    enable_v15: bool = True,
+    scale_passes: int = 2,
+    code_passes: int = 2,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """
+    FiskQ V15 Post-Qronos Full-Hessian Joint Scale+Code Polish (default ON, strictly monotonic):
+      - Full-D×D correlated integer sub-block scale CD across all 12 sub-block GGUF formats
+      - Exact closed-form FP16 super-block (d) and 2-scale (d, dmin) refit
+      - NVRTC Full-H discrete code CD for Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, and IQ4_XS
+    Set `enable_v15=False` only for legacy single-d H11 debugging.
+    """
+    if enable_v15:
+        import v15_scale_cd as v15
+        if fmt in v15.SINGLE_LS_SPEC or fmt in v15.TWO_SCALE_SPEC:
+            return v15.refine_v15_inplace(
+                fmt, raw_u8, Q_f, H_gram, C_gram,
+                scale_passes=scale_passes,
+                code_passes=code_passes,
+                ridge=ridge,
+                clamp_range=clamp_range,
+                single_d_refit_fn=_refit_single_d_inplace,
+            )
+    return _refit_single_d_inplace(fmt, raw_u8, Q_f, H_gram, C_gram, ridge=ridge, clamp_range=clamp_range)
 
 
 # ===========================================================================
