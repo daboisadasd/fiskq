@@ -148,22 +148,23 @@ def _load_any_2d_tensor(
 
     # Standard Q8_0 (8) and 256-weight K/IQ formats via fast CUDA unpacker
     raw, fmt, _, _ = tkrq4v7.read_gguf_quant_v7(gguf_path, data_start, tmap, gname, fh=fh)
+    unpack_dev = eng.device
     if fmt == "Q8_0":
-        W = q4f.unpack_q8_0(raw.to(device))
+        W = q4f.unpack_q8_0(raw.to(unpack_dev))
         W = _apply_gguf_to_hf_perm(W, perm_mode, inv_perm_i32, qk_rows)
-        return W.to(dtype).contiguous()
+        return W.to(device=device, dtype=dtype).contiguous()
 
     if raw.shape[0] > 32768:
         out = torch.empty((raw.shape[0], raw.shape[1] * 256), device=device, dtype=dtype)
         for r0 in range(0, raw.shape[0], 32768):
             r1 = min(raw.shape[0], r0 + 32768)
-            out[r0:r1].copy_(eng.unpack_scaled_bf16_any(fmt, raw[r0:r1].to(device), want_hf=True)[0].to(dtype))
+            out[r0:r1].copy_(eng.unpack_scaled_bf16_any(fmt, raw[r0:r1].to(unpack_dev), want_hf=True)[0].to(device=device, dtype=dtype))
         return out
 
     W_hf, _, _ = eng.unpack_scaled_bf16_any(
-        fmt, raw.to(device), perm_mode=perm_mode, inv_perm_i32=inv_perm_i32, qk_rows=qk_rows, want_hf=True
+        fmt, raw.to(unpack_dev), perm_mode=perm_mode, inv_perm_i32=inv_perm_i32, qk_rows=qk_rows, want_hf=True
     )
-    return W_hf.to(dtype).contiguous()
+    return W_hf.to(device=device, dtype=dtype).contiguous()
 
 
 def _trunk40_bytes(tmap: dict) -> int:
