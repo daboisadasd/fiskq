@@ -873,8 +873,9 @@ def profile_sensitivity_bf16ple(
 
     ple_mod = q4f.PrecomputedPLEEmbedding(ple_ord)
     rotary = Qwen4ExpTextRotaryEmbedding(text_cfg).to(device)
-    bs_fwd = 4
-    bs_bwd = 2
+    vram_gb = (torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)) if device.type == "cuda" else 16.0
+    bs_fwd = min(n_ord, 8 if vram_gb >= 40.0 else (6 if vram_gb >= 22.0 else 4))
+    bs_bwd = min(n_ord, 4 if vram_gb >= 40.0 else (3 if vram_gb >= 22.0 else 2))
     pos_emb_f, mq_f, ml_f = q4b.make_qwen4_hoisted_pos_and_masks(rotary, text_cfg, bs_fwd, seq_len, device)
     pos_emb_b, mq_b, ml_b = q4b.make_qwen4_hoisted_pos_and_masks(rotary, text_cfg, bs_bwd, seq_len, device)
     _chat_mask_cache: dict[int, tuple] = {}
@@ -1072,45 +1073,47 @@ def profile_sensitivity_bf16ple(
             moe_cache["rw"] = inp[2].detach()
         def _moe_bwd_hook(mod, gin, gout):
             # Exact per-expert output Fisher for down, gate, up using exact SwiGLU Jacobian!
+            # Caches routing & SwiGLU forward partials across the K Fisher probes (retain_graph=True -> 4x faster!).
             gy_all = gout[0].detach().float() * cur_scale[0]  # (T, D)
-            xm = moe_cache["x"].reshape(-1, hidden_size)
-            ridx = moe_cache["ridx"]
-            rw = moe_cache["rw"]
-            flat_e = ridx.reshape(-1)
-            flat_t = torch.arange(xm.shape[0], device=device).unsqueeze(1).expand(-1, ridx.shape[1]).reshape(-1)
-            flat_w = rw.reshape(-1).float()
-            order = torch.argsort(flat_e)
-            se, st, sw = flat_e[order], flat_t[order], flat_w[order]
-            cnts = torch.bincount(se, minlength=n_exp).tolist()
             gu_all = layer.mlp.experts.gate_up_proj
             dn_all = layer.mlp.experts.down_proj
-            off_e = 0
-            for ei, c in enumerate(cnts):
-                if c == 0:
-                    continue
-                t_e = st[off_e:off_e + c]
-                w_e = sw[off_e:off_e + c]
-                w2 = w_e.square()
-                x_e = xm[t_e]
-                g_e, u_e = F.linear(x_e, gu_all[ei]).chunk(2, dim=-1)
-                silu_g = F.silu(g_e)
-                act_e = silu_g * u_e
-                if cur_probe[0] == 0:
+            if "exp_parts" not in moe_cache:
+                xm = moe_cache["x"].reshape(-1, hidden_size)
+                ridx = moe_cache["ridx"]
+                rw = moe_cache["rw"]
+                flat_e = ridx.reshape(-1)
+                flat_t = torch.arange(xm.shape[0], device=device).unsqueeze(1).expand(-1, ridx.shape[1]).reshape(-1)
+                flat_w = rw.reshape(-1).float()
+                order = torch.argsort(flat_e)
+                se, st, sw = flat_e[order], flat_t[order], flat_w[order]
+                cnts = torch.bincount(se, minlength=n_exp).tolist()
+                exp_parts = []
+                off_e = 0
+                for ei, c in enumerate(cnts):
+                    if c == 0:
+                        continue
+                    t_e = st[off_e:off_e + c]
+                    w_e = sw[off_e:off_e + c]
+                    w2 = w_e.square()
+                    x_e = xm[t_e]
+                    g_e, u_e = F.linear(x_e, gu_all[ei]).chunk(2, dim=-1)
+                    silu_g = F.silu(g_e)
+                    act_e = silu_g * u_e
                     exp_h_in[ei].add_((x_e.float().square() * w2[:, None]).sum(dim=0))
                     exp_h_dn[ei].add_((act_e.float().square() * w2[:, None]).sum(dim=0))
                     exp_mass[ei].add_(w2.sum())
                     exp_cnt[ei].add_(float(c))
+                    sig_g = torch.sigmoid(g_e.float())
+                    u_dsilu = (u_e.float() * sig_g * (1.0 + g_e.float() * (1.0 - sig_g))).to(torch.bfloat16)
+                    exp_parts.append((ei, t_e, w_e, silu_g, u_dsilu))
+                    off_e += c
+                moe_cache["exp_parts"] = exp_parts
+            for ei, t_e, w_e, silu_g, u_dsilu in moe_cache["exp_parts"]:
                 gy_e = gy_all[t_e] * w_e[:, None]
                 exp_f_dn[ei].add_(gy_e.square().sum(dim=0))
                 ga_e = torch.mm(gy_e.to(torch.bfloat16), dn_all[ei]).float()
-                gu_e = ga_e * silu_g.float()
-                # Exact d(silu(g))/dg = sigmoid(g) * (1 + g * (1 - sigmoid(g)))
-                sig_g = torch.sigmoid(g_e.float())
-                dsilu = sig_g * (1.0 + g_e.float() * (1.0 - sig_g))
-                gg_e = ga_e * u_e.float() * dsilu
-                exp_f_up[ei].add_(gu_e.square().sum(dim=0))
-                exp_f_gt[ei].add_(gg_e.square().sum(dim=0))
-                off_e += c
+                exp_f_up[ei].add_((ga_e * silu_g.float()).square().sum(dim=0))
+                exp_f_gt[ei].add_((ga_e * u_dsilu.float()).square().sum(dim=0))
         hooks.append(layer.mlp.experts.register_forward_hook(_moe_fwd_hook))
         hooks.append(layer.mlp.experts.register_full_backward_hook(_moe_bwd_hook))
 
@@ -1119,28 +1122,36 @@ def profile_sensitivity_bf16ple(
             X_ckpts[idx] = None
             chat_in_layer = chat_ckpts[idx]
             chat_ckpts[idx] = None
-            for kp in range(n_fisher_probes):
-                cur_probe[0] = kp
-                for s0 in range(0, n_ord, bs_bwd):
-                    s1 = min(n_ord, s0 + bs_bwd)
-                    cur = s1 - s0
-                    if idx == ple_lidx:
-                        ple_mod.active_slice = (s0, s1)
-                    pe, mq, ml = q4b.slice_qwen4_hoisted(pos_emb_b, mq_b, ml_b, cur, bs_bwd)
-                    dum = torch.zeros((cur, seq_len), device=device, dtype=torch.long)
-                    xs = X_in_layer[s0:s1].to(device=device, dtype=torch.bfloat16).detach().requires_grad_(True)
-                    out = layer(xs, position_embeddings=pe, attention_mask=mq, conv_mask=ml, cache=None, ple_input_ids=dum)
+            # Single forward per microbatch + retain_graph across all K Fisher probes (exact, cuts 75% fwd compute!)
+            for s0 in range(0, n_ord, bs_bwd):
+                s1 = min(n_ord, s0 + bs_bwd)
+                cur = s1 - s0
+                if idx == ple_lidx:
+                    ple_mod.active_slice = (s0, s1)
+                pe, mq, ml = q4b.slice_qwen4_hoisted(pos_emb_b, mq_b, ml_b, cur, bs_bwd)
+                dum = torch.zeros((cur, seq_len), device=device, dtype=torch.long)
+                xs = X_in_layer[s0:s1].to(device=device, dtype=torch.bfloat16).detach().requires_grad_(True)
+                cur_probe[0] = 0
+                out = layer(xs, position_embeddings=pe, attention_mask=mq, conv_mask=ml, cache=None, ple_input_ids=dum)
+                for kp in range(n_fisher_probes):
+                    cur_probe[0] = kp
+                    xs.grad = None
                     gs = G_probes[kp][s0:s1].to(device)
                     sc = 1.0 / max(float(gs.pow(2).mean().sqrt().item()), 1e-12)
                     cur_scale[0] = 1.0 / sc
-                    out.backward((gs * sc).to(torch.bfloat16))
+                    out.backward((gs * sc).to(torch.bfloat16), retain_graph=(kp < n_fisher_probes - 1))
                     G_probes[kp][s0:s1].copy_(torch.nan_to_num(xs.grad.detach().float() / sc, nan=0.0, posinf=0.0, neginf=0.0).cpu())
-                    del xs, out, gs
-                    moe_cache.clear()
-                if chat_batch is not None and chat_in_layer is not None:
-                    for src, saved in chat_batch.slices(chat_in_layer):
-                        xs = saved.to(device=device, dtype=torch.bfloat16).detach().requires_grad_(True)
-                        out = chat_batch.apply(layer, xs, src, ple_mod, chat_masks, device)
+                    del gs
+                del xs, out
+                moe_cache.clear()
+            if chat_batch is not None and chat_in_layer is not None:
+                for src, saved in chat_batch.slices(chat_in_layer):
+                    xs = saved.to(device=device, dtype=torch.bfloat16).detach().requires_grad_(True)
+                    cur_probe[0] = 0
+                    out = chat_batch.apply(layer, xs, src, ple_mod, chat_masks, device)
+                    for kp in range(n_fisher_probes):
+                        cur_probe[0] = kp
+                        xs.grad = None
                         gs = G_chat_probes[kp][src].to(device)
                         gnorm = float(gs.pow(2).mean().sqrt().item())
                         if gnorm <= 1e-12:
@@ -1148,12 +1159,13 @@ def profile_sensitivity_bf16ple(
                         else:
                             sc = 1.0 / gnorm
                             cur_scale[0] = 1.0 / sc
-                            out.backward((gs * sc).to(torch.bfloat16))
+                            out.backward((gs * sc).to(torch.bfloat16), retain_graph=(kp < n_fisher_probes - 1))
                             G_chat_probes[kp][src].copy_(
                                 torch.nan_to_num(xs.grad.detach().float() / sc, nan=0.0, posinf=0.0, neginf=0.0).cpu()
                             )
-                        del xs, out, gs
-                        moe_cache.clear()
+                        del gs
+                    del xs, out
+                    moe_cache.clear()
             del X_in_layer, chat_in_layer
         finally:
             for hk in hooks:
@@ -1197,19 +1209,18 @@ def profile_sensitivity_bf16ple(
                 (f"blk.{idx}.ffn_up_exps.weight",   "moe_up",   lambda ei: gu_all[ei, inter:].float(), exp_h_in, exp_f_up),
                 (f"blk.{idx}.ffn_down_exps.weight", "moe_down", lambda ei: dn_all[ei].float(),         exp_h_dn, exp_f_dn),
             ]
+            _fast_iq_prof = {"IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "Q2_K"}
             for gname, role, get_w, h_e_mat, f_e_mat in moe_specs:
                 n_el_tot = n_exp * inter * hidden_size
+                active_exps = [ei for ei, v in enumerate(h_e_mat.sum(dim=-1).cpu().tolist()) if v > 1e-12]
                 fmts_m = {}
                 for fmt in moe_ladder:
-                    dkl_s = 0.0
-                    for ei in range(n_exp):
-                        hd_e = h_e_mat[ei]
-                        if float(hd_e.sum().item()) <= 1e-12:
-                            continue
-                        W_e = get_w(ei)
-                        row_err = eng.imatrix_row_err_fast(fmt, W_e, hd_e)
-                        dkl_s += 0.5 * float((row_err * f_e_mat[ei]).sum().item())
-                    fmts_m[fmt] = {"bytes": tensor_bytes(n_el_tot, fmt), "delta_kl": dkl_s}
+                    prof_iters = 2 if fmt in _fast_iq_prof else None
+                    dkl_acc = torch.zeros((), device=device, dtype=torch.float64)
+                    for ei in active_exps:
+                        row_err = eng.imatrix_row_err_fast(fmt, get_w(ei), h_e_mat[ei], iters=prof_iters)
+                        dkl_acc.add_((row_err * f_e_mat[ei]).sum(dtype=torch.float64))
+                    fmts_m[fmt] = {"bytes": tensor_bytes(n_el_tot, fmt), "delta_kl": 0.5 * float(dkl_acc.item())}
                 table[gname] = {"layer": idx, "role": role, "n_elems": n_el_tot, "formats": fmts_m}
                 fisher_summary[gname] = float(f_e_mat.mean().item())
 

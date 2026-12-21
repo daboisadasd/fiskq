@@ -754,7 +754,7 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
         qidx = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.int16)
         num_g = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.float32)
         den_g = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.float32)
-        for _ in range(iters):
+        for it in range(iters):
             db = (d.unsqueeze(-1) * (0.5 + ls) * 0.25).contiguous()
             self._launch_1d(self.fn_im_8d_i16, d_out * n_sb * 32, [
                 ctypes.c_uint64(W_abs.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
@@ -777,6 +777,8 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
             e0 = ((d.unsqueeze(-1) * sf_fin).square() * den16 - 2.0 * d.unsqueeze(-1) * sf_fin * num16).sum(dim=-1)
             e1 = ((d_ref.unsqueeze(-1) * sf_fin).square() * den16 - 2.0 * d_ref.unsqueeze(-1) * sf_fin * num16).sum(dim=-1)
             d = torch.where(e1 < e0, d_ref, d)
+            if it == iters - 1:
+                d, ls = self._diophantine_odd_scale_opt(num16, den16, db_opt, d, ls, 0.25, 0.5, 1.0)
         if return_stats:
             db_fin = d.unsqueeze(-1) * (0.5 + ls) * 0.25
             return (w2_sub - 2.0 * db_fin * num16 + (db_fin * db_fin) * den16).clamp(min=0.0).sum(dim=(-1, -2))

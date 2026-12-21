@@ -4471,6 +4471,46 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
             return (w2_sub - 2.0 * db_fin * num16 + (db_fin * db_fin) * den16).clamp(min=0.0).sum(dim=(-1, -2))
         return qidx, sidx, ls.to(torch.uint8), d
 
+    @staticmethod
+    @torch.no_grad()
+    def _diophantine_odd_scale_opt(
+        num: torch.Tensor,
+        den: torch.Tensor,
+        db_opt: torch.Tensor,
+        d_cur: torch.Tensor,
+        ls_cur: torch.Tensor,
+        mult_scale: float,
+        add_const: float,
+        mul_const: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Vectorized 7-pt Diophantine odd-integer superblock scale resonance (strictly monotonic!)."""
+        d_base = (db_opt.amax(dim=-1) / (mult_scale * (add_const + mul_const * 15.0))).clamp(min=FP16_MIN_D, max=65504.0)
+        mults = torch.tensor((0.70, 0.80, 0.90, 1.00, 1.12, 1.25, 1.40), device=num.device, dtype=torch.float32)
+        # Evaluate all 7 candidates in one batched broadcast: (7, d_out, n_sb[, n_sub])
+        dc = (d_base.unsqueeze(0) * mults.view(-1, 1, 1)).clamp(min=FP16_MIN_D, max=65504.0)
+        db_u = db_opt.unsqueeze(0)
+        num_u = num.unsqueeze(0)
+        den_u = den.unsqueeze(0)
+        inv_mc = 1.0 / mul_const
+        for _ in range(2):
+            lsc = ((db_u / (mult_scale * dc.unsqueeze(-1)).clamp(min=1e-12) - add_const) * inv_mc).round().clamp(0.0, 15.0)
+            sfc = mult_scale * (add_const + mul_const * lsc)
+            dc = ((num_u * sfc).sum(dim=-1) / (den_u * sfc * sfc).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0)
+        dc = dc.to(torch.float16).float()
+        lsc = ((db_u / (mult_scale * dc.unsqueeze(-1)).clamp(min=1e-12) - add_const) * inv_mc).round().clamp(0.0, 15.0)
+        sfc = mult_scale * (add_const + mul_const * lsc)
+        dbc = dc.unsqueeze(-1) * sfc
+        errs = (dbc * dbc * den_u - 2.0 * dbc * num_u).sum(dim=-1)  # (7, d_out, n_sb)
+        best_err, best_k = errs.min(dim=0)
+        # Strict monotonic check against baseline (d_cur, ls_cur)
+        sf0 = mult_scale * (add_const + mul_const * ls_cur)
+        db0 = d_cur.unsqueeze(-1) * sf0
+        err0 = (db0 * db0 * den - 2.0 * db0 * num).sum(dim=-1)
+        win = best_err < err0
+        d_best = dc.gather(0, best_k.unsqueeze(0)).squeeze(0)
+        ls_best = lsc.gather(0, best_k.unsqueeze(0).unsqueeze(-1).expand(1, -1, -1, ls_cur.shape[-1])).squeeze(0)
+        return torch.where(win, d_best, d_cur), torch.where(win.unsqueeze(-1), ls_best, ls_cur)
+
     @torch.no_grad()
     def _imatrix_iq2s_v3(self, W_fp32, H_diag, iters=4, return_stats=False):
         dev = W_fp32.device
@@ -4495,7 +4535,7 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
         den_g = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.float32)
         total_groups = d_out * n_sb * 32
 
-        for _ in range(iters):
+        for it in range(iters):
             db = (d.unsqueeze(-1) * (0.5 + ls) * 0.25).contiguous()
             self._launch_1d(self.fn_im_8d_i16, total_groups, [
                 ctypes.c_uint64(W_abs.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
@@ -4513,6 +4553,8 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                 d = ((num16 * sf).sum(dim=-1) / (den16 * sf * sf).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0)
             d = d.to(torch.float16).float()
             ls = ((db_opt / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+            if it == iters - 1:
+                d, ls = self._diophantine_odd_scale_opt(num16, den16, db_opt, d, ls, 0.25, 0.5, 1.0)
 
         if return_stats:
             db_fin = d.unsqueeze(-1) * (0.5 + ls) * 0.25
@@ -4589,7 +4631,7 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
         den_g = torch.empty((d_out, n_sb, 64), device=dev, dtype=torch.float32)
         total_groups = d_out * n_sb * 64
 
-        for _ in range(iters):
+        for it in range(iters):
             db = (d.unsqueeze(-1) * (1.0 + 2.0 * ls)).contiguous()
             self._launch_1d(self.fn_im_4d_i16, total_groups, [
                 ctypes.c_uint64(W_abs.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
@@ -4608,6 +4650,8 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                 d = ((num32 * sf).sum(dim=-1) / (den32 * sf * sf).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0)
             d = d.to(torch.float16).float()
             ls = (((db_opt / d.unsqueeze(-1).clamp(min=1e-12)) - 1.0) * 0.5).round().clamp(0.0, 15.0)
+            if it == iters - 1:
+                d, ls = self._diophantine_odd_scale_opt(num32, den32, db_opt, d, ls, 1.0, 1.0, 2.0)
 
         if return_stats:
             db_fin = d.unsqueeze(-1) * (1.0 + 2.0 * ls)

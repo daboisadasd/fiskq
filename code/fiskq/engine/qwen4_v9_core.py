@@ -781,14 +781,16 @@ def qronos_iq_alt_refine_batch(
                     d_obj_sub = (dQ_sub * (torch.bmm(dQ_sub, S_sub) + 2.0 * QH_minus_A[:, :, c0:c1].index_select(0, lb_t))).sum(dim=-1)
                     accept_sub = (d_obj_sub < -1e-9) & torch.isfinite(d_obj_sub) & (~same.index_select(0, lb_t))
                     if bool(accept_sub.any().item()):
-                        for li, bi in enumerate(live_b):
-                            acc_b = accept_sub[li]
-                            if bool(acc_b.any().item()):
-                                idx_a = acc_b.nonzero().flatten()
-                                dQ_a = dQ_sub[li, idx_a]
-                                Qf[bi, idx_a, c0:c1] = Q_cf_sub[li, idx_a]
-                                raw_out[bi, idx_a, j:j + 1, :] = raw_sub[li, idx_a]
-                                QH_minus_A[bi, idx_a] = QH_minus_A[bi, idx_a] + dQ_a @ H_stack[bi, c0:c1, :]
+                        acc_3d = accept_sub.unsqueeze(-1)
+                        dQ_acc = torch.where(acc_3d, dQ_sub, torch.zeros_like(dQ_sub))
+                        Qf_sub = torch.where(acc_3d, Q_cf_sub, Q_old_sub)
+                        raw_prev_sub = raw_out.index_select(0, lb_t)[:, :, j:j + 1, :]
+                        raw_new_sub = torch.where(acc_3d.unsqueeze(-1), raw_sub, raw_prev_sub)
+                        H_sub = H_stack.index_select(0, lb_t)[:, c0:c1, :]
+                        dQH_sub = torch.bmm(dQ_acc, H_sub)
+                        Qf[lb_t, :, c0:c1] = Qf_sub
+                        raw_out[lb_t, :, j:j + 1, :] = raw_new_sub
+                        QH_minus_A[lb_t] = QH_minus_A.index_select(0, lb_t) + dQH_sub
                 else:
                     Z_j = torch.cholesky_solve(rhs_j.transpose(1, 2), L_blocks[:, j]).transpose(1, 2).contiguous()
                     # Part 1 #4: Dedicated 1-superblock batched H24 fast path (zero cache/perm/baddbmm)
@@ -801,15 +803,12 @@ def qronos_iq_alt_refine_batch(
                     accept = (d_obj < -1e-9) & torch.isfinite(d_obj)
                     if same is not None:
                         accept = accept & (~same)
-                    if bool(accept.any().item()):
-                        for bi in range(B):
-                            acc_b = accept[bi]
-                            if bool(acc_b.any().item()):
-                                idx_a = acc_b.nonzero().flatten()
-                                dQ_a = dQ[bi, idx_a]
-                                Qf[bi, idx_a, c0:c1] = Q_cf[bi, idx_a]
-                                raw_out[bi, idx_a, j:j + 1, :] = raw_cand[bi, idx_a]
-                                QH_minus_A[bi, idx_a] = QH_minus_A[bi, idx_a] + dQ_a @ H_stack[bi, c0:c1, :]
+                    # Vectorized batched accept update (0 per-expert .item() GPU syncs!)
+                    acc_3d = accept.unsqueeze(-1)
+                    dQ_acc = torch.where(acc_3d, dQ, torch.zeros_like(dQ))
+                    Qf[:, :, c0:c1] = torch.where(acc_3d, Q_cf, Q_old)
+                    raw_out[:, :, j:j + 1, :] = torch.where(acc_3d.unsqueeze(-1), raw_cand, raw_out[:, :, j:j + 1, :])
+                    QH_minus_A = QH_minus_A + torch.bmm(dQ_acc, H_stack[:, c0:c1, :])
         return raw_out, Qf
 
 

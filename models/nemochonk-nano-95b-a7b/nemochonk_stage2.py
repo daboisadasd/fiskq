@@ -240,7 +240,8 @@ def run_nemochonk_stage2(
     grad_accum: int = 4,
     code_flips: bool = True,
     s1_kl: float | None = None,
-    flip_min_kl: float = 0.01,
+    flip_min_kl: float = 0.04,
+    prox_l2: float = 0.05,
 ) -> Path:
     t0 = time.time()
     if out_gguf is None:
@@ -404,6 +405,7 @@ def run_nemochonk_stage2(
         ],
         betas=(0.9, 0.95),
         eps=1e-8,
+        fused=(dev.type == "cuda"),
     )
     all_params = scale_params + exp_params + norm_params + hc_params + ssm_params
     warmup = max(1, min(5, steps // 6))
@@ -551,6 +553,14 @@ def run_nemochonk_stage2(
 
         torch.nn.utils.clip_grad_norm_(all_params, 1.0)
         opt.step()
+        if prox_l2 > 0.0:
+            lr_sc_cur = opt.param_groups[0]["lr"]
+            lr_ex_cur = opt.param_groups[1]["lr"]
+            with torch.no_grad():
+                for p in scale_params:
+                    p.add_(1.0 - p, alpha=lr_sc_cur * prox_l2)
+                for p in exp_params:
+                    p.add_(1.0 - p, alpha=lr_ex_cur * prox_l2)
         sched.step()
         if step >= ema_start:
             with torch.no_grad():
@@ -603,7 +613,7 @@ def run_nemochonk_stage2(
                     bm[s_key].fill_(1.0)
 
     # V11+ Upgrade 4 & 5: Val-Gated 2-Fold Consensus Sub-Block (sc,m) + Discrete Code Flips!
-    supported_cf = {"Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_XS"}
+    supported_cf = {"Q3_K", "Q4_K", "Q5_K", "Q6_K"}
     if code_flips and gpu_raw_cache:
         t_cf = time.time()
         val_d = torch.load(cache_dir / "teacher_nemochonk_f07_val.pt", map_location="cpu", weights_only=False)
@@ -714,7 +724,7 @@ def run_nemochonk_stage2(
                         if fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
                             r_cur, n_sb = v11.proximal_subblock_updates_k(fmt, r_cur, ga, gb, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.02)
                             nf_tot += n_sb
-                        if fmt in ("Q3_K", "Q4_K", "Q5_K", "IQ4_XS"):
+                        if fmt in ("Q3_K", "Q4_K", "Q5_K"):
                             r_cur, nf = v11.proximal_code_flips_any(fmt, r_cur, ga, gb, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
                             nf_tot += nf
                         if nf_tot > 0:

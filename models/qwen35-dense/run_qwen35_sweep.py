@@ -118,6 +118,7 @@ def main():
     ap.add_argument("--keep-local", action="store_true", help="Keep finished local GGUFs after HF upload")
     ap.add_argument("--keep-safetensors", action="store_true", help="Keep raw HF safetensors after BF16 GGUF conversion")
     ap.add_argument("--rebuild-existing", action="store_true", help="Rebuild tiers even if already present on HF")
+    ap.add_argument("--boomerang", action="store_true", help="V12 FiskQ-Boomerang closed-loop (S1->S2->S1-ReQuant->S2) for sub-4-bit tiers (s1_kl >= 0.05)")
     ap.add_argument("--multi-gpu", action="store_true", help="EXPERIMENTAL: use all visible local CUDA GPUs (Stage 1 parallel projections + Stage 2 pipeline split)")
     ap.add_argument("--devices", type=int, nargs="+", default=None, help="EXPERIMENTAL: explicit local CUDA device indices, e.g. --devices 0 1")
     args = ap.parse_args()
@@ -211,6 +212,34 @@ def main():
         if args.steps > 0:
             s2_gguf = q35.run_stage2_tier(s1_gguf, cache_dir, steps=args.steps, devices=devices, s1_kl=float(ev_s1["mean_kl"]))
             ev_s2 = q35.evaluate_gguf_kl(s2_gguf, cache_dir)
+            if args.boomerang and float(ev_s1["mean_kl"]) >= 0.05 and float(ev_s2["mean_kl"]) < float(ev_s1["mean_kl"]):
+                print(f"[Boomerang:{t}] Sub-4-bit tier (s1_kl={ev_s1['mean_kl']:.5f}) -> running closed-loop S1-ReQuant -> V12-S2!", flush=True)
+                scale_ratios = q35.extract_boomerang_scale_ratios(s1_gguf, s2_gguf)
+                b_s1 = out_dir / f"{model_prefix}-{t}-boomS1.gguf"
+                b_s2 = out_dir / f"{model_prefix}-{t}-boomS2.gguf"
+                q35.run_stage1_tier(
+                    t, alloc_paths[t], bf16_gguf, cache_dir, out_dir,
+                    model_prefix=model_prefix, devices=devices,
+                    scale_mul_map=scale_ratios, out_gguf_override=b_s1,
+                )
+                ev_bs1 = q35.evaluate_gguf_kl(b_s1, cache_dir)
+                q35.run_stage2_tier(
+                    b_s1, cache_dir, out_gguf=b_s2, steps=max(25, int(args.steps * 0.75)),
+                    devices=devices, s1_kl=float(ev_bs1["mean_kl"]),
+                )
+                ev_bs2 = q35.evaluate_gguf_kl(b_s2, cache_dir)
+                if b_s1.exists():
+                    b_s1.unlink()
+                if ev_bs2["mean_kl"] < ev_s2["mean_kl"]:
+                    print(f"[Boomerang:{t}] WON! mean_kl {ev_s2['mean_kl']:.5f} -> {ev_bs2['mean_kl']:.5f}", flush=True)
+                    if s2_gguf.exists():
+                        s2_gguf.unlink()
+                    os.replace(b_s2, s2_gguf)
+                    ev_s2 = ev_bs2
+                else:
+                    print(f"[Boomerang:{t}] Kept standard S2 ({ev_s2['mean_kl']:.5f} <= {ev_bs2['mean_kl']:.5f})", flush=True)
+                    if b_s2.exists():
+                        b_s2.unlink()
         else:
             s2_gguf, ev_s2 = s1_gguf, ev_s1
 

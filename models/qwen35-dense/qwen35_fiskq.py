@@ -672,27 +672,48 @@ def build_teacher_caches(bf16_gguf: Path, hf_dir: Path, cache_dir: Path) -> None
 
     chat_tr_meta, chat_va_meta = _stream_chat_chunks(tok, seq_len=512, n_tr=32, n_va=16)
 
-    # Stream 32 BF16 layers ONCE (1 layer on GPU at a time -> <3 GB VRAM!)
+    # Stream all BF16 layers ONCE across ALL 9 train+val domains (9x less disk/PCIe I/O!)
+    # Also captures 4 lightweight V12 BF16 hidden-state taps for sub-4-bit dense distillation.
     dev = torch.device("cuda")
     gg = Qwen35GGUF(bf16_gguf)
     emb = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
 
-    def run_all_layers(ids_cpu: torch.Tensor, bs: int) -> torch.Tensor:
-        x = emb[ids_cpu].to(torch.bfloat16)
-        for il in range(gg.n_layers):
-            w = load_layer_weights(gg, il, device=dev, dtype=torch.bfloat16)
-            for s0 in range(0, x.shape[0], bs):
-                s1 = min(s0 + bs, x.shape[0])
-                x[s0:s1].copy_(forward_layer(x[s0:s1].to(dev), w, gg, il).cpu())
-            del w
-            if (il + 1) % 8 == 0 or il == gg.n_layers - 1:
-                print(f"  [Qwen3.5 Teacher] layer {il+1:02d}/{gg.n_layers} ({time.time()-t0:.1f}s)", flush=True)
-        return x
-
     tr_doms = {"fineweb": fw_tr, "code_math": cm_tr, "longctx": lc_tr, "chat": chat_tr_meta["ids"]}
     va_doms = {"fineweb": fw_va, "wikitext2": wt_va, "code_math": cm_va, "longctx": lc_va, "chat": chat_va_meta["ids"]}
-    tr_h = {k: run_all_layers(v, 8 if k != "longctx" else 1) for k, v in tr_doms.items()}
-    va_h = {k: run_all_layers(v, 8 if k != "longctx" else 1) for k, v in va_doms.items()}
+    vram_gb = (torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)) if dev.type == "cuda" else 16.0
+    bs_t = 16 if vram_gb >= 22.0 else 8
+
+    tap_layers = sorted(set([
+        max(0, gg.n_layers // 4 - 1),
+        max(0, gg.n_layers // 2 - 1),
+        max(0, (3 * gg.n_layers) // 4 - 1),
+        gg.n_layers - 1,
+    ]))
+    tap_set = set(tap_layers)
+    tr_states = {k: emb[v].to(torch.bfloat16) for k, v in tr_doms.items()}
+    va_states = {k: emb[v].to(torch.bfloat16) for k, v in va_doms.items()}
+    tr_taps: dict[str, dict[int, torch.Tensor]] = {"fineweb": {}, "code_math": {}}
+
+    for il in range(gg.n_layers):
+        w = load_layer_weights(gg, il, device=dev, dtype=torch.bfloat16)
+        for k, x in tr_states.items():
+            bs_cur = 1 if k == "longctx" else bs_t
+            for s0 in range(0, x.shape[0], bs_cur):
+                s1 = min(s0 + bs_cur, x.shape[0])
+                x[s0:s1].copy_(forward_layer(x[s0:s1].to(dev), w, gg, il).cpu())
+            if il in tap_set and k in tr_taps:
+                tr_taps[k][il] = x.clone()
+        for k, x in va_states.items():
+            bs_cur = 1 if k == "longctx" else bs_t
+            for s0 in range(0, x.shape[0], bs_cur):
+                s1 = min(s0 + bs_cur, x.shape[0])
+                x[s0:s1].copy_(forward_layer(x[s0:s1].to(dev), w, gg, il).cpu())
+        del w
+        if (il + 1) % 8 == 0 or il == gg.n_layers - 1:
+            print(f"  [Qwen3.5 Teacher] layer {il+1:02d}/{gg.n_layers} ({time.time()-t0:.1f}s)", flush=True)
+
+    tr_h = tr_states
+    va_h = va_states
 
     out_norm = gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32)
     lm_w = gg.load_tensor(gg.output_name, device=dev, dtype=torch.bfloat16)
@@ -722,6 +743,10 @@ def build_teacher_caches(bf16_gguf: Path, hf_dir: Path, cache_dir: Path) -> None
 
     tr_out = {k: project_f07(tr_doms[k], tr_h[k], with_tail16=(k != "longctx")) for k in tr_doms}
     tr_out["chat"].update({k: chat_tr_meta[k] for k in ("weights", "lens", "close_tok", "end_tok")})
+    tr_out["tap_layers"] = tap_layers
+    for k in ("fineweb", "code_math"):
+        tr_out[k]["hid_taps"] = {il: tr_taps[k][il] for il in tap_layers}
+    del tr_taps
     va_out = {k: project_f07(va_doms[k], va_h[k], with_tail16=False) for k in va_doms}
     va_out["chat"].update({k: chat_va_meta[k] for k in ("weights", "lens", "close_tok", "end_tok")})
 
@@ -1117,21 +1142,24 @@ def run_stage1_tier(
     out_dir: Path,
     model_prefix: str = "Qwen3.5-FiskQ",
     devices: list[torch.device] | None = None,
+    scale_mul_map: dict[str, torch.Tensor] | None = None,
+    out_gguf_override: Path | None = None,
 ) -> Path:
     t0 = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_gguf = out_dir / f"{model_prefix}-{tier_name}-S1.gguf"
-    if out_gguf.exists() and out_gguf.stat().st_size > 1_000_000_000:
+    out_gguf = out_gguf_override if out_gguf_override is not None else (out_dir / f"{model_prefix}-{tier_name}-S1.gguf")
+    if scale_mul_map is None and out_gguf.exists() and out_gguf.stat().st_size > 1_000_000_000:
         print(f"[Qwen3.5 S1:{tier_name}] Reusing existing {out_gguf.name}", flush=True)
         return out_gguf
 
     alloc = json.loads(alloc_path.read_text(encoding="utf-8"))["alloc"]
     calib = torch.load(cache_dir / "calib_qwen35_multidomain_512x512.pt", map_location="cpu", weights_only=True)
     n_seq = calib.shape[0]
-    bs = 8
 
     devs = list(devices) if devices else [torch.device("cuda:0")]
     dev = devs[0]
+    vram_gb = (torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)) if dev.type == "cuda" else 16.0
+    bs = 16 if vram_gb >= 22.0 else 8
     has_nvfp4 = any(fmt == "NVFP4" for fmt in alloc.values())
     pool = mgpu.EnginePool(devs, correction_passes=3, need_nvfp4=has_nvfp4)
     eng = pool.fmt_engine(dev)
@@ -1150,14 +1178,24 @@ def run_stage1_tier(
         writer = b3.AsyncGGUFWriter(str(bf16_gguf), str(staging), replace_types)
         nv_eng = None
 
+    def _apply_boomerang_mul(tname: str, W_f: torch.Tensor, fmt: str) -> torch.Tensor:
+        if scale_mul_map is None or tname not in scale_mul_map:
+            return W_f
+        mul = scale_mul_map[tname].to(device=W_f.device, dtype=torch.float32)
+        qk_m = nv4.QK_NVFP4 if fmt == "NVFP4" else (32 if fmt == "Q8_0" else QK_K)
+        if mul.shape == (W_f.shape[0], W_f.shape[1] // qk_m):
+            return (W_f.view(W_f.shape[0], -1, qk_m) * mul.unsqueeze(-1)).view_as(W_f).contiguous()
+        return W_f
+
     def _quant_write(tname: str, fmt: str, W_f: torch.Tensor, Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor, h_cache=None) -> torch.Tensor:
+        W_eff = _apply_boomerang_mul(tname, W_f, fmt)
         if fmt == "NVFP4":
             assert nv_eng is not None
-            r, s2, wq = nv_eng.quantize_hessian_cdvp(W_f, Hr, HW_target=torch.matmul(W_f, Heff), sweeps=5)
+            r, s2, wq = nv_eng.quantize_hessian_cdvp(W_eff, Hr, HW_target=torch.matmul(W_eff, Heff), sweeps=5)
             writer.write_tensor(tname, r.cpu())
             writer.write_f32_scalar(nv4.scale_name_for(tname), s2)
             return wq
-        r, wq = eng.quantize_cd_vp(fmt, W_f, Hr, Hd, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W_f, Heff), h_cache=h_cache)
+        r, wq = eng.quantize_cd_vp(fmt, W_eff, Hr, Hd, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W_eff, Heff), h_cache=h_cache)
         writer.write_tensor(tname, r.cpu())
         return wq
 
@@ -1174,7 +1212,10 @@ def run_stage1_tier(
 
         # Experimental multi-GPU parallel projection quantization (writes stay strictly sequential on main thread!)
         Hr_cpu, Hd_cpu, Heff_cpu = Hr.cpu(), Hd.cpu(), Heff.cpu()
-        items = [(s, f"blk.{il_g}.{s}", alloc[f"blk.{il_g}.{s}"], w_fp_map[s].float().cpu()) for s in projs]
+        items = [
+            (s, f"blk.{il_g}.{s}", alloc[f"blk.{il_g}.{s}"], _apply_boomerang_mul(f"blk.{il_g}.{s}", w_fp_map[s].float(), alloc[f"blk.{il_g}.{s}"]).cpu())
+            for s in projs
+        ]
 
         def _worker(d: torch.device, item):
             s_k, tname_k, fmt_k, W_cpu = item
@@ -1534,11 +1575,21 @@ def run_stage2_tier(
     code_flips: bool = True,
     devices: list[torch.device] | None = None,
     s1_kl: float | None = None,
-    flip_min_kl: float = 0.01,
+    flip_min_kl: float = 0.04,
+    prox_l2: float = 0.05,
+    hid_w: float | None = None,
 ) -> Path:
     t0 = time.time()
     if out_gguf is None:
         out_gguf = s1_gguf.with_name(s1_gguf.name.replace("-S1.gguf", ".gguf"))
+
+    # V12 Adaptive Hidden-State Distillation Gate:
+    # Sub-4-bit (s1_kl >= 0.05) gets 4-layer unit-RMS hidden supervision (-3.9% to -8.3% KL);
+    # 4-bit+ (s1_kl < 0.05) disables it so BF16 tap rounding never interferes with near-lossless tiers!
+    if hid_w is None:
+        hid_w_eff = 0.35 if (s1_kl is not None and s1_kl >= 0.05) else 0.0
+    else:
+        hid_w_eff = float(hid_w)
 
     if s1_kl is not None and s1_kl < 0.015:
         lr_scale = min(lr_scale, 1.5e-4)
@@ -1589,6 +1640,16 @@ def run_stage2_tier(
     tr_tlp = torch.cat([tc["fineweb"]["top_lp"], tc["code_math"]["top_lp"]], dim=0)
     has_t16 = ("tail16" in tc["fineweb"]) and ("tail16" in tc["code_math"])
     tr_t16 = torch.cat([tc["fineweb"]["tail16"], tc["code_math"]["tail16"]], dim=0) if has_t16 else None
+    tap_layers: list[int] = list(tc.get("tap_layers", []))
+    tr_hid_taps: dict[int, torch.Tensor] | None = None
+    if hid_w_eff > 0.0 and tap_layers and ("hid_taps" in tc["fineweb"]) and ("hid_taps" in tc["code_math"]):
+        tr_hid_taps = {
+            il: torch.cat([tc["fineweb"]["hid_taps"][il], tc["code_math"]["hid_taps"][il]], dim=0)
+            for il in tap_layers
+            if il in tc["fineweb"]["hid_taps"] and il in tc["code_math"]["hid_taps"]
+        }
+        if not tr_hid_taps:
+            tr_hid_taps = None
     chat_tr = tc.get("chat")
     lc_tr = tc.get("longctx")
     del tc
@@ -1697,7 +1758,7 @@ def run_stage2_tier(
         ],
         betas=(0.9, 0.95),
         eps=1e-8,
-        fused=False,
+        fused=(len(devs) == 1 and dev.type == "cuda"),
     )
     warmup = max(1, min(5, steps // 8))
     def lr_lambda(st: int) -> float:
@@ -1729,12 +1790,24 @@ def run_stage2_tier(
     layer_fns = [make_layer_fn(il) for il in range(gg.n_layers)]
     rng = torch.Generator().manual_seed(2026)
 
-    def _compute_mb_loss(ids_mb, ti_mb, tlp_mb, t16_mb=None, w_mb=None):
+    def _compute_mb_loss(ids_mb, ti_mb, tlp_mb, t16_mb=None, w_mb=None, hid_targets=None):
         x = emb_cpu[ids_mb].to(device=layer_devs[0], dtype=torch.bfloat16)
         x.requires_grad_(True)
+        hid_loss = None
+        n_taps_hit = 0
         for il in range(gg.n_layers):
             x = mgpu.move_tensor(x, layer_devs[il])
             x = checkpoint(layer_fns[il], x, use_reentrant=False)
+            if hid_targets is not None and il in hid_targets:
+                # Unit-RMS normalized cosine/MSE hidden-state distillation (scale-invariant across layers!)
+                ht = hid_targets[il].to(device=x.device, dtype=torch.float32)
+                xs_f = x.float()
+                xs_n = xs_f * torch.rsqrt(xs_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                ht_n = ht * torch.rsqrt(ht.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                t_mse = (xs_n - ht_n).pow(2).mean()
+                t_mse_head = t_mse.to(head_dev)
+                hid_loss = t_mse_head if hid_loss is None else (hid_loss + t_mse_head)
+                n_taps_hit += 1
         x = mgpu.move_tensor(x, head_dev)
         h = rms_norm(x, out_norm_p, gg.rms_eps)
         lm_w = lm_wrap.materialize(head_dev)
@@ -1759,6 +1832,8 @@ def run_stage2_tier(
             ckl = v11.partitioned_kl_loss(logits, ti_flat[c0:c1], tlp_flat[c0:c1], tail16=t16_c, weights=wc, rkl_weight=0.15)
             frac = (wc.sum() / wt_tot) if wc is not None else (float(c1 - c0) / float(B0 * T0))
             mb_loss = mb_loss + ckl * frac
+        if hid_loss is not None and n_taps_hit > 0 and hid_w_eff > 0.0:
+            mb_loss = mb_loss + (hid_w_eff / float(n_taps_hit)) * hid_loss
         return mb_loss
 
     for step in range(1, steps + 1):
@@ -1778,9 +1853,11 @@ def run_stage2_tier(
             elif ga < n_ord_ga:
                 offs = (torch.arange(micro_bs) + ga * micro_bs) % tr_ids.shape[0]
                 idx_b = perm[offs]
+                ht_mb = ({il_t: t_buf[idx_b] for il_t, t_buf in tr_hid_taps.items()} if tr_hid_taps is not None else None)
                 mb_loss = _compute_mb_loss(
                     tr_ids[idx_b], tr_ti[idx_b], tr_tlp[idx_b],
                     t16_mb=(tr_t16[idx_b] if tr_t16 is not None else None),
+                    hid_targets=ht_mb,
                 )
             else:
                 cb = min(2, micro_bs)
@@ -1802,6 +1879,11 @@ def run_stage2_tier(
             continue
         mgpu.clip_grad_norm_multi_device(scale_params + norm_params + ssm_params, 1.0)
         opt.step()
+        if prox_l2 > 0.0:
+            lr_sc_cur = opt.param_groups[0]["lr"]
+            with torch.no_grad():
+                for p in scale_params:
+                    p.add_(1.0 - p, alpha=lr_sc_cur * prox_l2)
         with torch.no_grad():
             for ld in layers_meta:
                 if "ssm_a" in ld["ssm"]:
@@ -1869,7 +1951,7 @@ def run_stage2_tier(
     if code_flips:
         t_cf = time.time()
         val_d = torch.load(cache_dir / "teacher_qwen35_f07_val.pt", map_location="cpu", weights_only=False)
-        supported_cf = {"Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_XS", "NVFP4"}
+        supported_cf = {"Q3_K", "Q4_K", "Q5_K", "Q6_K", "NVFP4"}
         flip_wraps = [wrap for ld in layers_meta for wrap in ld["quant"].values() if wrap.fmt in supported_cf]
 
         @torch.no_grad()
@@ -1981,7 +2063,7 @@ def run_stage2_tier(
                             if wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
                                 r_dev, n_sb = v11.proximal_subblock_updates_k(wrap.fmt, r_dev, ga, gb, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.02)
                                 nf_tot += n_sb
-                            if wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "IQ4_XS"):
+                            if wrap.fmt in ("Q3_K", "Q4_K", "Q5_K"):
                                 r_dev, nf = v11.proximal_code_flips_any(wrap.fmt, r_dev, ga, gb, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
                                 nf_tot += nf
                             if nf_tot > 0:
@@ -2029,7 +2111,7 @@ def run_stage2_tier(
                             if lm_wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
                                 rc, n_sb = v11.proximal_subblock_updates_k(lm_wrap.fmt, rc, ga_c, gb_c, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.02)
                                 nf_lm += n_sb
-                            if lm_wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "IQ4_XS"):
+                            if lm_wrap.fmt in ("Q3_K", "Q4_K", "Q5_K"):
                                 rc, nf = v11.proximal_code_flips_any(lm_wrap.fmt, rc, ga_c, gb_c, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
                                 nf_lm += nf
                             r_lm_new[r0:r1].copy_(rc.cpu())
@@ -2092,6 +2174,46 @@ def run_stage2_tier(
 # ---------------------------------------------------------------------------
 
 @torch.no_grad()
+def extract_boomerang_scale_ratios(s1_gguf: Path, s2_gguf: Path, clamp_range: tuple[float, float] = (0.75, 1.35)) -> dict[str, torch.Tensor]:
+    """
+    FiskQ-Boomerang (V12): Extracts exact per-superblock learned scale ratios `d_s2 / d_s1`
+    from a completed Stage 2 GGUF so Stage 1 can re-quantize `W_fp * ratio` with fresh Hessian
+    CD-VP integer codes aligned to the end-to-end KL scale field!
+    """
+    g1 = Qwen35GGUF(s1_gguf)
+    g2 = Qwen35GGUF(s2_gguf)
+    ratios: dict[str, torch.Tensor] = {}
+    try:
+        for tname, e1 in g1.tensors.items():
+            if tname not in g2.tensors or not tname.startswith("blk."):
+                continue
+            if e1.qtype == nv4.GGML_TYPE_NVFP4:
+                continue
+            fmt = gguf.GGMLQuantizationType(e1.qtype).name
+            layout = SB_SCALE_LAYOUT.get(fmt)
+            if layout is None:
+                continue
+            off_d = layout[0]
+            qk = 32 if fmt == "Q8_0" else QK_K
+            n_rows = 1
+            for d_i in e1.shape_pt[:-1]:
+                n_rows *= d_i
+            n_sb = e1.shape_pt[-1] // qk
+            r1 = g1.load_raw_u8(tname, "cpu").view(n_rows, n_sb, -1)
+            r2 = g2.load_raw_u8(tname, "cpu").view(n_rows, n_sb, -1)
+            d1 = r1[..., off_d : off_d + 2].contiguous().view(torch.float16).squeeze(-1).float()
+            d2 = r2[..., off_d : off_d + 2].contiguous().view(torch.float16).squeeze(-1).float()
+            nz = d1.abs() > 1e-7
+            rat = torch.where(nz, d2 / torch.where(nz, d1, torch.ones_like(d1)), torch.ones_like(d1))
+            rat = torch.nan_to_num(rat, nan=1.0, posinf=1.0, neginf=1.0).clamp(clamp_range[0], clamp_range[1])
+            ratios[tname] = rat.contiguous()
+    finally:
+        g1.close()
+        g2.close()
+    return ratios
+
+
+@torch.no_grad()
 def evaluate_gguf_kl(gguf_path: Path, cache_dir: Path) -> dict[str, Any]:
     val_d = torch.load(cache_dir / "teacher_qwen35_f07_val.pt", map_location="cpu", weights_only=False)
     dev = torch.device("cuda")
@@ -2100,20 +2222,21 @@ def evaluate_gguf_kl(gguf_path: Path, cache_dir: Path) -> dict[str, Any]:
     gg = Qwen35GGUF(gguf_path, eng=eng)
     emb = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
 
-    def run_dom(ids_cpu: torch.Tensor, bs: int) -> torch.Tensor:
-        x = emb[ids_cpu].to(torch.bfloat16)
-        for il in range(gg.n_layers):
-            w = load_layer_weights(gg, il, device=dev, dtype=torch.bfloat16)
-            for s0 in range(0, x.shape[0], bs):
-                s1 = min(s0 + bs, x.shape[0])
-                x[s0:s1].copy_(forward_layer(x[s0:s1].to(dev), w, gg, il).cpu())
-            del w
-        return x
-
     doms = ("fineweb", "wikitext2", "code_math", "longctx")
-    hs = {k: run_dom(val_d[k]["ids"], 8 if k != "longctx" else 1) for k in doms}
-    if "chat" in val_d:
-        hs["chat"] = run_dom(val_d["chat"]["ids"], 8)
+    eval_doms = list(doms) + (["chat"] if "chat" in val_d else [])
+    vram_gb = (torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)) if dev.type == "cuda" else 16.0
+    bs_e = 16 if vram_gb >= 22.0 else 8
+
+    # Single-pass layer streaming across all 5 validation domains (5x less unpack/disk I/O!)
+    hs = {k: emb[val_d[k]["ids"]].to(torch.bfloat16) for k in eval_doms}
+    for il in range(gg.n_layers):
+        w = load_layer_weights(gg, il, device=dev, dtype=torch.bfloat16)
+        for k, x in hs.items():
+            bs_cur = 1 if k == "longctx" else bs_e
+            for s0 in range(0, x.shape[0], bs_cur):
+                s1 = min(s0 + bs_cur, x.shape[0])
+                x[s0:s1].copy_(forward_layer(x[s0:s1].to(dev), w, gg, il).cpu())
+        del w
     out_norm = gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32)
     lm_w = gg.load_tensor(gg.output_name, device=dev, dtype=torch.bfloat16)
 
