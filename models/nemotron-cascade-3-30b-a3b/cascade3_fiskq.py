@@ -1373,6 +1373,11 @@ def run_stage2(
 
         torch.nn.utils.clip_grad_norm_(all_params, 1.0)
         opt.step()
+        # V12 Decoupled Proximal Scale Anchor toward 1.0
+        lr_sc_cur = opt.param_groups[0]["lr"]
+        with torch.no_grad():
+            for p in scale_params + exp_params:
+                p.add_(1.0 - p, alpha=lr_sc_cur * 0.05)
         sched.step()
         if step >= ema_start:
             with torch.no_grad():

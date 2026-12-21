@@ -18,6 +18,7 @@ import torch.nn.functional as F
 
 import build_qwen38_iq3xxs_gguf as bld
 import build_qwen38_v3_sm120 as b3
+import qwen4_v9_core as v9
 import sm120_gguf_qwen4_formats as q4f
 bld.GGML_TYPE_SPEC[39] = (32, 17)  # GGML_TYPE_MXFP4 (untouched MTP blk.40 experts)
 b3.bld.GGML_TYPE_SPEC[39] = (32, 17)  # Same for AsyncGGUFWriter's imported bld module
@@ -52,6 +53,19 @@ def _sweeps_for(fmt: str) -> int:
     if fmt in ("IQ3_XXS", "IQ3_S", "Q2_K", "Q3_K"):
         return 4
     return 2
+
+
+def _quant_v13(f_eng, fmt: str, W_f: torch.Tensor, Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor, sweeps: int, h_cache=None):
+    HW_t = torch.matmul(W_f, Heff)
+    if fmt in ("Q5_K", "Q6_K"):
+        r, wq = v9.qronos_refine_projection(f_eng, fmt, W_f, Hr, Hd, HW_t, h_cache=h_cache, refine_passes=2)
+    elif fmt in v9.QRONOS_IQ_FORMATS:
+        r, wq = v9.qronos_iq_alt_refine(f_eng, fmt, W_f, Hr, Hd, HW_t, sweeps=sweeps, refine_passes=2, h_cache=h_cache)
+    else:
+        r, wq = f_eng.quantize_cd_vp(fmt, W_f, Hr, Hd, sweeps=sweeps, HW_target=HW_t, h_cache=h_cache)
+    if fmt in v9.SINGLE_D_OFFSET:
+        r, wq, _ = v9.refit_superblock_d_inplace(fmt, r, wq, Hr, HW_t, ridge=1e-2)
+    return r, wq
 
 
 def _reg_hessian(H: torch.Tensor, damp: float = 0.01) -> tuple[torch.Tensor, torch.Tensor]:
@@ -147,7 +161,7 @@ def quantize_nemochonk_experts_slice_local(
                 Hr_u, Hd_u = _reg_hessian(H_sh_g, 0.015)
                 Hfqb = H_fq_g
             Heff_u = (1.0 - gptaq_beta) * Hr_u + gptaq_beta * Hfqb
-            ru, Wuq = eng.quantize_cd_vp(fmt_up, Wu, Hr_u, Hd_u, sweeps=sw_u, HW_target=torch.matmul(Wu, Heff_u))
+            ru, Wuq = _quant_v13(eng, fmt_up, Wu, Hr_u, Hd_u, Heff_u, sweeps=sw_u)
             raw_up[i].copy_(ru.cpu())
             Wuq_bf = Wuq.to(torch.bfloat16)
             Wu_q_out[i].copy_(Wuq_bf.cpu())
@@ -183,7 +197,7 @@ def quantize_nemochonk_experts_slice_local(
             Heff_d = Hr_d
 
         Wd = W_dn_slice[i].to(dev, dtype=torch.float32)
-        rd, Wdq = eng.quantize_cd_vp(fmt_dn, Wd, Hr_d, Hd_d, sweeps=sw_d, HW_target=torch.matmul(Wd, Heff_d))
+        rd, Wdq = _quant_v13(eng, fmt_dn, Wd, Hr_d, Hd_d, Heff_d, sweeps=sw_d)
         raw_dn[i].copy_(rd.cpu())
         Wd_q_out[i].copy_(Wdq.to(torch.bfloat16).cpu())
 
@@ -302,7 +316,7 @@ def run_nemochonk_stage1(
                 gn = f"blk.{il}.{sfx}"
                 fmt = alloc[gn]
                 W = w_fp[sfx].float()
-                raw, Wq = eng.quantize_cd_vp(fmt, W, Hr_a, Hd_a, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W, Heff_a), h_cache=h_cache_a)
+                raw, Wq = _quant_v13(eng, fmt, W, Hr_a, Hd_a, Heff_a, sweeps=_sweeps_for(fmt), h_cache=h_cache_a)
                 blk_raw[gn] = raw.cpu()
                 w_q[sfx] = Wq.to(torch.bfloat16)
             del h_cache_a
@@ -313,10 +327,10 @@ def run_nemochonk_stage1(
             def _proj_worker(d: torch.device, item):
                 sfx_k, gn_k, fmt_k, W_c = item
                 Wd = W_c.to(d)
-                raw_d, Wq_d = pool.fmt_engine(d).quantize_cd_vp(
-                    fmt_k, Wd, Hr_ac.to(d), Hd_ac.to(d),
-                    sweeps=_sweeps_for(fmt_k), HW_target=torch.matmul(Wd, Heff_ac.to(d)),
-                )
+                Hr_d, Hd_d, Heff_d = Hr_ac.to(d), Hd_ac.to(d), Heff_ac.to(d)
+                f_eng_d = pool.fmt_engine(d)
+                hc_d = f_eng_d.prepare_projection_cache(Hr_d, (fmt_k,))
+                raw_d, Wq_d = _quant_v13(f_eng_d, fmt_k, Wd, Hr_d, Hd_d, Heff_d, sweeps=_sweeps_for(fmt_k), h_cache=hc_d)
                 return (sfx_k, gn_k, raw_d.cpu(), Wq_d.to(torch.bfloat16).cpu())
 
             for sfx_k, gn_k, raw_c, Wq_c in mgpu.parallel_device_map(devs, _proj_worker, items_a):
@@ -386,7 +400,7 @@ def run_nemochonk_stage1(
         gn_o = f"blk.{il}.attn_output.weight"
         fmt_o = alloc[gn_o]
         W_o = w_fp["attn_output.weight"].float()
-        raw_o, Woq = eng.quantize_cd_vp(fmt_o, W_o, Hr_o, Hd_o, sweeps=_sweeps_for(fmt_o), HW_target=torch.matmul(W_o, Heff_o))
+        raw_o, Woq = _quant_v13(eng, fmt_o, W_o, Hr_o, Hd_o, Heff_o, sweeps=_sweeps_for(fmt_o))
         blk_raw[gn_o] = raw_o.cpu()
         w_q["attn_output.weight"] = Woq.to(torch.bfloat16)
         del acc_o, Hr_o, Hd_o, Heff_o
@@ -428,7 +442,7 @@ def run_nemochonk_stage1(
                 # Dense FFN (blk.00, 01, 38, 39): 2-matrix softcap squared-relu!
                 gn_u = f"blk.{il}.ffn_up.weight"; fmt_u = alloc[gn_u]
                 Wu = w_fp["ffn_up.weight"].float()
-                ru, Wuq = eng.quantize_cd_vp(fmt_u, Wu, Hr_f, Hd_f, sweeps=_sweeps_for(fmt_u), HW_target=torch.matmul(Wu, Heff_f))
+                ru, Wuq = _quant_v13(eng, fmt_u, Wu, Hr_f, Hd_f, Heff_f, sweeps=_sweeps_for(fmt_u))
                 blk_raw[gn_u] = ru.cpu(); w_q["ffn_up.weight"] = Wuq.to(torch.bfloat16)
 
                 inter_d = w_fp["ffn_down.weight"].shape[1]
@@ -443,14 +457,14 @@ def run_nemochonk_stage1(
                 Hr_d, Hd_d, Heff_d, _ = acc_d.finalize(gptaq_beta=gptaq_beta)
                 gn_d = f"blk.{il}.ffn_down.weight"; fmt_d = alloc[gn_d]
                 Wd = w_fp["ffn_down.weight"].float()
-                rd, Wdq = eng.quantize_cd_vp(fmt_d, Wd, Hr_d, Hd_d, sweeps=_sweeps_for(fmt_d), HW_target=torch.matmul(Wd, Heff_d))
+                rd, Wdq = _quant_v13(eng, fmt_d, Wd, Hr_d, Hd_d, Heff_d, sweeps=_sweeps_for(fmt_d))
                 blk_raw[gn_d] = rd.cpu(); w_q["ffn_down.weight"] = Wdq.to(torch.bfloat16)
                 del acc_d, Hr_d, Hd_d, Heff_d
             else:
                 # 3a. Shared expert (ffn_up_shexp + ffn_down_shexp)
                 gn_su = f"blk.{il}.ffn_up_shexp.weight"; fmt_su = alloc[gn_su]
                 Wsu = w_fp["ffn_up_shexp.weight"].float()
-                rsu, Wsuq = eng.quantize_cd_vp(fmt_su, Wsu, Hr_f, Hd_f, sweeps=_sweeps_for(fmt_su), HW_target=torch.matmul(Wsu, Heff_f))
+                rsu, Wsuq = _quant_v13(eng, fmt_su, Wsu, Hr_f, Hd_f, Heff_f, sweeps=_sweeps_for(fmt_su))
                 blk_raw[gn_su] = rsu.cpu(); w_q["ffn_up_shexp.weight"] = Wsuq.to(torch.bfloat16)
 
                 inter_sh = w_fp["ffn_down_shexp.weight"].shape[1]
@@ -465,7 +479,7 @@ def run_nemochonk_stage1(
                 Hr_sd, Hd_sd, Heff_sd, _ = acc_sd.finalize(gptaq_beta=gptaq_beta)
                 gn_sd = f"blk.{il}.ffn_down_shexp.weight"; fmt_sd = alloc[gn_sd]
                 Wsd = w_fp["ffn_down_shexp.weight"].float()
-                rsd, Wsdq = eng.quantize_cd_vp(fmt_sd, Wsd, Hr_sd, Hd_sd, sweeps=_sweeps_for(fmt_sd), HW_target=torch.matmul(Wsd, Heff_sd))
+                rsd, Wsdq = _quant_v13(eng, fmt_sd, Wsd, Hr_sd, Hd_sd, Heff_sd, sweeps=_sweeps_for(fmt_sd))
                 blk_raw[gn_sd] = rsd.cpu(); w_q["ffn_down_shexp.weight"] = Wsdq.to(torch.bfloat16)
                 del acc_sd, Hr_sd, Hd_sd, Heff_sd
 
@@ -492,7 +506,7 @@ def run_nemochonk_stage1(
                 Hr_sc, Hd_sc, Heff_sc, _ = acc_sc.finalize(gptaq_beta=gptaq_beta)
                 gn_ld = f"blk.{il}.ffn_latent_down.weight"; fmt_ld = alloc[gn_ld]
                 Wld = w_fp["ffn_latent_down.weight"].float()
-                rld, Wldq = eng.quantize_cd_vp(fmt_ld, Wld, Hr_sc, Hd_sc, sweeps=_sweeps_for(fmt_ld), HW_target=torch.matmul(Wld, Heff_sc))
+                rld, Wldq = _quant_v13(eng, fmt_ld, Wld, Hr_sc, Hd_sc, Heff_sc, sweeps=_sweeps_for(fmt_ld))
                 blk_raw[gn_ld] = rld.cpu(); w_q["ffn_latent_down.weight"] = Wldq.to(torch.bfloat16)
                 del acc_sc, Hr_sc, Hd_sc, Heff_sc
 
@@ -630,7 +644,7 @@ def run_nemochonk_stage1(
                 Hr_lu, Hd_lu, Heff_lu, _ = acc_lu.finalize(gptaq_beta=gptaq_beta)
                 gn_lu = f"blk.{il}.ffn_latent_up.weight"; fmt_lu = alloc[gn_lu]
                 Wlu = w_fp["ffn_latent_up.weight"].float()
-                rlu, Wluq = eng.quantize_cd_vp(fmt_lu, Wlu, Hr_lu, Hd_lu, sweeps=_sweeps_for(fmt_lu), HW_target=torch.matmul(Wlu, Heff_lu))
+                rlu, Wluq = _quant_v13(eng, fmt_lu, Wlu, Hr_lu, Hd_lu, Heff_lu, sweeps=_sweeps_for(fmt_lu))
                 blk_raw[gn_lu] = rlu.cpu(); w_q["ffn_latent_up.weight"] = Wluq.to(torch.bfloat16)
                 del acc_lu, Hr_lu, Hd_lu, Heff_lu
 
@@ -695,10 +709,11 @@ def run_nemochonk_stage1(
     out_w_cpu = gg.load_tensor("output.weight", device="cpu", dtype=torch.bfloat16)
     fmt_lm = alloc["output.weight"]
     lm_chunks = []
+    hc_lm = eng.prepare_projection_cache(Hr_lm, (fmt_lm,))
     for r0 in range(0, out_w_cpu.shape[0], 16384):
         r1 = min(r0 + 16384, out_w_cpu.shape[0])
         W_c = out_w_cpu[r0:r1].to(dev, dtype=torch.float32)
-        rc, _ = eng.quantize_cd_vp(fmt_lm, W_c, Hr_lm, Hd_lm, sweeps=_sweeps_for(fmt_lm), HW_target=torch.matmul(W_c, Heff_lm))
+        rc, _ = _quant_v13(eng, fmt_lm, W_c, Hr_lm, Hd_lm, Heff_lm, sweeps=_sweeps_for(fmt_lm), h_cache=hc_lm)
         lm_chunks.append(rc.cpu())
     del acc_lm, Hr_lm, Hd_lm, Heff_lm
     raw_lm = torch.cat(lm_chunks, dim=0)

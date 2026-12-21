@@ -1734,10 +1734,13 @@ def run_stage2_tier(
     if lm_on_gpu:
         gpu_raw_used[head_idx] += lm_raw.numel()
     lm_wrap = QuantWeightWrapper(gg.output_name, lm_fmt, lm_raw, lm_e.shape_pt, head_dev, pool.fmt_engine(head_dev), keep_on_gpu=lm_on_gpu)
-    # If tied embeddings, keep LM scales frozen so token_embd & output stay strictly coupled
+    # V14-B: For tied single-d embeddings (IQ3_S/Q3_K/IQ4_XS/Q6_K/Q8_0), keep s_d trainable
+    # and couple it differentiably across BOTH Layer-0 input lookup AND final lm_head!
+    tied_embd_coupled = (not gg.has_output) and (lm_fmt in v9.SINGLE_D_OFFSET or lm_fmt == "Q8_0")
     if not gg.has_output:
-        lm_wrap.s_d = None
         lm_wrap.s_dm = None
+        if not tied_embd_coupled:
+            lm_wrap.s_d = None
 
     layers_meta: list[dict] = []
     scale_params: list[nn.Parameter] = [p for p in (lm_wrap.s_d, lm_wrap.s_dm) if p is not None]
@@ -1845,7 +1848,11 @@ def run_stage2_tier(
 
     def _compute_mb_loss(ids_mb, ti_mb, tlp_mb, t16_mb=None, w_mb=None, hid_targets=None):
         x = emb_cpu[ids_mb].to(device=layer_devs[0], dtype=torch.bfloat16)
-        x.requires_grad_(True)
+        if tied_embd_coupled and lm_wrap.s_d is not None:
+            sd_mb = lm_wrap.s_d.to(layer_devs[0])[ids_mb.to(layer_devs[0])]
+            x = (x.view(*x.shape[:-1], gg.n_embd // lm_qk, lm_qk) * sd_mb.to(torch.bfloat16).unsqueeze(-1)).view_as(x)
+        else:
+            x.requires_grad_(True)
         hid_loss = None
         n_taps_hit = 0
         for il in range(gg.n_layers):
@@ -1970,12 +1977,15 @@ def run_stage2_tier(
     # Fold learned (d, dmin) super-block scales into raw bytes BEFORE discrete updates!
     with torch.no_grad():
         if lm_wrap.s_d is not None:
+            sd_lm_c = lm_wrap.s_d.detach().clamp(0.5, 2.0).cpu()
             lm_wrap.raw_cpu = fold_scales_into_raw(
                 lm_wrap.raw_cpu, lm_wrap.fmt,
-                lm_wrap.s_d.detach().clamp(0.5, 2.0).cpu(),
+                sd_lm_c,
                 (lm_wrap.s_dm.detach().clamp(0.5, 2.0).cpu() if lm_wrap.s_dm is not None else None),
             )
             lm_wrap.raw_fast = lm_wrap.raw_cpu.to(lm_wrap.device) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
+            if tied_embd_coupled:
+                emb_cpu.view(emb_cpu.shape[0], gg.n_embd // lm_qk, lm_qk).mul_(sd_lm_c.to(torch.bfloat16).unsqueeze(-1))
             lm_wrap.s_d = None
             lm_wrap.s_dm = None
         for ld in layers_meta:
@@ -2201,6 +2211,8 @@ def run_stage2_tier(
         write_at("output_norm.weight", out_norm_p.detach().cpu().float().numpy().tobytes())
         if gg.has_output:
             write_at("output.weight", lm_wrap.raw_cpu.numpy().tobytes())
+        elif tied_embd_coupled:
+            write_at("token_embd.weight", lm_wrap.raw_cpu.numpy().tobytes())
         for il, ld in enumerate(layers_meta):
             for sub, p in ld["norms"].items():
                 write_at(f"blk.{il}.{sub}", p.detach().cpu().float().numpy().tobytes())

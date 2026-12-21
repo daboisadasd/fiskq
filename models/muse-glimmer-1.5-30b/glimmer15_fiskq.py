@@ -55,6 +55,7 @@ if torch.cuda.is_available():
 
 import gguf
 import build_qwen38_v3_sm120 as b3
+import qwen4_v9_core as v9
 import sm120_gguf_qwen4_formats as q4f
 
 torch.set_float32_matmul_precision("high")
@@ -765,16 +766,30 @@ def run_stage1_tier(
     emb_fp = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
     print(f"[Glimmer1.5 S1:{tier_name}] Packing token_embd.weight -> {alloc['token_embd.weight']}...", flush=True)
     emb_chunks = []
+    emb_q_cpu = torch.empty_like(emb_fp)
     for r0 in range(0, emb_fp.shape[0], 8192):
         r1 = min(r0 + 8192, emb_fp.shape[0])
-        rc, _ = eng.quantize_imatrix_fast(alloc["token_embd.weight"], emb_fp[r0:r1].to(dev, dtype=torch.float32), None)
+        rc, wqc = eng.quantize_imatrix_fast(alloc["token_embd.weight"], emb_fp[r0:r1].to(dev, dtype=torch.float32), None)
         emb_chunks.append(rc.cpu())
+        emb_q_cpu[r0:r1].copy_(wqc.to(torch.bfloat16).cpu())
     writer.write_tensor("token_embd.weight", torch.cat(emb_chunks, dim=0))
     del emb_chunks
 
     X_fp = rms_norm(emb_fp[calib].contiguous(), None, gg.rms_eps)  # [256, 512, 6656] BF16 CPU (~1.74 GB)
-    X_q = X_fp.clone()
-    del emb_fp
+    X_q = rms_norm(emb_q_cpu[calib].contiguous(), None, gg.rms_eps)
+    del emb_fp, emb_q_cpu
+
+    def _quant_v13(fmt_k: str, W_f: torch.Tensor, Hr_k: torch.Tensor, Hd_k: torch.Tensor, Heff_k: torch.Tensor, h_cache=None):
+        HW_k = torch.matmul(W_f, Heff_k)
+        if fmt_k in ("Q5_K", "Q6_K"):
+            r_k, wq_k = v9.qronos_refine_projection(eng, fmt_k, W_f, Hr_k, Hd_k, HW_k, h_cache=h_cache, refine_passes=2)
+        elif fmt_k in v9.QRONOS_IQ_FORMATS:
+            r_k, wq_k = v9.qronos_iq_alt_refine(eng, fmt_k, W_f, Hr_k, Hd_k, HW_k, sweeps=_sweeps_for(fmt_k), refine_passes=2, h_cache=h_cache)
+        else:
+            r_k, wq_k = eng.quantize_cd_vp(fmt_k, W_f, Hr_k, Hd_k, sweeps=_sweeps_for(fmt_k), HW_target=HW_k, h_cache=h_cache)
+        if fmt_k in v9.SINGLE_D_OFFSET:
+            r_k, wq_k, _ = v9.refit_superblock_d_inplace(fmt_k, r_k, wq_k, Hr_k, HW_k, ridge=1e-2)
+        return r_k, wq_k
 
     bs = 16
     for il in range(gg.n_layers):
@@ -782,12 +797,11 @@ def run_stage1_tier(
         w_fp = load_layer_weights(gg, il, device=dev, dtype=torch.bfloat16)
         w_q = {k: v for k, v in w_fp.items() if k not in QUANT_SFX}
 
-        def q_linear(sub: str, Hr: torch.Tensor, Hd: torch.Tensor, H_eff: torch.Tensor):
+        def q_linear(sub: str, Hr: torch.Tensor, Hd: torch.Tensor, H_eff: torch.Tensor, h_cache=None):
             gn = f"blk.{il}.{sub}"
             fmt = alloc[gn]
             W_f = w_fp[sub].float()
-            HW_t = torch.matmul(W_f, H_eff)
-            raw, W_dec = eng.quantize_cd_vp(fmt, W_f, Hr, Hd, sweeps=_sweeps_for(fmt), HW_target=HW_t)
+            raw, W_dec = _quant_v13(fmt, W_f, Hr, Hd, H_eff, h_cache=h_cache)
             writer.write_tensor(gn, raw.cpu())
             w_q[sub] = W_dec.to(torch.bfloat16)
 
@@ -933,10 +947,11 @@ def run_stage1_tier(
     lm_fp = gg.load_tensor("output.weight", device="cpu", dtype=torch.bfloat16)
     fmt_lm = alloc["output.weight"]
     lm_chunks = []
+    hc_lm = eng.prepare_projection_cache(Hr_lm, (fmt_lm,))
     for r0 in range(0, lm_fp.shape[0], 16384):
         r1 = min(r0 + 16384, lm_fp.shape[0])
         W_c = lm_fp[r0:r1].to(dev, dtype=torch.float32)
-        rc, _ = eng.quantize_cd_vp(fmt_lm, W_c, Hr_lm, Hd_lm, sweeps=_sweeps_for(fmt_lm), HW_target=torch.matmul(W_c, Heff_lm))
+        rc, _ = _quant_v13(fmt_lm, W_c, Hr_lm, Hd_lm, Heff_lm, h_cache=hc_lm)
         lm_chunks.append(rc.cpu())
     del acc_lm, Hr_lm, Hd_lm, Heff_lm
     writer.write_tensor("output.weight", torch.cat(lm_chunks, dim=0))
@@ -1193,6 +1208,11 @@ def run_stage2_tier(
 
         torch.nn.utils.clip_grad_norm_(scale_params + norm_params, 1.0)
         opt.step()
+        # V12 Decoupled Proximal Scale Anchor toward 1.0
+        lr_sc_cur = opt.param_groups[0]["lr"]
+        with torch.no_grad():
+            for p in scale_params:
+                p.add_(1.0 - p, alpha=lr_sc_cur * 0.05)
         sched.step()
         if step >= ema_start:
             with torch.no_grad():
