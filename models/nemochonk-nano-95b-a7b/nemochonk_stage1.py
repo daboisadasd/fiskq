@@ -63,7 +63,7 @@ def _quant_v13(f_eng, fmt: str, W_f: torch.Tensor, Hr: torch.Tensor, Hd: torch.T
         r, wq = v9.qronos_iq_alt_refine(f_eng, fmt, W_f, Hr, Hd, HW_t, sweeps=sweeps, refine_passes=2, h_cache=h_cache)
     else:
         r, wq = f_eng.quantize_cd_vp(fmt, W_f, Hr, Hd, sweeps=sweeps, HW_target=HW_t, h_cache=h_cache)
-    if fmt in v9.SINGLE_D_OFFSET:
+    if fmt in v9.V15_SUPPORTED_FORMATS:
         r, wq, _ = v9.refit_superblock_d_inplace(fmt, r, wq, Hr, HW_t, ridge=1e-2)
     return r, wq
 

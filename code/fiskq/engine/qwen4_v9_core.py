@@ -577,6 +577,9 @@ SINGLE_D_OFFSET = {
     "Q6_K":    208,
 }
 
+# All formats supported by V15 (single-scale + 2-scale Q2_K/Q4_K/Q5_K + IQ1_M)
+V15_SUPPORTED_FORMATS = frozenset(SINGLE_D_OFFSET) | frozenset({"IQ1_M", "Q2_K", "Q4_K", "Q5_K"})
+
 
 def _safe_cholesky_blocks(H_blocks: torch.Tensor) -> torch.Tensor:
     """Batched Cholesky on (n_sb, 256, 256) SPD blocks with guaranteed-valid diagonal fallback (F14 fix)."""

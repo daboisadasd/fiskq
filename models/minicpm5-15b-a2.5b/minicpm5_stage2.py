@@ -241,6 +241,7 @@ def run_minicpm5_stage2(
         ],
         betas=(0.9, 0.95),
         eps=1e-8,
+        fused=(dev.type == "cuda"),
     )
     warmup = max(1, min(5, steps // 8))
     def lr_lambda(st: int) -> float:

@@ -787,7 +787,7 @@ def run_stage1_tier(
             r_k, wq_k = v9.qronos_iq_alt_refine(eng, fmt_k, W_f, Hr_k, Hd_k, HW_k, sweeps=_sweeps_for(fmt_k), refine_passes=2, h_cache=h_cache)
         else:
             r_k, wq_k = eng.quantize_cd_vp(fmt_k, W_f, Hr_k, Hd_k, sweeps=_sweeps_for(fmt_k), HW_target=HW_k, h_cache=h_cache)
-        if fmt_k in v9.SINGLE_D_OFFSET:
+        if fmt_k in v9.V15_SUPPORTED_FORMATS:
             r_k, wq_k, _ = v9.refit_superblock_d_inplace(fmt_k, r_k, wq_k, Hr_k, HW_k, ridge=1e-2)
         return r_k, wq_k
 

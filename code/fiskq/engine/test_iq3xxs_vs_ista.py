@@ -1152,7 +1152,10 @@ def unpack_iq3_xxs(raw_bytes, grid_f32, ksigns_sgn):
     assert block_bytes == 98
     d = raw_bytes[..., :2].contiguous().view(torch.float16).view(d_out, n_sb, 1).float()
     qs = raw_bytes[..., 2:66].long()  # (d_out, n_sb, 64)
-    aux = raw_bytes[..., 66:98].contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF  # (d_out, n_sb, 8)
+    aux_u8 = raw_bytes[..., 66:98].contiguous()
+    if aux_u8.storage_offset() % 4 != 0 or any(s % 4 != 0 for s in aux_u8.stride()[:-1]):
+        aux_u8 = aux_u8.clone(memory_format=torch.contiguous_format)
+    aux = aux_u8.view(torch.int32).to(torch.int64) & 0xFFFFFFFF  # (d_out, n_sb, 8)
 
     ls = (aux >> 28) & 0x0F
     db = (d * (0.5 + ls.float()) * 0.5).unsqueeze(-1).unsqueeze(-1)  # (d_out, n_sb, 8, 1, 1)
