@@ -49,7 +49,9 @@ for p in (
 
 import gguf
 import build_qwen38_v3_sm120 as b3
+import qwen4_v9_core as v9
 import sm120_gguf_qwen4_formats as q4f
+from fiskq import v11_upgrades as v11
 
 torch.set_float32_matmul_precision("high")
 QK_K = 256
@@ -684,20 +686,34 @@ def run_stage1_tier(
         staging.unlink()
     writer = b3.AsyncGGUFWriter(str(gguf_path), str(staging), replace_types)
 
-    # Quantize token_embd.weight to Q6_K (rowwise imatrix fast!)
+    def _quant_v13(fmt_k: str, W_f: torch.Tensor, Hr_k: torch.Tensor, Hd_k: torch.Tensor, Heff_k: torch.Tensor, h_cache=None):
+        HW_k = torch.matmul(W_f, Heff_k)
+        if fmt_k in ("Q5_K", "Q6_K"):
+            r_k, wq_k = v9.qronos_refine_projection(eng, fmt_k, W_f, Hr_k, Hd_k, HW_k, h_cache=h_cache, refine_passes=2)
+        elif fmt_k in v9.QRONOS_IQ_FORMATS:
+            r_k, wq_k = v9.qronos_iq_alt_refine(eng, fmt_k, W_f, Hr_k, Hd_k, HW_k, sweeps=_sweeps_for(fmt_k), refine_passes=2, h_cache=h_cache)
+        else:
+            r_k, wq_k = eng.quantize_cd_vp(fmt_k, W_f, Hr_k, Hd_k, sweeps=_sweeps_for(fmt_k), HW_target=HW_k, h_cache=h_cache)
+        if fmt_k in v9.SINGLE_D_OFFSET:
+            r_k, wq_k, _ = v9.refit_superblock_d_inplace(fmt_k, r_k, wq_k, Hr_k, HW_k, ridge=1e-2)
+        return r_k, wq_k
+
+    # Quantize token_embd.weight to Q6_K (rowwise imatrix fast!) and propagate quantized X_q to Layer 0!
     emb_fp = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
     print(f"[MiniCPM5 S1:{tier_name}] Packing token_embd.weight -> {alloc['token_embd.weight']}...", flush=True)
     emb_chunks = []
+    emb_q_cpu = torch.empty_like(emb_fp)
     for r0 in range(0, emb_fp.shape[0], 8192):
         r1 = min(r0 + 8192, emb_fp.shape[0])
-        rc, _ = eng.quantize_imatrix_fast(alloc["token_embd.weight"], emb_fp[r0:r1].to(dev, dtype=torch.float32), None)
+        rc, wqc = eng.quantize_imatrix_fast(alloc["token_embd.weight"], emb_fp[r0:r1].to(dev, dtype=torch.float32), None)
         emb_chunks.append(rc.cpu())
+        emb_q_cpu[r0:r1].copy_(wqc.to(torch.bfloat16).cpu())
     writer.write_tensor("token_embd.weight", torch.cat(emb_chunks, dim=0))
     del emb_chunks
 
     X_fp = emb_fp[calib].contiguous()  # [512, 512, 2048] BF16 CPU (~1.07 GB)
-    X_q = X_fp.clone()
-    del emb_fp
+    X_q = emb_q_cpu[calib].contiguous()
+    del emb_fp, emb_q_cpu
 
     bs = 16
     gptaq_beta = 0.25
@@ -719,15 +735,15 @@ def run_stage1_tier(
             H_fq.addmm_(xf.T, xq, alpha=1.0 / N_tok)
         Hr, Hd = _reg_hessian(H_a, 0.01)
         H_eff = (1.0 - gptaq_beta) * Hr + gptaq_beta * H_fq
+        hc_a = eng.prepare_projection_cache(Hr, tuple(alloc[f"blk.{il}.{s}"] for s in ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight")))
         for sfx in ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight"):
             gn = f"blk.{il}.{sfx}"
             fmt = alloc[gn]
             W = w_fp[sfx].float()
-            HW_t = torch.matmul(W, H_eff)
-            raw, Wq = eng.quantize_cd_vp(fmt, W, Hr, Hd, sweeps=_sweeps_for(fmt), HW_target=HW_t)
+            raw, Wq = _quant_v13(fmt, W, Hr, Hd, H_eff, h_cache=hc_a)
             writer.write_tensor(gn, raw.cpu())
             w_q[sfx] = Wq.to(torch.bfloat16)
-        del H_a, H_fq, Hr, Hd, H_eff
+        del H_a, H_fq, Hr, Hd, H_eff, hc_a
 
         # --- Step 2: Attention Output projection (attn_output.weight) ---
         O_dim = gg.n_heads * gg.head_dim
@@ -757,7 +773,7 @@ def run_stage1_tier(
         H_eff = (1.0 - gptaq_beta) * Hr + gptaq_beta * H_ofq
         gn = f"blk.{il}.attn_output.weight"
         fmt = alloc[gn]
-        raw, Wq = eng.quantize_cd_vp(fmt, w_fp["attn_output.weight"].float(), Hr, Hd, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(w_fp["attn_output.weight"].float(), H_eff))
+        raw, Wq = _quant_v13(fmt, w_fp["attn_output.weight"].float(), Hr, Hd, H_eff)
         writer.write_tensor(gn, raw.cpu())
         w_q["attn_output.weight"] = Wq.to(torch.bfloat16)
         del H_o, H_ofq, Hr, Hd, H_eff
@@ -784,12 +800,26 @@ def run_stage1_tier(
         Heff_f = (1.0 - gptaq_beta) * Hr_f + gptaq_beta * H_ffq
 
         if il < gg.n_dense_lead:
+            # Lossless SwiGLU up <-> down channel equalization (0-ULP invariant!)
+            inter_d = w_fp["ffn_down.weight"].shape[1]
+            act_sq = torch.zeros(inter_d, device=dev, dtype=torch.float32)
+            n_act = 0
+            for s0 in range(0, min(n_seq, 64), bs):
+                s1 = min(s0 + bs, min(n_seq, 64))
+                hq = rms_norm(F_q[s0:s1].to(dev), w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
+                a_pre = (F.silu(F.linear(hq, w_fp["ffn_gate.weight"])) * F.linear(hq, w_fp["ffn_up.weight"])).float()
+                act_sq.add_(a_pre.pow(2).sum(dim=0))
+                n_act += a_pre.shape[0]
+            _, wu_eq, wd_eq = v11.equalize_swiglu_up_down((act_sq / max(1, n_act)).sqrt(), w_fp["ffn_up.weight"], w_fp["ffn_down.weight"])
+            w_fp["ffn_up.weight"] = wu_eq
+            w_fp["ffn_down.weight"] = wd_eq
+            hc_f = eng.prepare_projection_cache(Hr_f, (alloc[f"blk.{il}.ffn_gate.weight"], alloc[f"blk.{il}.ffn_up.weight"]))
             for sfx in ("ffn_gate.weight", "ffn_up.weight"):
                 gn = f"blk.{il}.{sfx}"; fmt = alloc[gn]
                 W = w_fp[sfx].float()
-                raw, Wq = eng.quantize_cd_vp(fmt, W, Hr_f, Hd_f, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W, Heff_f))
+                raw, Wq = _quant_v13(fmt, W, Hr_f, Hd_f, Heff_f, h_cache=hc_f)
                 writer.write_tensor(gn, raw.cpu()); w_q[sfx] = Wq.to(torch.bfloat16)
-            inter_d = w_fp["ffn_down.weight"].shape[1]
+            del hc_f
             H_dn = torch.zeros((inter_d, inter_d), device=dev, dtype=torch.float32)
             H_dn_fq = torch.zeros((inter_d, inter_d), device=dev, dtype=torch.float32)
             for s0 in range(0, n_seq, bs):
@@ -804,17 +834,30 @@ def run_stage1_tier(
             Heff_d = (1.0 - gptaq_beta) * Hr_d + gptaq_beta * H_dn_fq
             gn = f"blk.{il}.ffn_down.weight"; fmt = alloc[gn]
             W = w_fp["ffn_down.weight"].float()
-            raw, Wq = eng.quantize_cd_vp(fmt, W, Hr_d, Hd_d, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W, Heff_d))
+            raw, Wq = _quant_v13(fmt, W, Hr_d, Hd_d, Heff_d)
             writer.write_tensor(gn, raw.cpu()); w_q["ffn_down.weight"] = Wq.to(torch.bfloat16)
             del H_dn, H_dn_fq, Hr_d, Hd_d, Heff_d
         else:
-            # Shared expert
+            # Shared expert (+ lossless SwiGLU equalization!)
+            sh_i = w_fp["ffn_down_shexp.weight"].shape[1]
+            act_sq = torch.zeros(sh_i, device=dev, dtype=torch.float32)
+            n_act = 0
+            for s0 in range(0, min(n_seq, 64), bs):
+                s1 = min(s0 + bs, min(n_seq, 64))
+                hq = rms_norm(F_q[s0:s1].to(dev), w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
+                a_pre = (F.silu(F.linear(hq, w_fp["ffn_gate_shexp.weight"])) * F.linear(hq, w_fp["ffn_up_shexp.weight"])).float()
+                act_sq.add_(a_pre.pow(2).sum(dim=0))
+                n_act += a_pre.shape[0]
+            _, wu_eq, wd_eq = v11.equalize_swiglu_up_down((act_sq / max(1, n_act)).sqrt(), w_fp["ffn_up_shexp.weight"], w_fp["ffn_down_shexp.weight"])
+            w_fp["ffn_up_shexp.weight"] = wu_eq
+            w_fp["ffn_down_shexp.weight"] = wd_eq
+            hc_sh = eng.prepare_projection_cache(Hr_f, (alloc[f"blk.{il}.ffn_gate_shexp.weight"], alloc[f"blk.{il}.ffn_up_shexp.weight"]))
             for sfx in ("ffn_gate_shexp.weight", "ffn_up_shexp.weight"):
                 gn = f"blk.{il}.{sfx}"; fmt = alloc[gn]
                 W = w_fp[sfx].float()
-                raw, Wq = eng.quantize_cd_vp(fmt, W, Hr_f, Hd_f, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W, Heff_f))
+                raw, Wq = _quant_v13(fmt, W, Hr_f, Hd_f, Heff_f, h_cache=hc_sh)
                 writer.write_tensor(gn, raw.cpu()); w_q[sfx] = Wq.to(torch.bfloat16)
-            sh_i = w_fp["ffn_down_shexp.weight"].shape[1]
+            del hc_sh
             H_sd = torch.zeros((sh_i, sh_i), device=dev, dtype=torch.float32)
             H_sd_fq = torch.zeros((sh_i, sh_i), device=dev, dtype=torch.float32)
             for s0 in range(0, n_seq, bs):
@@ -828,7 +871,7 @@ def run_stage1_tier(
             Hr_sd, Hd_sd = _reg_hessian(H_sd, 0.01)
             gn = f"blk.{il}.ffn_down_shexp.weight"; fmt = alloc[gn]
             W = w_fp["ffn_down_shexp.weight"].float()
-            raw, Wq = eng.quantize_cd_vp(fmt, W, Hr_sd, Hd_sd, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W, (1.0 - gptaq_beta) * Hr_sd + gptaq_beta * H_sd_fq))
+            raw, Wq = _quant_v13(fmt, W, Hr_sd, Hd_sd, (1.0 - gptaq_beta) * Hr_sd + gptaq_beta * H_sd_fq)
             writer.write_tensor(gn, raw.cpu()); w_q["ffn_down_shexp.weight"] = Wq.to(torch.bfloat16)
             del H_sd, H_sd_fq, Hr_sd, Hd_sd
 
@@ -890,8 +933,15 @@ def run_stage1_tier(
                 Wg = w_fp["ffn_gate_exps.weight"][ei].float()
                 Wu = w_fp["ffn_up_exps.weight"][ei].float()
                 Wd = w_fp["ffn_down_exps.weight"][ei].float()
-                rg, Wgq = eng.quantize_cd_vp(fmt_g, Wg, Hr_e, Hd_e, sweeps=_sweeps_for(fmt_g), HW_target=torch.matmul(Wg, Heff_e))
-                ru, Wuq = eng.quantize_cd_vp(fmt_u, Wu, Hr_e, Hd_e, sweeps=_sweeps_for(fmt_u), HW_target=torch.matmul(Wu, Heff_e))
+                if n_e >= 8:
+                    # Exact lossless per-expert SwiGLU up <-> down equalization!
+                    a_pre = (F.silu(F.linear(zq, Wg.to(torch.bfloat16))) * F.linear(zq, Wu.to(torch.bfloat16))).float()
+                    act_rms_e = a_pre.pow(2).mean(dim=0).sqrt()
+                    _, Wu_eq, Wd_eq = v11.equalize_swiglu_up_down(act_rms_e, Wu, Wd)
+                    Wu, Wd = Wu_eq.float(), Wd_eq.float()
+                hc_e = eng.prepare_projection_cache(Hr_e, (fmt_g, fmt_u))
+                rg, Wgq = _quant_v13(fmt_g, Wg, Hr_e, Hd_e, Heff_e, h_cache=hc_e)
+                ru, Wuq = _quant_v13(fmt_u, Wu, Hr_e, Hd_e, Heff_e, h_cache=hc_e)
                 raw_g_3d[ei].copy_(rg.cpu()); raw_u_3d[ei].copy_(ru.cpu())
                 w_q["ffn_gate_exps.weight"][ei].copy_(Wgq.to(torch.bfloat16))
                 w_q["ffn_up_exps.weight"][ei].copy_(Wuq.to(torch.bfloat16))
@@ -908,7 +958,7 @@ def run_stage1_tier(
                     Hr_d = torch.eye(inter, device=dev, dtype=torch.float32)
                     Hd_d = torch.ones(inter, device=dev, dtype=torch.float32)
                     Heff_d = Hr_d
-                rd, Wdq = eng.quantize_cd_vp(fmt_d, Wd, Hr_d, Hd_d, sweeps=_sweeps_for(fmt_d), HW_target=torch.matmul(Wd, Heff_d))
+                rd, Wdq = _quant_v13(fmt_d, Wd, Hr_d, Hd_d, Heff_d)
                 raw_d_3d[ei].copy_(rd.cpu())
                 w_q["ffn_down_exps.weight"][ei].copy_(Wdq.to(torch.bfloat16))
 
@@ -926,19 +976,25 @@ def run_stage1_tier(
         torch.cuda.empty_cache()
         print(f"  [MiniCPM5 S1:{tier_name}] L{il:02d}/{gg.n_layers-1} done in {time.time()-t_l:.1f}s (total {(time.time()-t0)/60:.1f}m)", flush=True)
 
-    # Quantize output.weight using final post-norm Hessian!
+    # Quantize output.weight using exact correlated full D x D H_lm + GPTAQ + Qronos + H11!
     out_norm = gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32)
-    Hd_lm = torch.zeros(gg.n_embd, device=dev, dtype=torch.float32)
+    H_lm = torch.zeros((gg.n_embd, gg.n_embd), device=dev, dtype=torch.float32)
+    H_lm_fq = torch.zeros((gg.n_embd, gg.n_embd), device=dev, dtype=torch.float32)
     for s0 in range(0, n_seq, bs):
         s1 = min(s0 + bs, n_seq)
-        hq = rms_norm(X_q[s0:s1].to(dev), out_norm, gg.rms_eps).reshape(-1, gg.n_embd).float()
-        Hd_lm.add_(hq.pow(2).sum(dim=0), alpha=1.0 / N_tok)
+        hf_l = rms_norm(X_fp[s0:s1].to(dev), out_norm, gg.rms_eps).reshape(-1, gg.n_embd).float()
+        hq_l = rms_norm(X_q[s0:s1].to(dev), out_norm, gg.rms_eps).reshape(-1, gg.n_embd).float()
+        H_lm.addmm_(hq_l.T, hq_l, alpha=1.0 / N_tok)
+        H_lm_fq.addmm_(hf_l.T, hq_l, alpha=1.0 / N_tok)
+    Hr_lm, Hd_lm = _reg_hessian(H_lm, 0.01)
+    Heff_lm = (1.0 - gptaq_beta) * Hr_lm + gptaq_beta * H_lm_fq
     out_w_cpu = gg.load_tensor("output.weight", device="cpu", dtype=torch.bfloat16)
     fmt_lm = alloc["output.weight"]
+    hc_lm = eng.prepare_projection_cache(Hr_lm, (fmt_lm,))
     lm_chunks = []
-    for r0 in range(0, out_w_cpu.shape[0], 8192):
-        r1 = min(r0 + 8192, out_w_cpu.shape[0])
-        rc, _ = eng.quantize_imatrix_fast(fmt_lm, out_w_cpu[r0:r1].to(dev, dtype=torch.float32), Hd_lm)
+    for r0 in range(0, out_w_cpu.shape[0], 16384):
+        r1 = min(r0 + 16384, out_w_cpu.shape[0])
+        rc, _ = _quant_v13(fmt_lm, out_w_cpu[r0:r1].to(dev, dtype=torch.float32), Hr_lm, Hd_lm, Heff_lm, h_cache=hc_lm)
         lm_chunks.append(rc.cpu())
     writer.write_tensor("output.weight", torch.cat(lm_chunks, dim=0))
     writer.close()

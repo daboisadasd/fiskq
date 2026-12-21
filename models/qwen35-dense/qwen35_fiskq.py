@@ -1448,8 +1448,8 @@ def run_stage1_tier(
         if il % 4 == 0 or il == gg.n_layers - 1:
             print(f"  [Qwen3.5 S1:{tier_name}] L{il:02d}/{gg.n_layers-1} ({'DN' if gg.is_recr[il] else 'FA'}) in {time.time()-t_l:.1f}s (elapsed {(time.time()-t0)/60:.1f}m)", flush=True)
 
-    # Quantize output.weight (if untied) with exact full D x D Hessian CD-VP + GPTAQ!
-    if gg.has_output and "output.weight" in alloc:
+    # Quantize output.weight (if untied) OR V14-A re-pack tied token_embd.weight with exact correlated H_lm + GPTAQ + Qronos + H11!
+    if (gg.has_output and "output.weight" in alloc) or (not gg.has_output and "token_embd.weight" in alloc):
         out_norm = gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32)
         acc_lm = v11.SplitHessianAccumulator(gg.n_embd, dev)
         for s0 in range(0, n_seq, bs):
@@ -1458,17 +1458,31 @@ def run_stage1_tier(
             hq_l = rms_norm(X_q[s0:s1].to(dev), out_norm, gg.rms_eps).reshape(-1, gg.n_embd)
             acc_lm.update(hq_l, hf_l, is_second_half=((s0 // bs) % 2 == 1))
         Hr_lm, Hd_lm, Heff_lm, _ = acc_lm.finalize(gptaq_beta=0.25)
-        lm_fp = gg.load_tensor("output.weight", device="cpu", dtype=torch.bfloat16)
-        fmt_lm = alloc["output.weight"]
+        if gg.has_output:
+            tname_lm = "output.weight"
+            Hr_u, Hd_u, Heff_u = Hr_lm, Hd_lm, Heff_lm
+        else:
+            # Tied embedding: blend 65% correlated GPTAQ H_lm + 35% isotropic Layer-0 ridge (verified optimal on 1.13G & 1.41G!)
+            tname_lm = "token_embd.weight"
+            iso_w = 0.35
+            md = float(Hr_lm.diagonal().mean().clamp_min(1e-8).item())
+            eye_d = torch.eye(gg.n_embd, device=dev, dtype=torch.float32)
+            Hr_u = 0.5 * ((1.0 - iso_w) * Hr_lm + (iso_w * md) * eye_d)
+            Hr_u = Hr_u + Hr_u.T
+            Hd_u = Hr_u.diagonal().contiguous()
+            Heff_u = (1.0 - iso_w) * Heff_lm + (iso_w * md) * eye_d
+            print(f"[Qwen3.5 S1:{tier_name}] V14-A re-packing tied token_embd.weight ({alloc[tname_lm]}) with correlated H_lm + GPTAQ + Qronos + H11...", flush=True)
+        lm_fp = gg.load_tensor(tname_lm, device="cpu", dtype=torch.bfloat16)
+        fmt_lm = alloc[tname_lm]
         lm_chunks = []
-        h_cache_lm = eng.prepare_projection_cache(Hr_lm, (fmt_lm,))
+        h_cache_lm = eng.prepare_projection_cache(Hr_u, (fmt_lm,))
         for r0 in range(0, lm_fp.shape[0], 16384):
             r1 = min(r0 + 16384, lm_fp.shape[0])
             W_c = lm_fp[r0:r1].to(dev, dtype=torch.float32)
-            rc, _ = _quant_one_tensor(eng, fmt_lm, W_c, Hr_lm, Hd_lm, Heff_lm, h_cache=h_cache_lm)
+            rc, _ = _quant_one_tensor(eng, fmt_lm, W_c, Hr_u, Hd_u, Heff_u, h_cache=h_cache_lm)
             lm_chunks.append(rc.cpu())
-        writer.write_tensor("output.weight", torch.cat(lm_chunks, dim=0))
-        del acc_lm, Hr_lm, Hd_lm, Heff_lm, lm_fp, lm_chunks, out_norm
+        writer.write_tensor(tname_lm, torch.cat(lm_chunks, dim=0))
+        del acc_lm, Hr_lm, Hd_lm, Heff_lm, Hr_u, Hd_u, Heff_u, lm_fp, lm_chunks, out_norm
 
     writer.close()
     os.replace(staging, out_gguf)

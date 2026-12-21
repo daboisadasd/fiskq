@@ -314,6 +314,11 @@ def run_minicpm5_stage2(
             loss_val += float(mb_loss.item()) / grad_accum
             del x, h, lm_w, logits, lp_q
 
+        # Decoupled V12 Proximal Scale Anchor toward 1.0 (prevents scale overfitting on unseen domains!)
+        with torch.no_grad():
+            for sp in scale_params:
+                if sp.grad is not None:
+                    sp.grad.add_(sp.detach() - 1.0, alpha=0.05)
         torch.nn.utils.clip_grad_norm_(scale_params + norm_params, 1.0)
         opt.step()
         sched.step()
