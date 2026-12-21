@@ -161,8 +161,9 @@ def find_nvrtc_lib() -> str | None:
     search_dirs.append(os.path.join(os.path.dirname(torch.__file__), "lib"))
     for p in sys.path:
         if p and os.path.isdir(p):
-            search_dirs.append(os.path.join(p, "nvidia", "cuda_nvrtc", "lib"))
-            search_dirs.append(os.path.join(p, "nvidia", "cuda_nvrtc", "bin"))
+            for sub in ("cuda_nvrtc", "cu13", "cu12"):
+                search_dirs.append(os.path.join(p, "nvidia", sub, "lib"))
+                search_dirs.append(os.path.join(p, "nvidia", sub, "bin"))
     # 2) Linux / Colab standard CUDA locations & LD_LIBRARY_PATH
     for env_key in ("CUDA_HOME", "CUDA_PATH"):
         val = os.environ.get(env_key, "")
