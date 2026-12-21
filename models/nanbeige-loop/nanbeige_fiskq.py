@@ -145,34 +145,27 @@ class NanbeigeGGUF:
         self.eng = eng
         self._f = open(self.path, "rb")
         self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
-        r = gguf.GGUFReader(str(self.path))
-        self.arch = self._get_kv(r, "general.architecture", "nanbeige")
+        self.kv: dict[str, Any] = {}
+        self.tensors: dict[str, TensorEntry] = {}
+        self.data_offset = 0
+        self._parse_header()
+
+        self.arch = str(self.kv.get("general.architecture", "nanbeige"))
         p = self.arch
-        self.n_layers = int(self._get_kv(r, f"{p}.block_count"))
-        self.n_loops = int(self._get_kv(r, f"{p}.num_loops", 1))
-        self.skip_loop_final_norm = bool(self._get_kv(r, f"{p}.skip_loop_final_norm", False))
-        self.n_embd = int(self._get_kv(r, f"{p}.embedding_length"))
-        self.n_ff = int(self._get_kv(r, f"{p}.feed_forward_length"))
-        self.n_head = int(self._get_kv(r, f"{p}.attention.head_count"))
-        self.n_head_kv = int(self._get_kv(r, f"{p}.attention.head_count_kv", self.n_head))
-        self.head_dim = int(self._get_kv(r, f"{p}.attention.key_length", self.n_embd // self.n_head))
-        self.rope_theta = float(self._get_kv(r, f"{p}.rope.freq_base", 10000.0))
-        self.rms_eps = float(self._get_kv(r, f"{p}.attention.layer_norm_rms_epsilon", 1e-5))
-        self.vocab_size = int(self._get_kv(r, f"{p}.vocab_size", 0))
+        self.n_layers = int(self.kv[f"{p}.block_count"])
+        self.n_loops = int(self.kv.get(f"{p}.num_loops", 1))
+        self.skip_loop_final_norm = bool(self.kv.get(f"{p}.skip_loop_final_norm", False))
+        self.n_embd = int(self.kv[f"{p}.embedding_length"])
+        self.n_ff = int(self.kv[f"{p}.feed_forward_length"])
+        self.n_head = int(self.kv[f"{p}.attention.head_count"])
+        self.n_head_kv = int(self.kv.get(f"{p}.attention.head_count_kv", self.n_head))
+        self.head_dim = int(self.kv.get(f"{p}.attention.key_length", self.n_embd // self.n_head))
+        self.rope_theta = float(self.kv.get(f"{p}.rope.freq_base", 10000.0))
+        self.rms_eps = float(self.kv.get(f"{p}.attention.layer_norm_rms_epsilon", 1e-5))
+        self.vocab_size = int(self.kv.get(f"{p}.vocab_size", 0))
         # Upstream llama-model.cpp: LLM_ARCH_NANBEIGE & LLM_ARCH_LLAMA use LLAMA_ROPE_TYPE_NORM (interleaved pairs)
         self.rope_interleaved = (self.arch in ("nanbeige", "llama"))
 
-        self.tensors: dict[str, TensorEntry] = {}
-        data_offset = int(r.data_offset)
-        for t in r.tensors:
-            shape_pt = tuple(int(x) for x in reversed(t.shape))
-            self.tensors[t.name] = TensorEntry(
-                name=t.name,
-                shape_pt=shape_pt,
-                qtype=int(t.tensor_type),
-                offset=data_offset + int(t.data_offset),
-                nbytes=int(t.n_bytes),
-            )
         self.has_output = "output.weight" in self.tensors
         self.output_name = "output.weight" if self.has_output else "token_embd.weight"
         if self.vocab_size <= 0:
@@ -180,17 +173,72 @@ class NanbeigeGGUF:
 
         self._rope_cache: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}
 
-    @staticmethod
-    def _get_kv(r: gguf.GGUFReader, key: str, default: Any = None) -> Any:
-        f = r.fields.get(key)
-        if f is None:
-            if default is not None:
-                return default
-            raise KeyError(f"Missing GGUF KV {key}")
-        v = f.contents()
-        if isinstance(v, (np.ndarray, list)) and len(v) == 1:
-            return v[0].item() if hasattr(v[0], "item") else v[0]
-        return v.item() if hasattr(v, "item") else v
+    def _parse_header(self) -> None:
+        mm = self._mm
+        off = 0
+        magic, _ver, n_tensors, n_kv = struct.unpack_from("<4sIQQ", mm, off)
+        assert magic == b"GGUF", f"Not a GGUF file: {self.path}"
+        off += 24
+
+        def r_str(o: int):
+            n = struct.unpack_from("<Q", mm, o)[0]; o += 8
+            return bytes(mm[o : o + n]).decode("utf-8", errors="replace"), o + n
+
+        def r_val(o: int, vt: int, store: bool):
+            if vt == 0: return mm[o], o + 1
+            if vt == 1: return struct.unpack_from("<b", mm, o)[0], o + 1
+            if vt == 2: return struct.unpack_from("<H", mm, o)[0], o + 2
+            if vt == 3: return struct.unpack_from("<h", mm, o)[0], o + 2
+            if vt == 4: return struct.unpack_from("<I", mm, o)[0], o + 4
+            if vt == 5: return struct.unpack_from("<i", mm, o)[0], o + 4
+            if vt == 6: return struct.unpack_from("<f", mm, o)[0], o + 4
+            if vt == 7: return bool(mm[o]), o + 1
+            if vt == 8:
+                n = struct.unpack_from("<Q", mm, o)[0]; o += 8
+                return (bytes(mm[o : o + n]).decode("utf-8", errors="replace") if store else None), o + n
+            if vt == 9:
+                et, n = struct.unpack_from("<IQ", mm, o); o += 12
+                arr = [] if store else None
+                for _ in range(n):
+                    v, o = r_val(o, et, store)
+                    if store:
+                        arr.append(v)
+                return arr, o
+            if vt == 10: return struct.unpack_from("<Q", mm, o)[0], o + 8
+            if vt == 11: return struct.unpack_from("<q", mm, o)[0], o + 8
+            if vt == 12: return struct.unpack_from("<d", mm, o)[0], o + 8
+            raise ValueError(f"Unknown GGUF kv type {vt}")
+
+        for _ in range(n_kv):
+            k, off = r_str(off)
+            vt = struct.unpack_from("<I", mm, off)[0]; off += 4
+            store = not k.startswith("tokenizer.")
+            v, off = r_val(off, vt, store)
+            if store:
+                self.kv[k] = v
+
+        alignment = int(self.kv.get("general.alignment", 32))
+        raw_entries = []
+        for _ in range(n_tensors):
+            name, off = r_str(off)
+            nd = struct.unpack_from("<I", mm, off)[0]; off += 4
+            dims = struct.unpack_from(f"<{nd}Q", mm, off); off += 8 * nd
+            qtype, rel_off = struct.unpack_from("<IQ", mm, off); off += 12
+            shape_pt = tuple(reversed(dims))
+            if qtype == nv4.GGML_TYPE_NVFP4:
+                bs, ts = nv4.QK_NVFP4, nv4.NVFP4_BLOCK_BYTES
+            else:
+                qt = gguf.GGMLQuantizationType(qtype)
+                bs, ts = gguf.GGML_QUANT_SIZES[qt]
+            numel = 1
+            for d in shape_pt:
+                numel *= d
+            nbytes = (numel // bs) * ts
+            raw_entries.append((name, shape_pt, qtype, rel_off, nbytes))
+
+        self.data_offset = (off + alignment - 1) // alignment * alignment
+        for name, shape_pt, qtype, rel_off, nbytes in raw_entries:
+            self.tensors[name] = TensorEntry(name, shape_pt, qtype, self.data_offset + rel_off, nbytes)
 
     def close(self) -> None:
         try:
