@@ -107,9 +107,13 @@ def make_qwen4_hoisted_pos_and_masks(rotary_emb, text_cfg, bs: int, seq_len: int
     pos_3d = pos_1d.view(1, 1, seq_len).expand(3, bs, seq_len).contiguous()
     dummy = torch.empty((bs, seq_len, int(text_cfg.hidden_size)), device=device, dtype=torch.bfloat16)
     pos_emb = rotary_emb(dummy, pos_3d)
-    cache_key = "cache" if "cache" in inspect.signature(create_compression_mask).parameters else "past_key_values"
+    sig_qsa = inspect.signature(create_compression_mask).parameters
+    cache_key = "cache" if "cache" in sig_qsa else "past_key_values"
     mask_kwargs = {"config": text_cfg, "inputs_embeds": dummy, "attention_mask": None, cache_key: None}
-    mask_qsa = create_compression_mask(**mask_kwargs)
+    qsa_kwargs = dict(mask_kwargs)
+    if "allow_is_causal_skip" in sig_qsa:
+        qsa_kwargs["allow_is_causal_skip"] = False
+    mask_qsa = create_compression_mask(**qsa_kwargs)
     mask_lin = create_recurrent_attention_mask(**mask_kwargs)
     del dummy
     return pos_emb, mask_qsa, mask_lin
