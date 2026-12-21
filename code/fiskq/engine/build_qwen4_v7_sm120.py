@@ -151,13 +151,9 @@ def fit_expert_slice(eng, dev, wgu, wdn, q_inputs, fp_inputs, sorted_tok, offset
         targets = [w @ stat[2] if stat[2] is not None else None
                    for w, stat in zip(matrices, stats)]
         if opts.get("v10_qronos_iq", False) and fmt in v9.QRONOS_IQ_FORMATS:
-            # When V10 coupled MoE Gauss-Seidel pass follows immediately, Pass 1 down is only
-            # the residual initialization (Pass 2 runs full refine_passes=2 in batched waves),
-            # avoiding redundant double refine_passes=2 on ffn_down_exps!
-            dn_rp = 1 if (role == "down" and float(opts.get("v10_moe_gs_gamma", 0.0)) > 0.0) else (2 if role == "down" else 1)
             return v9.qronos_iq_alt_refine_batch(
                 eng, fmt, matrices, [h[0] for h in stats], [h[1] for h in stats],
-                targets, caches, sweeps, layout=layout, refine_passes=dn_rp,
+                targets, caches, sweeps, layout=layout, refine_passes=(2 if role == "down" else 1),
             )
         return eng.quantize_expert_batch(
             fmt, matrices, [h[0] for h in stats], [h[1] for h in stats],

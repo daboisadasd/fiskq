@@ -240,7 +240,7 @@ def run_nemochonk_stage2(
     grad_accum: int = 4,
     code_flips: bool = True,
     s1_kl: float | None = None,
-    flip_min_kl: float = 0.04,
+    flip_min_kl: float = 0.01,
     prox_l2: float = 0.05,
 ) -> Path:
     t0 = time.time()

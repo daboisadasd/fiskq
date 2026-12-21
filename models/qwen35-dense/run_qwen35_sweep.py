@@ -118,7 +118,7 @@ def main():
     ap.add_argument("--keep-local", action="store_true", help="Keep finished local GGUFs after HF upload")
     ap.add_argument("--keep-safetensors", action="store_true", help="Keep raw HF safetensors after BF16 GGUF conversion")
     ap.add_argument("--rebuild-existing", action="store_true", help="Rebuild tiers even if already present on HF")
-    ap.add_argument("--boomerang", action="store_true", help="V12 FiskQ-Boomerang closed-loop (S1->S2->S1-ReQuant->S2) for sub-4-bit tiers (s1_kl >= 0.05)")
+    ap.add_argument("--boomerang", action=argparse.BooleanOptionalAction, default=True, help="V12 FiskQ-Boomerang closed-loop (S1->S2->S1-ReQuant->S2) for sub-4-bit tiers (s1_kl >= 0.05; enabled by default)")
     ap.add_argument("--multi-gpu", action="store_true", help="EXPERIMENTAL: use all visible local CUDA GPUs (Stage 1 parallel projections + Stage 2 pipeline split)")
     ap.add_argument("--devices", type=int, nargs="+", default=None, help="EXPERIMENTAL: explicit local CUDA device indices, e.g. --devices 0 1")
     args = ap.parse_args()

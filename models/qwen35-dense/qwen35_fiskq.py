@@ -1575,7 +1575,7 @@ def run_stage2_tier(
     code_flips: bool = True,
     devices: list[torch.device] | None = None,
     s1_kl: float | None = None,
-    flip_min_kl: float = 0.04,
+    flip_min_kl: float = 0.01,
     prox_l2: float = 0.05,
     hid_w: float | None = None,
 ) -> Path:

@@ -1209,16 +1209,14 @@ def profile_sensitivity_bf16ple(
                 (f"blk.{idx}.ffn_up_exps.weight",   "moe_up",   lambda ei: gu_all[ei, inter:].float(), exp_h_in, exp_f_up),
                 (f"blk.{idx}.ffn_down_exps.weight", "moe_down", lambda ei: dn_all[ei].float(),         exp_h_dn, exp_f_dn),
             ]
-            _fast_iq_prof = {"IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "Q2_K"}
             for gname, role, get_w, h_e_mat, f_e_mat in moe_specs:
                 n_el_tot = n_exp * inter * hidden_size
                 active_exps = [ei for ei, v in enumerate(h_e_mat.sum(dim=-1).cpu().tolist()) if v > 1e-12]
                 fmts_m = {}
                 for fmt in moe_ladder:
-                    prof_iters = 2 if fmt in _fast_iq_prof else None
                     dkl_acc = torch.zeros((), device=device, dtype=torch.float64)
                     for ei in active_exps:
-                        row_err = eng.imatrix_row_err_fast(fmt, get_w(ei), h_e_mat[ei], iters=prof_iters)
+                        row_err = eng.imatrix_row_err_fast(fmt, get_w(ei), h_e_mat[ei])
                         dkl_acc.add_((row_err * f_e_mat[ei]).sum(dtype=torch.float64))
                     fmts_m[fmt] = {"bytes": tensor_bytes(n_el_tot, fmt), "delta_kl": 0.5 * float(dkl_acc.item())}
                 table[gname] = {"layer": idx, "role": role, "n_elems": n_el_tot, "formats": fmts_m}
