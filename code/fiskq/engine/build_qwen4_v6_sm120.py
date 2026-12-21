@@ -102,11 +102,13 @@ def load_qwen4_layer_cpu(text_cfg, loader, idx: int, ple_override: nn.Module = N
 
 
 def make_qwen4_hoisted_pos_and_masks(rotary_emb, text_cfg, bs: int, seq_len: int, device: torch.device):
+    import inspect
     pos_1d = torch.arange(seq_len, device=device, dtype=torch.long)
     pos_3d = pos_1d.view(1, 1, seq_len).expand(3, bs, seq_len).contiguous()
     dummy = torch.empty((bs, seq_len, int(text_cfg.hidden_size)), device=device, dtype=torch.bfloat16)
     pos_emb = rotary_emb(dummy, pos_3d)
-    mask_kwargs = {"config": text_cfg, "inputs_embeds": dummy, "attention_mask": None, "cache": None}
+    cache_key = "cache" if "cache" in inspect.signature(create_compression_mask).parameters else "past_key_values"
+    mask_kwargs = {"config": text_cfg, "inputs_embeds": dummy, "attention_mask": None, cache_key: None}
     mask_qsa = create_compression_mask(**mask_kwargs)
     mask_lin = create_recurrent_attention_mask(**mask_kwargs)
     del dummy
