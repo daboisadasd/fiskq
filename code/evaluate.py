@@ -287,11 +287,12 @@ def evaluate_ggufs_bf16ple(
             _chat_mask_cache[n] = c
         return c
 
-    def score_hidden(X_cpu, hc_head, W_lm_g, idx_cpu, lp_cpu, h_t_cpu, event_masks=None):
+    def score_hidden(X_cpu, hc_head, W_lm_g, idx_cpu, lp_cpu, h_t_cpu, event_masks=None, input_ids_cpu=None):
         n_s, sl, _ = X_cpu.shape
         kl65_wsum, klfull_wsum, top1_hit, top1_p_sum, n_valid = 0.0, 0.0, 0, 0.0, 0
         n_rows = n_s * sl
         ev_losses = [[] for _ in (event_masks or ())]
+        nll_chunks: list[float] = []
         s_step = 4 if sl <= 512 else 1
         for s0 in range(0, n_s, s_step):
             s1 = min(n_s, s0 + s_step)
@@ -300,9 +301,21 @@ def evaluate_ggufs_bf16ple(
             lp = lp_cpu[s0:s1].reshape(-1, lp_cpu.size(-1))
             ht = h_t_cpu[s0:s1].reshape(-1, hidden_size)
             has_exp = (lp.size(-1) > 64)
+            seq_nll = torch.zeros((s1 - s0, sl), device=device, dtype=torch.float32) if input_ids_cpu is not None else None
+            ids_blk = input_ids_cpu[s0:s1].to(device=device, dtype=torch.long) if input_ids_cpu is not None else None
             for c0 in range(0, hf.shape[0], 512):
                 c1 = min(hf.shape[0], c0 + 512)
                 logits = torch.mm(hf[c0:c1], W_lm_g.T).float()
+                if seq_nll is not None and ids_blk is not None:
+                    # Exact next-token NLL on positions 0..sl-2 within each sequence (zero extra forward pass!)
+                    flat_pos = torch.arange(c0, c1, device=device)
+                    s_loc = flat_pos // sl
+                    t_loc = flat_pos % sl
+                    valid_nt = t_loc < (sl - 1)
+                    if valid_nt.any():
+                        tgt = ids_blk[s_loc[valid_nt], t_loc[valid_nt] + 1]
+                        ce = F.cross_entropy(logits[valid_nt], tgt, reduction="none")
+                        seq_nll[s_loc[valid_nt], t_loc[valid_nt]] = ce
                 ix_c, lp_c = ix[c0:c1].to(device), lp[c0:c1].to(device)
                 exp_c = lp_c[:, 64] if has_exp else None
                 klf_w, _ = v9.full_vocab_hybrid_kl_tiled_inplace(
@@ -324,12 +337,22 @@ def evaluate_ggufs_bf16ple(
                         em_c = em[s0:s1].reshape(-1)[c0:c1].to(device)
                         if em_c.any():
                             ev_losses[ei].append(vals_u[em_c].cpu())
+            if seq_nll is not None:
+                for bi_s in range(s1 - s0):
+                    nll_chunks.append(float(seq_nll[bi_s, :-1].mean().item()))
         out = {
             "kl65": round(kl65_wsum / max(1, n_rows), 6),
             "kl248k": round(klfull_wsum / max(1, n_rows), 6),
             "top1_acc": round(100.0 * top1_hit / max(1, n_valid), 2),
             "q_t1": round(top1_p_sum / max(1, n_valid), 5),
         }
+        if nll_chunks:
+            import math as _m
+            mean_nll = float(np.mean(nll_chunks))
+            se_nll = float(np.std(nll_chunks, ddof=1) / _m.sqrt(len(nll_chunks))) if len(nll_chunks) > 1 else 0.0
+            ppl_v = _m.exp(min(mean_nll, 20.0))
+            out["ppl"] = round(ppl_v, 4)
+            out["ppl_se"] = round(ppl_v * se_nll, 5)
         if event_masks:
             out["close_kl"] = round(float(torch.cat(ev_losses[0]).mean().item()), 5) if ev_losses[0] else None
             out["end_kl"] = round(float(torch.cat(ev_losses[1]).mean().item()), 5) if ev_losses[1] else None
@@ -508,11 +531,13 @@ def evaluate_ggufs_bf16ple(
             "size_gb": round(os.path.getsize(gguf_path) / 1e9, 4),
             "trunk40_gb": trunk_gb,
             "fineweb_val": score_hidden(X_fw, hc_head, W_lm_g, fw_idx, fw_lp, fw_h),
-            "wt2_12c":     score_hidden(X_wt, hc_head, W_lm_g, wt_idx, wt_lp, wt_h),
+            "wt2_12c":     score_hidden(X_wt, hc_head, W_lm_g, wt_idx, wt_lp, wt_h, input_ids_cpu=wt_ids),
             "math_val":    score_hidden(X_m,  hc_head, W_lm_g, m_idx,  m_lp,  m_h),
             "code_val":    score_hidden(X_c,  hc_head, W_lm_g, c_idx,  c_lp,  c_h),
             "chat_val":    score_hidden(chat_batch.gather(), hc_head, W_lm_g, ch_idx, ch_lp, ch_h, event_masks=(close_val, end_val)),
         }
+        if "ppl" in res["wt2_12c"]:
+            res["wt2_ppl"] = {"ppl_12c": res["wt2_12c"]["ppl"], "ppl_se": res["wt2_12c"]["ppl_se"]}
         if include_longctx:
             res["longctx"] = score_hidden(X_lc, hc_head, W_lm_g, lc_idx, lc_lp, lc_h)
         doms = ["fineweb_val", "wt2_12c", "math_val", "code_val", "chat_val"] + (["longctx"] if include_longctx else [])
@@ -523,7 +548,8 @@ def evaluate_ggufs_bf16ple(
         for k in doms:
             r = res[k]
             ev = f" | close={r['close_kl']} end={r['end_kl']}" if "close_kl" in r else ""
-            print(f"  {k:12s}: KL65={r['kl65']:.6f} | KL248k={r['kl248k']:.6f} | Top1={r['top1_acc']:6.2f}% | q(t1)={r['q_t1']:.5f}{ev}", flush=True)
+            ppl_s = f" | PPL={r['ppl']:.4f}±{r['ppl_se']:.4f}" if "ppl" in r else ""
+            print(f"  {k:12s}: KL65={r['kl65']:.6f} | KL248k={r['kl248k']:.6f} | Top1={r['top1_acc']:6.2f}% | q(t1)={r['q_t1']:.5f}{ev}{ppl_s}", flush=True)
         print(f"  --> 6-Domain Mean KL248k = {res['mean_kl248k']:.6f} | Mean Top-1 = {res['mean_top1_acc']:.2f}%", flush=True)
         del X_fw, X_wt, X_m, X_c, X_lc, chat_batch, W_lm_g, hc_head
         gc.collect()

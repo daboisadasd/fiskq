@@ -220,13 +220,17 @@ class DirectHFUploader:
         mean_kl = (eval_dict or {}).get("mean_kl")
         if mean_kl is None:
             mean_kl = (eval_dict or {}).get("mean_kl248k")
+        ppl_v = (eval_dict or {}).get("ppl")
+        if ppl_v is None and isinstance((eval_dict or {}).get("wt2_ppl"), dict):
+            ppl_v = eval_dict["wt2_ppl"].get("ppl_12c")
         kl_tag = f", mean_kl={mean_kl:.5f}" if isinstance(mean_kl, (int, float)) else ""
+        ppl_tag = f", ppl={ppl_v:.2f}" if isinstance(ppl_v, (int, float)) else ""
         self.api.upload_file(
             path_or_fileobj=str(local_gguf),
             path_in_repo=remote_name,
             repo_id=self.repo_id,
             repo_type="model",
-            commit_message=f"Add FiskQ-{tier} ({size_b/1e9:.2f} GB{kl_tag})",
+            commit_message=f"Add FiskQ-{tier} ({size_b/1e9:.2f} GB{kl_tag}{ppl_tag})",
         )
 
         if alloc_path is not None and alloc_path.exists():
@@ -255,6 +259,7 @@ class DirectHFUploader:
                     "size_bytes": size_b,
                     "size_gb": round(size_b / 1e9, 3),
                     "sha256": digest,
+                    "status": "uploaded",
                     "eval": eval_dict,
                     "meta": extra_meta or {},
                     "uploaded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -265,7 +270,7 @@ class DirectHFUploader:
                     path_in_repo="kl_summary.json",
                     repo_id=self.repo_id,
                     repo_type="model",
-                    commit_message=f"Update kl_summary.json for {tier}",
+                    commit_message=f"Update kl_summary.json for {tier}{kl_tag}{ppl_tag}",
                 )
 
         dt = max(1e-3, time.time() - t0)
@@ -291,6 +296,31 @@ class DirectHFUploader:
         extra_meta: dict | None = None,
     ) -> concurrent.futures.Future:
         rname = remote_name or local_gguf.name
+        # Immediately publish KL/PPL telemetry to kl_summary.json BEFORE the multi-minute GGUF upload!
+        if eval_dict is not None or extra_meta:
+            try:
+                size_b = local_gguf.stat().st_size if local_gguf.exists() else 0
+                with self._lock:
+                    self._summary_map[tier] = {
+                        "file": rname,
+                        "size_bytes": size_b,
+                        "size_gb": round(size_b / 1e9, 3),
+                        "status": "uploading",
+                        "eval": eval_dict,
+                        "meta": extra_meta or {},
+                        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    }
+                    sum_bytes = json.dumps(self._summary_map, indent=2).encode("utf-8")
+                    self.api.upload_file(
+                        path_or_fileobj=sum_bytes,
+                        path_in_repo="kl_summary.json",
+                        repo_id=self.repo_id,
+                        repo_type="model",
+                        commit_message=f"Publish {tier} KL/PPL metrics (GGUF uploading)",
+                    )
+                print(f"[HF] Published live KL/PPL metrics for {tier} -> kl_summary.json", flush=True)
+            except Exception as ex:
+                print(f"[HF] Warning: pre-upload kl_summary.json publish skipped ({ex})", flush=True)
         fut = self._exec.submit(
             self._upload_one, local_gguf, rname, tier, eval_dict, alloc_path, delete_after, extra_meta
         )

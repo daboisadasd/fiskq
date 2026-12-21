@@ -356,12 +356,20 @@ def main() -> None:
     s1_script = engine_dir / "build_qwen4_v7_sm120.py"
     s2_script = engine_dir / "tune_kl_recovery_qwen4_v8_sm120.py"
     produced: list[tuple[str, Path]] = []
+    try:
+        git_sha = subprocess.check_output(
+            ["git", "-C", str(_CODE_ROOT.parent), "rev-parse", "--short", "HEAD"],
+            text=True, stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        git_sha = "unknown"
 
     for tier in tiers:
         alloc_p = alloc_paths[tier]
         s1_gguf = stage_dir / f"{RECIPE['tag']}-{tier}-stage1.gguf"
         s2_gguf = stage_dir / f"{RECIPE['tag']}-{tier}-stage2.gguf"
         final_gguf = out_dir / f"{RECIPE['tag']}-{tier}.gguf"
+        t_s1_start = time.perf_counter()
 
         # Stage 2 (Stage 1 Quantization): Hessian CD-VP + Smoothing + Qronos + H37 + H11
         if not s1_gguf.exists():
@@ -399,6 +407,8 @@ def main() -> None:
             _run_module(s1_script, s1_args, f"Stage1:{tier}")
         else:
             print(f"[Stage1:{tier}] Reusing existing {s1_gguf}", flush=True)
+        s1_min = round((time.perf_counter() - t_s1_start) / 60.0, 2)
+        t_s2_start = time.perf_counter()
 
         # Stage 3 (Stage 2 KL Recovery): 248k Full-Vocab Hybrid KL + Causal Closures + Polish
         if not s2_gguf.exists():
@@ -443,6 +453,7 @@ def main() -> None:
             _run_module(s2_script, s2_args, f"Stage2:{tier}")
         else:
             print(f"[Stage2:{tier}] Reusing existing {s2_gguf}", flush=True)
+        s2_min = round((time.perf_counter() - t_s2_start) / 60.0, 2)
 
         # Stage 4: Metadata Sanitization & Bit-Exact Payload SHA-256 Verification
         info = san.sanitize_gguf(
@@ -464,6 +475,7 @@ def main() -> None:
                 if tmp_p.exists():
                     tmp_p.unlink()
             ev_dict = {"file": final_gguf.name, "size_gb": round(info["size_bytes"] / 1e9, 3)}
+            t_ev_start = time.perf_counter()
             if not args.skip_eval:
                 eval_script = _CODE_ROOT / "evaluate.py"
                 ev_json = out_dir / f"eval_{tier}.json"
@@ -482,6 +494,7 @@ def main() -> None:
                     ev_data = json.loads(ev_json.read_text(encoding="utf-8"))
                     if isinstance(ev_data, dict):
                         ev_dict = ev_data.get(tier, ev_data.get("results", {}).get(tier, ev_dict))
+            eval_min = round((time.perf_counter() - t_ev_start) / 60.0, 2)
             hf_uploader.submit_tier(
                 final_gguf,
                 tier=tier,
@@ -489,6 +502,13 @@ def main() -> None:
                 alloc_path=alloc_p,
                 remote_name=final_gguf.name,
                 delete_after=(not args.keep_local),
+                extra_meta={
+                    "gpu": profile.name,
+                    "git_sha": git_sha,
+                    "s1_min": s1_min,
+                    "s2_min": s2_min,
+                    "eval_min": eval_min,
+                },
             )
 
     if hf_uploader is not None:
