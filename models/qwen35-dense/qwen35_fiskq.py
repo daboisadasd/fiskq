@@ -1846,7 +1846,7 @@ def run_stage2_tier(
     layer_fns = [make_layer_fn(il) for il in range(gg.n_layers)]
     rng = torch.Generator().manual_seed(2026)
 
-    def _compute_mb_loss(ids_mb, ti_mb, tlp_mb, t16_mb=None, w_mb=None, hid_targets=None):
+    def _forward_and_backward_mb(ids_mb, ti_mb, tlp_mb, inv_ga: float, t16_mb=None, w_mb=None, hid_targets=None) -> float:
         x = emb_cpu[ids_mb].to(device=layer_devs[0], dtype=torch.bfloat16)
         if tied_embd_coupled and lm_wrap.s_d is not None:
             sd_mb = lm_wrap.s_d.to(layer_devs[0])[ids_mb.to(layer_devs[0])]
@@ -1880,21 +1880,44 @@ def run_stage2_tier(
         wt_flat = w_mb.reshape(B0 * T0).to(head_dev, dtype=torch.float32) if w_mb is not None else None
         wt_tot = wt_flat.sum().clamp_min(1e-6) if wt_flat is not None else float(B0 * T0)
 
-        mb_loss = torch.zeros((), device=head_dev, dtype=torch.float32)
+        # Memory-exact chunked LM-head backward: frees each (tok_chunk, V) logit + log_softmax
+        # tensor immediately instead of holding all 16 chunks (8+ GB on 4K longctx!) simultaneously.
+        h_leaf = h_flat.detach().requires_grad_(True)
+        lm_req = lm_w.requires_grad
+        lm_leaf = lm_w.detach().requires_grad_(True) if lm_req else lm_w
+        mb_loss_val = 0.0
         tok_chunk = 256 if head_gb < 20.0 else 512
         for c0 in range(0, B0 * T0, tok_chunk):
             c1 = min(c0 + tok_chunk, B0 * T0)
             wc = wt_flat[c0:c1] if wt_flat is not None else None
             if wc is not None and wc.sum().item() == 0.0:
                 continue
-            logits = F.linear(h_flat[c0:c1], lm_w).float()
+            logits = F.linear(h_leaf[c0:c1], lm_leaf).float()
             t16_c = t16_flat[c0:c1] if t16_flat is not None else None
             ckl = v11.partitioned_kl_loss(logits, ti_flat[c0:c1], tlp_flat[c0:c1], tail16=t16_c, weights=wc, rkl_weight=0.15)
             frac = (wc.sum() / wt_tot) if wc is not None else (float(c1 - c0) / float(B0 * T0))
-            mb_loss = mb_loss + ckl * frac
+            chunk_loss = ckl * frac
+            mb_loss_val += float(chunk_loss.item())
+            (chunk_loss * inv_ga).backward()
+            del logits, ckl, chunk_loss
+
+        if lm_req and lm_leaf.grad is not None:
+            lm_w.backward(lm_leaf.grad)
+        del lm_leaf, lm_w
+
         if hid_loss is not None and n_taps_hit > 0 and hid_w_eff > 0.0:
-            mb_loss = mb_loss + (hid_w_eff / float(n_taps_hit)) * hid_loss
-        return mb_loss
+            hid_scale = hid_w_eff / float(n_taps_hit)
+            mb_loss_val += float(hid_loss.item()) * hid_scale
+            if h_leaf.grad is not None:
+                torch.autograd.backward(
+                    [h_flat, hid_loss],
+                    [h_leaf.grad, torch.full_like(hid_loss, hid_scale * inv_ga)],
+                )
+            else:
+                (hid_loss * (hid_scale * inv_ga)).backward()
+        elif h_leaf.grad is not None:
+            h_flat.backward(h_leaf.grad)
+        return mb_loss_val
 
     for step in range(1, steps + 1):
         t_s = time.time()
@@ -1902,6 +1925,7 @@ def run_stage2_tier(
         perm = torch.randperm(tr_ids.shape[0], generator=rng)
         chat_perm = torch.randperm(chat_tr["ids"].shape[0], generator=rng) if chat_tr is not None else None
         loss_val = 0.0
+        inv_ga = 1.0 / float(grad_accum)
         # Balanced mix: ~75% FineWeb+Code+Math, ~25% Chat, plus 4K LongCtx every 4th step (prevents chat overfitting!)
         n_chat_ga = max(1, grad_accum // 4) if chat_tr is not None else 0
         n_ord_ga = grad_accum - n_chat_ga
@@ -1909,13 +1933,13 @@ def run_stage2_tier(
         for ga in range(grad_accum):
             if lc_tr is not None and (step % 4 == 0) and ga == 0:
                 li = (step // 4) % lc_tr["ids"].shape[0]
-                mb_loss = _compute_mb_loss(lc_tr["ids"][li : li + 1], lc_tr["top_idx"][li : li + 1], lc_tr["top_lp"][li : li + 1])
+                mb_val = _forward_and_backward_mb(lc_tr["ids"][li : li + 1], lc_tr["top_idx"][li : li + 1], lc_tr["top_lp"][li : li + 1], inv_ga)
             elif ga < n_ord_ga:
                 offs = (torch.arange(micro_bs) + ga * micro_bs) % tr_ids.shape[0]
                 idx_b = perm[offs]
                 ht_mb = ({il_t: t_buf[idx_b] for il_t, t_buf in tr_hid_taps.items()} if tr_hid_taps is not None else None)
-                mb_loss = _compute_mb_loss(
-                    tr_ids[idx_b], tr_ti[idx_b], tr_tlp[idx_b],
+                mb_val = _forward_and_backward_mb(
+                    tr_ids[idx_b], tr_ti[idx_b], tr_tlp[idx_b], inv_ga,
                     t16_mb=(tr_t16[idx_b] if tr_t16 is not None else None),
                     hid_targets=ht_mb,
                 )
@@ -1924,13 +1948,12 @@ def run_stage2_tier(
                 coffs = (torch.arange(cb) + (ga - n_ord_ga) * cb) % chat_tr["ids"].shape[0]
                 ci = chat_perm[coffs]
                 t_len = min(chat_tr["ids"].shape[1], max(64, ((max(int(chat_tr["lens"][int(j)]) for j in ci) + 63) // 64) * 64))
-                mb_loss = _compute_mb_loss(
-                    chat_tr["ids"][ci, :t_len], chat_tr["top_idx"][ci, :t_len], chat_tr["top_lp"][ci, :t_len],
+                mb_val = _forward_and_backward_mb(
+                    chat_tr["ids"][ci, :t_len], chat_tr["top_idx"][ci, :t_len], chat_tr["top_lp"][ci, :t_len], inv_ga,
                     t16_mb=(chat_tr["tail16"][ci, :t_len] if "tail16" in chat_tr else None),
                     w_mb=chat_tr["weights"][ci, :t_len],
                 )
-            (mb_loss / grad_accum).backward()
-            loss_val += float(mb_loss.item()) / grad_accum
+            loss_val += mb_val * inv_ga
 
         if not math.isfinite(loss_val) or loss_val > 10.0:
             print(f"  [Qwen3.5 S2] step {step:02d}/{steps} | SPIKE GUARD: train_KL={loss_val:.5f} -> skipping optimizer step!", flush=True)
