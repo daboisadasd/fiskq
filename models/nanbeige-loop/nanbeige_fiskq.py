@@ -1453,14 +1453,14 @@ def run_stage2_tier(
     cache_dir: Path,
     out_gguf: Path,
     steps: int = 40,
-    lr_scale: float = 1.5e-4,
-    lr_norm: float = 8e-5,
+    lr_scale: float = 5e-5,
+    lr_norm: float = 1.5e-5,
     grad_accum: int = 8,
     micro_bs: int = 2,
     code_flips: bool = True,
     hid_weight: float = 0.08,
-    prox_l2: float = 0.02,
-) -> Path:
+    prox_l2: float = 0.05,
+) -> tuple[Path, float, float]:
     t0 = time.time()
     dev = torch.device("cuda")
     eng = q4f.SM120Qwen4FormatEngine(dev)
@@ -1562,8 +1562,8 @@ def run_stage2_tier(
     layer_fns = [make_layer_fn(il) for il in range(gg.n_layers)]
 
     @torch.no_grad()
-    def _quick_dev_kl() -> float:
-        tot_kl, n_dom = 0.0, 0
+    def _quick_dev_kl(return_parts: bool = False):
+        parts: dict[str, float] = {}
         lm_w_v = lm_wrap.materialize_detached(dev)
         for dom in ("fineweb", "code_math", "longctx"):
             if dom not in dev_gate:
@@ -1586,13 +1586,17 @@ def run_stage2_tier(
                     c1 = min(c0 + 256, h.shape[0])
                     logits = F.linear(h[c0:c1], lm_w_v).float()
                     d_kl += float(v11.partitioned_kl_loss(logits, ti_v[c0:c1], tlp_v[c0:c1]).item()) * (c1 - c0) / (ids_v.shape[0] * ids_v.shape[1])
-            tot_kl += d_kl
-            n_dom += 1
+            parts[dom] = d_kl
         del lm_w_v
-        return tot_kl / max(1, n_dom)
+        mean_kl = sum(parts.values()) / max(1, len(parts))
+        return (mean_kl, parts) if return_parts else mean_kl
 
-    dev_kl_s1 = _quick_dev_kl()
-    print(f"  [Nanbeige S2] Baseline internal dev_KL (S1) = {dev_kl_s1:.5f}", flush=True)
+    dev_kl_s1, dev_parts_s1 = _quick_dev_kl(return_parts=True)
+    print(f"  [Nanbeige S2] Baseline internal dev_KL (S1) = {dev_kl_s1:.5f} ({ {k: round(v, 5) for k, v in dev_parts_s1.items()} })", flush=True)
+    best_dev_kl = dev_kl_s1
+    best_scales: list[torch.Tensor] | None = None
+    best_norms: list[torch.Tensor] | None = None
+    best_step = 0
 
     opt = torch.optim.AdamW(
         [
@@ -1747,13 +1751,42 @@ def run_stage2_tier(
                         e.mul_(ema_decay).add_(p.detach().cpu(), alpha=1.0 - ema_decay)
         if step == 1 or step % 5 == 0 or step == steps:
             print(f"  [Nanbeige S2] step {step:02d}/{steps} | train_KL={loss_val:.5f} | lr={sched.get_last_lr()[0]:.5f} | {time.time()-t_s:.1f}s", flush=True)
+        if step % 8 == 0 or step == steps:
+            cur_dev, cur_parts = _quick_dev_kl(return_parts=True)
+            tag = ""
+            if cur_dev < best_dev_kl:
+                best_dev_kl = cur_dev
+                best_step = step
+                best_scales = [p.detach().cpu().clone() for p in scale_params]
+                best_norms = [p.detach().cpu().clone() for p in norm_params]
+                tag = " *BEST*"
+            print(f"    [DevCheck step {step:02d}] dev_KL={cur_dev:.5f} ({ {k: round(v, 5) for k, v in cur_parts.items()} }){tag}", flush=True)
 
+    # Compare Scale Soup EMA vs Best single dev checkpoint (strictly on internal dev_gate!)
     if ema_scales is not None:
         with torch.no_grad():
             for p, e in zip(scale_params, ema_scales):
                 p.copy_(e.to(p.device))
             for p, e in zip(norm_params, ema_norms):
                 p.copy_(e.to(p.device))
+        ema_dev = _quick_dev_kl()
+        if best_scales is not None and best_dev_kl < ema_dev:
+            with torch.no_grad():
+                for p, b in zip(scale_params, best_scales):
+                    p.copy_(b.to(p.device))
+                for p, b in zip(norm_params, best_norms):
+                    p.copy_(b.to(p.device))
+            print(f"  [Nanbeige S2] Selected step {best_step} checkpoint (dev_KL={best_dev_kl:.5f} < EMA {ema_dev:.5f})", flush=True)
+        else:
+            print(f"  [Nanbeige S2] Selected Scale Soup EMA (dev_KL={ema_dev:.5f} <= best_single {best_dev_kl:.5f})", flush=True)
+    elif best_scales is not None:
+        with torch.no_grad():
+            for p, b in zip(scale_params, best_scales):
+                p.copy_(b.to(p.device))
+            for p, b in zip(norm_params, best_norms):
+                p.copy_(b.to(p.device))
+    pre_fold_dev = _quick_dev_kl()
+    print(f"  [Nanbeige S2] Pre-fold internal dev_KL = {pre_fold_dev:.5f}", flush=True)
 
     # Fold learned scales into raw bytes
     with torch.no_grad():
@@ -1864,13 +1897,13 @@ def run_stage2_tier(
                         r_dev = wrap.raw_fast
                         nf_tot = 0
                         if wrap.fmt == "NVFP4":
-                            r_dev, nf = nv4.proximal_code_flips_nvfp4(r_dev, wrap.scale2, ga, gb, mu_scale=6.0, min_rel_gain=1e-2, max_frac=0.005)
+                            r_dev, nf = nv4.proximal_code_flips_nvfp4(r_dev, wrap.scale2, ga, gb, mu_scale=12.0, min_rel_gain=1e-2, max_frac=0.002)
                             nf_tot += nf
                         if wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
-                            r_dev, n_sb = v11.proximal_subblock_updates_k(wrap.fmt, r_dev, ga, gb, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.02)
+                            r_dev, n_sb = v11.proximal_subblock_updates_k(wrap.fmt, r_dev, ga, gb, mu_scale=12.0, min_rel_gain=1e-2, max_frac=0.003)
                             nf_tot += n_sb
                         if wrap.fmt in ("Q3_K", "Q4_K", "Q5_K"):
-                            r_dev, nf = v11.proximal_code_flips_any(wrap.fmt, r_dev, ga, gb, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
+                            r_dev, nf = v11.proximal_code_flips_any(wrap.fmt, r_dev, ga, gb, max_flips_per_block=1, mu_scale=12.0, min_rel_gain=1e-2)
                             nf_tot += nf
                         if nf_tot > 0:
                             wrap.raw_cpu = r_dev.cpu()
@@ -1914,10 +1947,10 @@ def run_stage2_tier(
                         ga_c = g_lm_folds[0][r0:r1].to(dev)
                         gb_c = g_lm_folds[1][r0:r1].to(dev)
                         if lm_wrap.fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
-                            rc, n_sb = v11.proximal_subblock_updates_k(lm_wrap.fmt, rc, ga_c, gb_c, mu_scale=3.0, min_rel_gain=1e-2, max_frac=0.02)
+                            rc, n_sb = v11.proximal_subblock_updates_k(lm_wrap.fmt, rc, ga_c, gb_c, mu_scale=6.0, min_rel_gain=1e-2, max_frac=0.005)
                             nf_lm += n_sb
                         if lm_wrap.fmt in ("Q3_K", "Q4_K", "Q5_K"):
-                            rc, nf = v11.proximal_code_flips_any(lm_wrap.fmt, rc, ga_c, gb_c, max_flips_per_block=1, mu_scale=3.0, min_rel_gain=1e-2)
+                            rc, nf = v11.proximal_code_flips_any(lm_wrap.fmt, rc, ga_c, gb_c, max_flips_per_block=1, mu_scale=6.0, min_rel_gain=1e-2)
                             nf_lm += nf
                         r_lm_new[r0:r1].copy_(rc.cpu())
                     if nf_lm > 0:
@@ -1975,7 +2008,7 @@ def run_stage2_tier(
     gc.collect()
     torch.cuda.empty_cache()
     print(f"[Nanbeige S2] COMPLETE: {out_gguf.name} ({out_gguf.stat().st_size/1e9:.3f} GB, dev_KL={min(dev_kl_s1, dev_kl_s2):.5f}) in {(time.time()-t0)/60:.2f} min!", flush=True)
-    return out_gguf, float(min(dev_kl_s1, dev_kl_s2))
+    return out_gguf, float(min(dev_kl_s1, dev_kl_s2)), float(dev_kl_s1)
 
 
 @torch.no_grad()
@@ -2186,16 +2219,16 @@ def main() -> None:
         final_gguf = out_dir / f"{args.model_prefix}-{tier}.gguf"
 
         s1_gguf = run_stage1_tier(tier, alloc_path, bf16_gguf, cache_dir, stage_dir, model_prefix=args.model_prefix)
-        s2_gguf, dev_kl_base = run_stage2_tier(s1_gguf, cache_dir, final_gguf, steps=args.steps)
+        s2_gguf, dev_kl_base, dev_kl_s1 = run_stage2_tier(s1_gguf, cache_dir, final_gguf, steps=args.steps)
 
-        # FiskQ-Boomerang (V12) on sub-4-bit tiers with strict internal-dev monotonic gating!
-        if cfg.get("boomerang", False):
+        # FiskQ-Boomerang (V12) on sub-4-bit tiers — only trigger if S2 meaningfully moved scales over S1!
+        if cfg.get("boomerang", False) and dev_kl_base < dev_kl_s1 * 0.995:
             print(f"[Nanbeige Boomerang:{tier}] Extracting d_s2/d_s1 ratios and re-running coupled Stage 1 -> Stage 2...", flush=True)
             ratios = extract_boomerang_scale_ratios(s1_gguf, s2_gguf)
             s1_b = stage_dir / f"{args.model_prefix}-{tier}-S1-boom.gguf"
             s2_b = stage_dir / f"{args.model_prefix}-{tier}-S2-boom.gguf"
             run_stage1_tier(tier, alloc_path, bf16_gguf, cache_dir, stage_dir, model_prefix=args.model_prefix, scale_mul_map=ratios, out_gguf_override=s1_b)
-            _, dev_kl_boom = run_stage2_tier(s1_b, cache_dir, s2_b, steps=args.steps)
+            _, dev_kl_boom, _ = run_stage2_tier(s1_b, cache_dir, s2_b, steps=args.steps)
             if dev_kl_boom < dev_kl_base:
                 print(f"[Nanbeige Boomerang:{tier}] ACCEPTED! internal dev_KL {dev_kl_base:.5f} -> {dev_kl_boom:.5f}", flush=True)
                 os.replace(s2_b, final_gguf)
