@@ -292,17 +292,15 @@ extern "C" __global__ void nvfp4_pack_imatrix_kernel(
     }
 }
 
-// Kernel 2: Exact Full-Hessian Gauss-Seidel Coordinate Descent step for ONE 64-weight block column `b`
-// across all R rows in parallel (1 thread per row). Updates residual `res_row` in place via matmul in Python
-// OR directly inside this kernel for a single 64-col block using exact off-diagonal `H_sub`!
-// Using exact intra-block 64x64 Gauss-Seidel + exact inter-block residual passed in `T_blk` [R, 64]:
-//   For row r, target residual for block b is `t = W_target[r, b] - ((Wq - W_orig) @ H_off)[r, b]`
-//   where exact 16-weight sub-block Gauss-Seidel minimizes ||(q - w_eff) H_bb||^2!
+// Kernel 2: Exact STRICTLY MONOTONIC Full-Hessian Sequential Gauss-Seidel Coordinate Descent
+// for ONE 64-weight block column `b` across all R rows in parallel (1 thread per row).
+// Minimizes exact 16x16 correlated quadratic q_s^T H_ss q_s - 2 rhs^T q_s jointly over
+// UE4M3 micro-scale AND sequential E2M1 codes, only committing updates that strictly reduce loss!
 extern "C" __global__ void nvfp4_cd_block64_kernel(
-    const float* __restrict__ T_blk,    // [R, 64] effective target for block b (divided by scale2)
+    const float* __restrict__ T_blk,    // [R, 64] exact RHS: (HW_target - Wq_other @ H_other_b) / scale2
     const float* __restrict__ H_bb,     // [64, 64] exact diagonal 64x64 Hessian block
-    uint8_t*     __restrict__ raw_blk,  // [R, 36] output for block b
-    float*       __restrict__ Wq_blk,   // [R, 64] updated quantized weights (divided by scale2)
+    uint8_t*     __restrict__ raw_blk,  // [R, 36] IN/OUT incumbent raw block for block b
+    float*       __restrict__ Wq_blk,   // [R, 64] IN/OUT quantized weights (divided by scale2)
     int R,
     int inner_sweeps
 ) {
@@ -324,43 +322,146 @@ extern "C" __global__ void nvfp4_cd_block64_kernel(
         cur_q[i] = q_row[i];
     }
 
-    uint8_t ue_arr[4] = {0, 0, 0, 0};
+    // Load exact incumbent UE4M3 scales & E2M1 nibbles so we NEVER regress from pack_imatrix!
+    uint8_t ue_arr[4];
     uint8_t nib_arr[64];
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        ue_arr[s] = dst[s];
+        int off = s * 16;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            uint8_t pk = dst[4 + s * 8 + j];
+            nib_arr[off + j]     = pk & 0x0F;
+            nib_arr[off + j + 8] = (pk >> 4) & 0x0F;
+        }
+    }
 
     for (int sw = 0; sw < inner_sweeps; ++sw) {
         for (int s = 0; s < 4; ++s) {
             int off = s * 16;
-            float w16[16], h16[16], o16[16];
-            uint8_t q16[16], ue;
+            float rhs[16];
+            float inv_hs[16];
+            float H_ss[16][16];
 
-            // Compute exact conditional target for sub-block s given the other 48 weights in this 64-block!
+            // 1. Extract 16x16 sub-block Hessian & exact external RHS holding other 48 cols fixed
             for (int j = 0; j < 16; ++j) {
                 int col = off + j;
                 const float* h_row = H_bb + col * 64;
-                float dot = 0.0f;
+                float dot_ext = 0.0f;
                 for (int k = 0; k < 64; ++k) {
                     if (k < off || k >= off + 16) {
-                        dot += h_row[k] * cur_q[k];
+                        dot_ext += h_row[k] * cur_q[k];
                     }
                 }
-                // Solve H_ss * q_s = t_s - H_{s, -s} * q_{-s} (diagonal preconditioner for sub-block)
-                // Note: T_blk already holds (W_work * H_bb - sum_{b' != b} (Wq_{b'} - W_{b'}) H_{b', b})
-                // Wait: here T_blk holds exact rhs_col = (HW_target - Wq_other @ H_other_b) / scale2
-                // so conditional target for col is (t_row[col] - dot_other_in_blk) / H[col, col]!
-                float intra = 0.0f;
-                for (int k = off; k < off + 16; ++k) {
-                    if (k != col) intra += h_row[k] * cur_q[k];
+                rhs[j] = t_row[col] - dot_ext;
+                inv_hs[j] = inv_h[col];
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    H_ss[j][k] = h_row[off + k];
                 }
-                w16[j] = (t_row[col] - dot - intra) * inv_h[col];
-                h16[j] = h_diag[col];
             }
 
-            pack_sub16_imatrix(w16, h16, ue, q16, o16);
-            ue_arr[s] = ue;
+            // 2. Evaluate exact incumbent objective: q^T H_ss q - 2 rhs^T q
+            float best_q[16];
+            uint8_t best_nib[16];
+            uint8_t best_ue = ue_arr[s];
             #pragma unroll
             for (int j = 0; j < 16; ++j) {
-                cur_q[off + j] = o16[j];
-                nib_arr[off + j] = q16[j];
+                best_q[j] = cur_q[off + j];
+                best_nib[j] = nib_arr[off + j];
+            }
+            float best_obj = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                float hq = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < 16; ++k) hq += H_ss[j][k] * best_q[k];
+                best_obj += best_q[j] * (hq - 2.0f * rhs[j]);
+            }
+
+            // 3. Continuous 2-pass sequential Gauss-Seidel seed (guaranteed convergent for SPD H_ss!)
+            float w_gs[16];
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) w_gs[j] = best_q[j];
+            for (int gs_it = 0; gs_it < 2; ++gs_it) {
+                for (int j = 0; j < 16; ++j) {
+                    float acc = rhs[j];
+                    #pragma unroll
+                    for (int k = 0; k < 16; ++k) {
+                        if (k != j) acc -= H_ss[j][k] * w_gs[k];
+                    }
+                    w_gs[j] = acc * inv_hs[j];
+                }
+            }
+            float amax = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                float a = fabsf(w_gs[j]);
+                if (a > amax) amax = a;
+            }
+            int ue_seed = (amax > 1e-12f) ? (int)fp32_to_ue4m3_dev(amax / 6.0f) : 0;
+            int ue_cur = (int)best_ue;
+            int c_lo = (ue_seed < ue_cur ? ue_seed : ue_cur) - 2;
+            int c_hi = (ue_seed > ue_cur ? ue_seed : ue_cur) + 2;
+            if (c_lo < 1) c_lo = 1;
+            if (c_hi > 126) c_hi = 126;
+            // Cap search span to at most 9 candidate scales for blazing GPU speed
+            if (c_hi - c_lo > 8) {
+                c_lo = ue_cur - 4;
+                c_hi = ue_cur + 4;
+                if (c_lo < 1) c_lo = 1;
+                if (c_hi > 126) c_hi = 126;
+            }
+
+            // 4. Jointly optimize UE4M3 scale + sequential E2M1 Gauss-Seidel coordinates on exact H_ss!
+            for (int c = c_lo; c <= c_hi; ++c) {
+                float d = ue4m3_raw_from_u8((uint8_t)c);
+                float inv_d = 1.0f / d;
+                float cand_q[16];
+                uint8_t cand_nib[16];
+                #pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    uint8_t qj = quant_e2m1_scalar(w_gs[j], inv_d);
+                    cand_nib[j] = qj;
+                    cand_q[j] = d * c_e2m1[qj];
+                }
+                // 2 passes of strictly monotonic sequential 1-coordinate Gauss-Seidel!
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (int j = 0; j < 16; ++j) {
+                        float acc = rhs[j];
+                        #pragma unroll
+                        for (int k = 0; k < 16; ++k) {
+                            if (k != j) acc -= H_ss[j][k] * cand_q[k];
+                        }
+                        uint8_t qj = quant_e2m1_scalar(acc * inv_hs[j], inv_d);
+                        cand_nib[j] = qj;
+                        cand_q[j] = d * c_e2m1[qj];
+                    }
+                }
+                float obj = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    float hq = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < 16; ++k) hq += H_ss[j][k] * cand_q[k];
+                    obj += cand_q[j] * (hq - 2.0f * rhs[j]);
+                }
+                if (obj < best_obj) {
+                    best_obj = obj;
+                    best_ue = (uint8_t)c;
+                    #pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        best_q[j] = cand_q[j];
+                        best_nib[j] = cand_nib[j];
+                    }
+                }
+            }
+
+            // 5. Commit strictly better (or unchanged) sub-block
+            ue_arr[s] = best_ue;
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                cur_q[off + j] = best_q[j];
+                nib_arr[off + j] = best_nib[j];
             }
         }
     }
@@ -578,7 +679,7 @@ class NVRTCNVFP4Engine:
                 # Exact block RHS: T_blk = A_b - Wq_{-b} H_{-b, b} = G_b + q_old @ H_bb
                 T_blk = (G[:, c0:c1] + torch.matmul(q_old, H_bb)).contiguous()
                 q_new = q_old.clone()
-                raw_blk = torch.empty((R, NVFP4_BLOCK_BYTES), device=self.device, dtype=torch.uint8)
+                raw_blk = raw[:, b, :].contiguous()
                 args = [
                     ctypes.c_uint64(T_blk.data_ptr()),
                     ctypes.c_uint64(H_bb.data_ptr()),
