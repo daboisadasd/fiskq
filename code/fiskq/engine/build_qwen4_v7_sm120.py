@@ -1104,6 +1104,7 @@ def build_parser():
     p.add_argument("--v10-qronos-iq", action="store_true", help="V10 H24: Qronos alternating 2-pass super-block refinement generalized to IQ/4-bit formats")
     p.add_argument("--v10-moe-gs-gamma", type=float, default=0.0, help="V10 H37: Gauss-Seidel coupled 8-expert MoE down_proj error diffusion gamma (0.15 verified optimal)")
     p.add_argument("--v10-h11-refit", action="store_true", help="V10 H11: Closed-form 2x2 FP16 super-block scale d refit on MoE down_proj (strictly monotonic)")
+    p.add_argument("--emb-fmt", choices=("BF16", "Q8_0", "Q6_K", "Q5_K"), default="Q6_K", help="V13: Untied token_embd.weight format (Q6_K frees 600 MB vs BF16 for MoE upgrades)")
     return p
 
 
@@ -1204,12 +1205,32 @@ def main():
                     "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"):
             replace_types[f"blk.{idx}.{sfx}.weight"] = q4f.FORMAT_META_QWEN4["Q8_0"]["id"]
     replace_types["output.weight"] = q4f.FORMAT_META_QWEN4["Q6_K"]["id"]
-
+    if args.emb_fmt != "BF16":
+        replace_types["token_embd.weight"] = q4f.FORMAT_META_QWEN4[args.emb_fmt]["id"]
 
     W_emb_cpu = v2.load_hf_tensor(args.model_dir, loader.weight_map, "model.language_model.embed_tokens.weight", "cpu", dtype=torch.bfloat16)
+    raw_emb_packed = None
+    if args.emb_fmt != "BF16":
+        t_emb0 = time.perf_counter()
+        print(f"[V13] Packing untied token_embd.weight -> {args.emb_fmt} (frees ~600 MB vs BF16 for MoE)...", flush=True)
+        h_eye_emb = torch.ones(hidden_size, device=device, dtype=torch.float32)
+        emb_chunks = []
+        W_emb_q_cpu = torch.empty_like(W_emb_cpu)
+        with torch.no_grad():
+            for r0 in range(0, W_emb_cpu.shape[0], 32768):
+                r1 = min(W_emb_cpu.shape[0], r0 + 32768)
+                wc = W_emb_cpu[r0:r1].to(device=device, dtype=torch.float32)
+                rc, wqc = eng.quantize_imatrix_fast(args.emb_fmt, wc, h_eye_emb)
+                emb_chunks.append(rc.cpu())
+                W_emb_q_cpu[r0:r1].copy_(wqc.to(torch.bfloat16).cpu())
+        raw_emb_packed = torch.cat(emb_chunks, dim=0)
+        del emb_chunks, h_eye_emb
+        print(f"  token_embd.weight ({args.emb_fmt}) packed ({raw_emb_packed.numel()/1e6:.1f} MB) in {time.perf_counter()-t_emb0:.1f}s!", flush=True)
+    else:
+        W_emb_q_cpu = W_emb_cpu
     with torch.no_grad():
-        X_q = W_emb_cpu[train_ids.long()].repeat(1, 1, hc_count).contiguous()
-        X_fp = X_q.clone() if args.gptaq_beta > 0.0 else None
+        X_q = W_emb_q_cpu[train_ids.long()].repeat(1, 1, hc_count).contiguous()
+        X_fp = W_emb_cpu[train_ids.long()].repeat(1, 1, hc_count).contiguous() if args.gptaq_beta > 0.0 else None
     profile = None
     if cache is not None:
         ids = cache["input_ids"][closure.split(cache):].long()
@@ -1247,7 +1268,7 @@ def main():
             probe_masks = q4v6.make_qwen4_hoisted_pos_and_masks(
                 rotary_probe,text_cfg,args.batch_seqs,ids.size(1),device)
             profile = (embeddings,mask,q4f.PrecomputedPLEEmbedding(gathered[1]),*probe_masks,device)
-    del cache, W_emb_cpu
+    del cache, W_emb_cpu, W_emb_q_cpu
     del gathered, ple_inputs
     gc.collect()
 
@@ -1255,6 +1276,9 @@ def main():
     pos_emb, mask_qsa, mask_lin = q4v6.make_qwen4_hoisted_pos_and_masks(rotary, text_cfg, args.batch_seqs, args.seq_len, device)
 
     writer = v3.AsyncGGUFWriter(args.skeleton_gguf, staging_path, replace_types)
+    if raw_emb_packed is not None:
+        writer.write_tensor("token_embd.weight", raw_emb_packed)
+        del raw_emb_packed
     t_p2 = time.perf_counter()
 
     with ThreadPoolExecutor(max_workers=1) as pool:

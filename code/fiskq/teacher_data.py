@@ -798,7 +798,11 @@ def run_profile_and_solve_tiers(
 
     data = json.loads(table_json.read_text(encoding="utf-8"))
     table = data["table"]
-    base_ov = int(data["base_overhead_bytes"])
+    if data.get("token_embd_fmt") == "Q6_K":
+        base_ov = int(data["base_overhead_bytes"])
+    else:
+        base_ov = alloc_mod.compute_base_overhead_bytes(skeleton_gguf, set(table.keys()), token_embd_fmt="Q6_K")
+        print(f"[Alloc:{tag}] Recomputed base overhead with Q6_K token_embd.weight: {base_ov/1e9:.3f} GB (was {int(data['base_overhead_bytes'])/1e9:.3f} GB)", flush=True)
     cal_table, mults = alloc_mod.apply_v10_h50_calibration(table, normalize_mean=True)
 
     solved_paths: dict[str, Path] = {}

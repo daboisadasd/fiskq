@@ -773,6 +773,38 @@ def _load_stratified_bf16ple_ids(n_fw: int = 12, n_wt: int = 0, n_mc: int = 12, 
     return ord_ids
 
 
+def compute_base_overhead_bytes(
+    skeleton_gguf: str | Path,
+    quant_names: set[str],
+    token_embd_fmt: str = "Q6_K",
+) -> int:
+    """Exact non-MCKP GGUF byte overhead (header + norms + shared experts + output.weight Q6_K + token_embd)."""
+    import build_qwen38_iq3xxs_gguf as bld
+    import build_qwen38_v2_sm120 as v2
+    import sm120_gguf_qwen4_formats as q4f
+
+    q8_suffixes = (
+        "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight",
+        "hc_ffn_down.weight", "hc_ffn_up.weight", "hc_ffn_inject.weight",
+        "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
+    )
+    skel_ds, skel_tmap = v2.read_gguf_tensor_map(str(skeleton_gguf))
+    base_overhead_bytes = int(skel_ds)
+    for gname, (dims, gt, _off) in skel_tmap.items():
+        if gname in quant_names:
+            continue
+        if gname == "output.weight":
+            eff_gt = q4f.FORMAT_META_QWEN4["Q6_K"]["id"]
+        elif gname == "token_embd.weight" and token_embd_fmt != "BF16":
+            eff_gt = q4f.FORMAT_META_QWEN4[token_embd_fmt]["id"]
+        elif any(gname.endswith(s) for s in q8_suffixes):
+            eff_gt = q4f.FORMAT_META_QWEN4["Q8_0"]["id"]
+        else:
+            eff_gt = int(gt)
+        base_overhead_bytes += bld.align_up(bld.tensor_nbytes(dims, eff_gt), 32)
+    return base_overhead_bytes
+
+
 def profile_sensitivity_bf16ple(
     model_dir: str | Path = v9.DEFAULT_MODEL_DIR,
     skeleton_gguf: str | Path = v9.DEFAULT_SKELETON_GGUF,
@@ -896,23 +928,7 @@ def profile_sensitivity_bf16ple(
         ))
     }
     import build_qwen38_iq3xxs_gguf as bld
-    q8_suffixes = (
-        "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight",
-        "hc_ffn_down.weight", "hc_ffn_up.weight", "hc_ffn_inject.weight",
-        "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight",
-    )
-    skel_ds, _ = v2.read_gguf_tensor_map(str(skeleton_gguf))
-    base_overhead_bytes = int(skel_ds)
-    for gname, (dims, gt, _off) in skel_tmap.items():
-        if gname in quant_names:
-            continue
-        if gname == "output.weight":
-            eff_gt = q4f.FORMAT_META_QWEN4["Q6_K"]["id"]
-        elif any(gname.endswith(s) for s in q8_suffixes):
-            eff_gt = q4f.FORMAT_META_QWEN4["Q8_0"]["id"]
-        else:
-            eff_gt = int(gt)
-        base_overhead_bytes += bld.align_up(bld.tensor_nbytes(dims, eff_gt), 32)
+    base_overhead_bytes = compute_base_overhead_bytes(skeleton_gguf, quant_names, token_embd_fmt="Q6_K")
 
     # ---- Pass 1: Forward sweep caching exact BF16 layer inputs on CPU ----
     X_ckpts = [None] * n_layers
@@ -1243,6 +1259,7 @@ def profile_sensitivity_bf16ple(
         "skeleton_gguf": str(skeleton_gguf),
         "skeleton_size_bytes": skel_size,
         "base_overhead_bytes": base_overhead_bytes,
+        "token_embd_fmt": "Q6_K",
         "n_tensors": len(table),
         "fisher_summary": fisher_summary,
         "table": table,

@@ -635,7 +635,17 @@ def main():
         selected = table[ids]
         return selected if fast_stage else selected.repeat(1, 1, hc_count).contiguous()
 
-    W_emb_gguf = v2.load_gguf_unquantized_tensor(args.in_gguf, data_start, tmap, "token_embd.weight").to(torch.bfloat16)
+    _, emb_gt, _ = tmap["token_embd.weight"]
+    if emb_gt in (0, 1, 30):  # F32 / F16 / BF16
+        W_emb_gguf = v2.load_gguf_unquantized_tensor(args.in_gguf, data_start, tmap, "token_embd.weight").to(torch.bfloat16)
+    else:
+        raw_emb_orig, fmt_emb, _, _ = tkrq4v7.read_gguf_quant_v7(args.in_gguf, data_start, tmap, "token_embd.weight")
+        W_emb_gguf = torch.empty((raw_emb_orig.shape[0], hidden_size), dtype=torch.bfloat16)
+        for r0 in range(0, raw_emb_orig.shape[0], 32768):
+            r1 = min(raw_emb_orig.shape[0], r0 + 32768)
+            wc, _, _ = eng.unpack_scaled_bf16_any(fmt_emb, raw_emb_orig[r0:r1].to(device), want_hf=True)
+            W_emb_gguf[r0:r1].copy_(wc.cpu())
+        del raw_emb_orig
     val_emb = W_emb_gguf[val_ids].repeat(1, 1, hc_count).contiguous()
     wt_emb = W_emb_gguf[wt_ids].repeat(1, 1, hc_count).contiguous()
     if not args.eval_only:

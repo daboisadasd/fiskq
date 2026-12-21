@@ -69,6 +69,7 @@ if torch.cuda.is_available():
 
 import gguf
 import build_qwen38_v3_sm120 as b3
+import qwen4_v9_core as v9
 import sm120_deltanet as dn
 import sm120_gguf_qwen4_formats as q4f
 
@@ -92,7 +93,8 @@ REF_BF16_GB = 17.92
 DENSE_IQ_FORMATS = ["IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K", "IQ3_XXS", "Q3_K", "IQ3_S", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 DENSE_K_FORMATS  = ["Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 ATTN_KV_FORMATS  = ["Q5_K", "Q6_K", "Q8_0"]  # tiny KV projections — protect at high precision!
-EMBD_FORMATS     = ["Q4_K", "Q5_K", "Q6_K", "Q8_0"]
+EMBD_FORMATS     = ["IQ3_S", "Q3_K", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
+EMBD_K_FORMATS   = ["Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 
 _RATE_DIST = {
     "IQ2_XXS": 0.0680, "IQ2_XS": 0.0495, "IQ2_S": 0.0365, "Q2_K": 0.0410,
@@ -766,8 +768,8 @@ def build_teacher_caches(bf16_gguf: Path, hf_dir: Path, cache_dir: Path) -> None
 def build_sensitivity_table(bf16_gguf: Path, cache_dir: Path, out_path: Path) -> Path:
     if out_path.exists():
         tbl = json.loads(out_path.read_text(encoding="utf-8"))
-        if tbl.get("exact_measured_dkl") and len(tbl.get("tensors", {})) >= 100:
-            print(f"[Qwen3.5 Alloc] Reusing exact sensitivity table ({len(tbl['tensors'])} tensors)", flush=True)
+        if tbl.get("exact_measured_dkl") and tbl.get("fisher_mc_v3") and len(tbl.get("tensors", {})) >= 100:
+            print(f"[Qwen3.5 Alloc] Reusing exact MC-Fisher v3 sensitivity table ({len(tbl['tensors'])} tensors)", flush=True)
             return out_path
 
     t0 = time.time()
@@ -776,16 +778,10 @@ def build_sensitivity_table(bf16_gguf: Path, cache_dir: Path, out_path: Path) ->
     gg = Qwen35GGUF(bf16_gguf, eng=eng)
     tr_c = torch.load(cache_dir / "teacher_qwen35_f07_train.pt", map_location="cpu", weights_only=False)
     ids_parts = [tr_c["fineweb"]["ids"][:16], tr_c["code_math"]["ids"][:16]]
-    ti_parts = [tr_c["fineweb"]["top_idx"][:16], tr_c["code_math"]["top_idx"][:16]]
-    tlp_parts = [tr_c["fineweb"]["top_lp"][:16], tr_c["code_math"]["top_lp"][:16]]
     if "chat" in tr_c:
         ids_parts.append(tr_c["chat"]["ids"][:8])
-        ti_parts.append(tr_c["chat"]["top_idx"][:8])
-        tlp_parts.append(tr_c["chat"]["top_lp"][:8])
     ids = torch.cat(ids_parts, dim=0)
-    ti = torch.cat(ti_parts, dim=0)
-    tlp = torch.cat(tlp_parts, dim=0)
-    del tr_c, ids_parts, ti_parts, tlp_parts
+    del tr_c, ids_parts
 
     emb = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
     x_in = emb[ids].to(torch.bfloat16)
@@ -804,35 +800,42 @@ def build_sensitivity_table(bf16_gguf: Path, cache_dir: Path, out_path: Path) ->
             x_cur = x_next
             xs_cpu.append(x_cur.clone())
 
-    # Exact KL gradient wrt final hidden state + exact per-subblock Fisher for output.weight
+    # Exact closed-form analytical lm_head Fisher P*(1-P) + exact K=4 Monte-Carlo KL-Fisher score probes!
     out_norm = gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32)
     lm_w = gg.load_tensor(gg.output_name, device=dev, dtype=torch.bfloat16)
-    grad_x = torch.zeros_like(xs_cpu[-1], dtype=torch.float32)
-    n_tok_tot = ids.shape[0] * ids.shape[1]
+    n_probes = 4
+    n_tok_tot = int(ids.shape[0] * ids.shape[1])
+    scale_probe = 1.0 / math.sqrt(float(n_probes * n_tok_tot))
+    rng = torch.Generator(device=dev).manual_seed(202901)
     n_sb32_emb = gg.n_embd // 32
     f_lm_sb32 = torch.zeros((lm_w.shape[0], n_sb32_emb), device=dev, dtype=torch.float32)
+    grad_x_probes = [torch.zeros_like(xs_cpu[-1], dtype=torch.float32) for _ in range(n_probes)]
 
     for b in range(ids.shape[0]):
         xb = xs_cpu[-1][b].to(dev, dtype=torch.bfloat16).detach().requires_grad_(True)
         hb = rms_norm(xb, out_norm, gg.rms_eps)
-        loss_b = torch.zeros((), device=dev, dtype=torch.float32)
-        for c0 in range(0, hb.shape[0], 256):
-            c1 = min(c0 + 256, hb.shape[0])
-            logits = F.linear(hb[c0:c1], lm_w).float()
-            loss_b = loss_b + v11.partitioned_kl_loss(
-                logits, ti[b, c0:c1].to(dev, dtype=torch.long), tlp[b, c0:c1].to(dev, dtype=torch.float32)
-            ) * ((c1 - c0) / float(n_tok_tot))
-            with torch.no_grad():
-                p_q = F.softmax(logits, dim=-1)
-                idx_c = ti[b, c0:c1].to(dev, dtype=torch.long)
-                p_t = tlp[b, c0:c1].to(dev, dtype=torch.float32).exp()
-                diff = p_q.clone()
-                diff.scatter_add_(1, idx_c, -p_t)  # [C, V]
-                # Exact per-(vocab, sb32) Fisher: sum_t diff[t, v]^2 * sum_{j in sb32} h[t, j]^2 / n_tok_tot
-                h_sb = hb[c0:c1].float().pow(2).view(-1, n_sb32_emb, 32).sum(dim=-1)  # [C, n_sb32]
-                f_lm_sb32.addmm_(diff.pow(2).T, h_sb, alpha=1.0 / float(n_tok_tot))
-        loss_b.backward()
-        grad_x[b].copy_(xb.grad.float().cpu())
+        gh_probes = [torch.empty_like(hb) for _ in range(n_probes)]
+        with torch.no_grad():
+            hb_det = hb.detach()
+            for c0 in range(0, hb_det.shape[0], 256):
+                c1 = min(c0 + 256, hb_det.shape[0])
+                logits = F.linear(hb_det[c0:c1], lm_w).float()
+                probs = F.softmax(logits, dim=-1)
+                # Exact analytical diagonal Fisher for lm_head: E[(e_y - P)^2] = P * (1 - P)
+                p_var = probs * (1.0 - probs)
+                h_sb = hb_det[c0:c1].float().pow(2).view(-1, n_sb32_emb, 32).sum(dim=-1)  # [C, n_sb32]
+                f_lm_sb32.addmm_(p_var.T, h_sb, alpha=1.0 / float(n_tok_tot))
+                for kp in range(n_probes):
+                    y_k = torch.multinomial(probs, 1, generator=rng)
+                    gz = (-probs) * scale_probe
+                    gz.scatter_add_(1, y_k, torch.full_like(y_k, scale_probe, dtype=torch.float32))
+                    gh_probes[kp][c0:c1] = torch.matmul(gz.to(torch.bfloat16), lm_w)
+        for kp in range(n_probes):
+            if xb.grad is not None:
+                xb.grad.zero_()
+            (hb * gh_probes[kp]).sum().backward(retain_graph=(kp + 1 < n_probes))
+            grad_x_probes[kp][b].copy_(xb.grad.float().cpu())
+        del gh_probes
 
     tensors_info: dict[str, Any] = {}
     with torch.no_grad():
@@ -846,10 +849,11 @@ def build_sensitivity_table(bf16_gguf: Path, cache_dir: Path, out_path: Path) ->
                 "dkl": dkl_lm,
                 "bytes": {f: tensor_nbytes(e_lm.shape_pt, f) for f in fmts_lm},
             }
+    f_lm_sb32_cpu = f_lm_sb32.cpu() if not gg.has_output else None
     del lm_w, out_norm, f_lm_sb32
     torch.cuda.empty_cache()
 
-    # Exact reverse-mode KL-Fisher across all layers (1 layer on GPU at a time -> <4 GB VRAM!)
+    # Exact reverse-mode MC KL-Fisher across all layers (1 forward + retain_graph across K=4 probes -> <4 GB VRAM!)
     for il in range(gg.n_layers - 1, -1, -1):
         w = load_layer_weights(gg, il, device=dev, dtype=torch.bfloat16)
         q_subs = [s for s in QUANT_SFX if s in w]
@@ -857,23 +861,26 @@ def build_sensitivity_table(bf16_gguf: Path, cache_dir: Path, out_path: Path) ->
         w_run = dict(w)
         w_run.update(w_params)
 
-        grad_prev = torch.zeros_like(grad_x)
+        grad_prev_probes = [torch.zeros_like(grad_x_probes[0]) for _ in range(n_probes)]
         f_sb32_map = {s: torch.zeros((w[s].shape[0], w[s].shape[1] // 32), device=dev, dtype=torch.float32) for s in q_subs}
 
         for s0 in range(0, ids.shape[0], 2):
             s1 = min(s0 + 2, ids.shape[0])
-            for p in w_params.values():
-                p.grad = None
             xb = xs_cpu[il][s0:s1].to(dev, dtype=torch.bfloat16).detach().requires_grad_(True)
-            gy = grad_x[s0:s1].to(dev, dtype=torch.bfloat16)
             yb = forward_layer(xb, w_run, gg, il)
-            (yb * gy).sum().backward()
-            grad_prev[s0:s1].copy_(xb.grad.float().cpu())
-            with torch.no_grad():
-                for s in q_subs:
-                    gw = w_params[s].grad
-                    if gw is not None:
-                        f_sb32_map[s].add_(gw.float().pow(2).view(w[s].shape[0], -1, 32).sum(dim=-1))
+            for kp in range(n_probes):
+                if xb.grad is not None:
+                    xb.grad.zero_()
+                for p in w_params.values():
+                    p.grad = None
+                gy = grad_x_probes[kp][s0:s1].to(dev, dtype=torch.bfloat16)
+                (yb * gy).sum().backward(retain_graph=(kp + 1 < n_probes))
+                grad_prev_probes[kp][s0:s1].copy_(xb.grad.float().cpu())
+                with torch.no_grad():
+                    for s in q_subs:
+                        gw = w_params[s].grad
+                        if gw is not None:
+                            f_sb32_map[s].add_(gw.float().pow(2).view(w[s].shape[0], -1, 32).sum(dim=-1))
 
         with torch.no_grad():
             for s in q_subs:
@@ -893,24 +900,32 @@ def build_sensitivity_table(bf16_gguf: Path, cache_dir: Path, out_path: Path) ->
                     "bytes": {f: tensor_nbytes(e.shape_pt, f) for f in cands},
                 }
 
-        grad_x = grad_prev
+        grad_x_probes = grad_prev_probes
         del w, w_params, w_run, f_sb32_map
         torch.cuda.empty_cache()
         if il % 8 == 0 or il == gg.n_layers - 1:
             print(f"  [Qwen3.5 Alloc] blk.{il:02d} done ({(time.time()-t0)/60:.1f}m)", flush=True)
 
-    # Exact reverse-mode per-subblock Fisher for token_embd.weight from layer-0 input gradient!
+    # Exact reverse-mode per-subblock Fisher for token_embd.weight (+ exact tied lm_head Fisher if untied output absent!)
     with torch.no_grad():
         e_emb = gg.tensors["token_embd.weight"]
         fmts_emb = [f for f in EMBD_FORMATS if e_emb.shape_pt[-1] % (32 if f == "Q8_0" else QK_K) == 0]
         f_emb_sb32 = torch.zeros((e_emb.shape_pt[0], n_sb32_emb), dtype=torch.float32)
-        gx_sb = grad_x.pow(2).view(-1, n_sb32_emb, 32).sum(dim=-1)  # [N_tok, n_sb32]
-        f_emb_sb32.index_add_(0, ids.reshape(-1), gx_sb)
-        # Scale up to full vocab density (unseen tokens receive median active row Fisher floor)
+        flat_ids = ids.reshape(-1)
+        for kp in range(n_probes):
+            gx_sb = grad_x_probes[kp].pow(2).view(-1, n_sb32_emb, 32).sum(dim=-1)  # [N_tok, n_sb32]
+            f_emb_sb32.index_add_(0, flat_ids, gx_sb)
+        # Good-Turing 5% unseen-token probability mass (prevents 13x unseen-row Fisher inflation!)
         active_mask = f_emb_sb32.sum(dim=-1) > 0
-        if active_mask.any():
+        if active_mask.any() and (~active_mask).any():
             med_row = f_emb_sb32[active_mask].median(dim=0).values
-            f_emb_sb32[~active_mask] = med_row * 0.25
+            med_sum = float(med_row.sum().item())
+            seen_mass = float(f_emb_sb32[active_mask].sum().item())
+            n_unseen = int((~active_mask).sum().item())
+            if med_sum > 0.0 and seen_mass > 0.0:
+                f_emb_sb32[~active_mask] = med_row * ((0.05 * seen_mass) / (float(n_unseen) * med_sum))
+        if f_lm_sb32_cpu is not None:
+            f_emb_sb32.add_(f_lm_sb32_cpu)
         dkl_emb = v11.measure_format_dkl_exact(eng, emb, f_emb_sb32, fmts_emb)
         tensors_info["token_embd.weight"] = {
             "shape": list(e_emb.shape_pt),
@@ -918,7 +933,7 @@ def build_sensitivity_table(bf16_gguf: Path, cache_dir: Path, out_path: Path) ->
             "dkl": dkl_emb,
             "bytes": {f: tensor_nbytes(e_emb.shape_pt, f) for f in fmts_emb},
         }
-        del f_emb_sb32, gx_sb
+        del f_emb_sb32, f_lm_sb32_cpu
 
     # Fixed overhead = header + untouched norms/ssm_conv/ssm_a/ssm_ba/MTP
     quant_orig_bytes = sum(gg.tensors[k].nbytes for k in tensors_info)
@@ -928,15 +943,16 @@ def build_sensitivity_table(bf16_gguf: Path, cache_dir: Path, out_path: Path) ->
         "bf16_bytes": bf16_gguf.stat().st_size,
         "fixed_bytes": fixed_bytes,
         "exact_measured_dkl": True,
+        "fisher_mc_v3": True,
         "tensors": tensors_info,
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(tbl, indent=2), encoding="utf-8")
     gg.close()
-    del xs_cpu, grad_x, emb
+    del xs_cpu, grad_x_probes, emb
     gc.collect()
     torch.cuda.empty_cache()
-    print(f"[Qwen3.5 Alloc] Profiled {len(tensors_info)} tensors in {(time.time()-t0)/60:.2f} min!", flush=True)
+    print(f"[Qwen3.5 Alloc] Profiled {len(tensors_info)} tensors (exact MC-Fisher v3) in {(time.time()-t0)/60:.2f} min!", flush=True)
     return out_path
 
 
@@ -1048,7 +1064,7 @@ def solve_mckp_tier(sens_path: Path, tier_name: str, target_gb: float, k_only: b
         dkl_m = info["dkl"]
         byt_m = info["bytes"]
         if grp == "embd":
-            allowed = EMBD_FORMATS
+            allowed = EMBD_K_FORMATS if k_only else EMBD_FORMATS
         elif grp == "attn_kv":
             allowed = ATTN_KV_FORMATS
         else:
@@ -1187,6 +1203,26 @@ def run_stage1_tier(
             return (W_f.view(W_f.shape[0], -1, qk_m) * mul.unsqueeze(-1)).view_as(W_f).contiguous()
         return W_f
 
+    def _quant_one_tensor(
+        f_eng, fmt: str, W_eff: torch.Tensor, Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor, h_cache=None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        HW_t = torch.matmul(W_eff, Heff)
+        if fmt in ("Q5_K", "Q6_K"):
+            r, wq = v9.qronos_refine_projection(
+                f_eng, fmt, W_eff, Hr, Hd, HW_t, h_cache=h_cache, refine_passes=2
+            )
+        elif fmt in v9.QRONOS_IQ_FORMATS:
+            r, wq = v9.qronos_iq_alt_refine(
+                f_eng, fmt, W_eff, Hr, Hd, HW_t, sweeps=_sweeps_for(fmt), refine_passes=2, h_cache=h_cache
+            )
+        else:
+            r, wq = f_eng.quantize_cd_vp(
+                fmt, W_eff, Hr, Hd, sweeps=_sweeps_for(fmt), HW_target=HW_t, h_cache=h_cache
+            )
+        if fmt in v9.SINGLE_D_OFFSET:
+            r, wq, _ = v9.refit_superblock_d_inplace(fmt, r, wq, Hr, HW_t, ridge=1e-2)
+        return r, wq
+
     def _quant_write(tname: str, fmt: str, W_f: torch.Tensor, Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor, h_cache=None) -> torch.Tensor:
         W_eff = _apply_boomerang_mul(tname, W_f, fmt)
         if fmt == "NVFP4":
@@ -1195,7 +1231,7 @@ def run_stage1_tier(
             writer.write_tensor(tname, r.cpu())
             writer.write_f32_scalar(nv4.scale_name_for(tname), s2)
             return wq
-        r, wq = eng.quantize_cd_vp(fmt, W_eff, Hr, Hd, sweeps=_sweeps_for(fmt), HW_target=torch.matmul(W_eff, Heff), h_cache=h_cache)
+        r, wq = _quant_one_tensor(eng, fmt, W_eff, Hr, Hd, Heff, h_cache=h_cache)
         writer.write_tensor(tname, r.cpu())
         return wq
 
@@ -1226,7 +1262,9 @@ def run_stage1_tier(
             if fmt_k == "NVFP4":
                 r, s2, wq = pool.nv4_engine(d).quantize_hessian_cdvp(W_d, Hr_d, HW_target=torch.matmul(W_d, Heff_d), sweeps=5)
                 return (s_k, tname_k, fmt_k, r.cpu(), float(s2), wq.to(torch.bfloat16).cpu())
-            r, wq = pool.fmt_engine(d).quantize_cd_vp(fmt_k, W_d, Hr_d, Hd_d, sweeps=_sweeps_for(fmt_k), HW_target=torch.matmul(W_d, Heff_d))
+            f_eng_d = pool.fmt_engine(d)
+            hc_d = f_eng_d.prepare_projection_cache(Hr_d, (fmt_k,))
+            r, wq = _quant_one_tensor(f_eng_d, fmt_k, W_d, Hr_d, Hd_d, Heff_d, h_cache=hc_d)
             return (s_k, tname_k, fmt_k, r.cpu(), None, wq.to(torch.bfloat16).cpu())
 
         for s_k, tname_k, fmt_k, r_cpu, s2_val, wq_cpu in mgpu.parallel_device_map(devs, _worker, items):
@@ -1423,10 +1461,11 @@ def run_stage1_tier(
         lm_fp = gg.load_tensor("output.weight", device="cpu", dtype=torch.bfloat16)
         fmt_lm = alloc["output.weight"]
         lm_chunks = []
+        h_cache_lm = eng.prepare_projection_cache(Hr_lm, (fmt_lm,))
         for r0 in range(0, lm_fp.shape[0], 16384):
             r1 = min(r0 + 16384, lm_fp.shape[0])
             W_c = lm_fp[r0:r1].to(dev, dtype=torch.float32)
-            rc, _ = eng.quantize_cd_vp(fmt_lm, W_c, Hr_lm, Hd_lm, sweeps=_sweeps_for(fmt_lm), HW_target=torch.matmul(W_c, Heff_lm))
+            rc, _ = _quant_one_tensor(eng, fmt_lm, W_c, Hr_lm, Hd_lm, Heff_lm, h_cache=h_cache_lm)
             lm_chunks.append(rc.cpu())
         writer.write_tensor("output.weight", torch.cat(lm_chunks, dim=0))
         del acc_lm, Hr_lm, Hd_lm, Heff_lm, lm_fp, lm_chunks, out_norm
