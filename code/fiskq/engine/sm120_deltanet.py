@@ -4,13 +4,16 @@ import sys
 import time
 import torch
 import torch.nn.functional as F
-import transformers.models.qwen3_5.modeling_qwen3_5 as qm
+try:
+    import transformers.models.qwen3_5.modeling_qwen3_5 as qm
+except Exception:
+    qm = None
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_iq3xxs_vs_ista as core
-# Preserve original reference functions before any patching
-_ORIG_CHUNK_GATED_DELTA_RULE = qm.torch_chunk_gated_delta_rule
-_ORIG_CAUSAL_CONV1D_FORWARD = qm.causal_conv1d_forward
+# Preserve original reference functions before any patching (version-safe across transformers releases)
+_ORIG_CHUNK_GATED_DELTA_RULE = getattr(qm, "torch_chunk_gated_delta_rule", None)
+_ORIG_CAUSAL_CONV1D_FORWARD = getattr(qm, "causal_conv1d_forward", None)
 
 CUDA_DELTANET_SRC = r'''
 // =========================================================================
@@ -500,8 +503,11 @@ def install_sm120_deltanet(eps: float | None = None):
         _QK_L2NORM_EPS = float(eps)
     _SM120DeltaNetKernels.get()
     if not _PATCHED:
-        qm.torch_chunk_gated_delta_rule = fast_chunk_gated_delta_rule
-        qm.causal_conv1d_forward = fast_causal_conv1d_forward
+        if qm is not None:
+            if hasattr(qm, "torch_chunk_gated_delta_rule"):
+                qm.torch_chunk_gated_delta_rule = fast_chunk_gated_delta_rule
+            if hasattr(qm, "causal_conv1d_forward"):
+                qm.causal_conv1d_forward = fast_causal_conv1d_forward
         _PATCHED = True
     return True
 
