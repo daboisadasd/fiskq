@@ -134,13 +134,18 @@ class DriveUploader:
 
 def ensure_prereqs(prep_dir: Path, cleanup_prev: bool = False):
     if cleanup_prev:
-        for p in (
+        clean_targets = [
             Path("/content/prep_glimmer15"), Path("/content/out_glimmer15"), Path("/content/hf_glimmer15"),
             Path("/content/prep_cascade3"), Path("/content/out_cascade3"), Path("/content/hf_cascade3"),
-        ):
+            Path("/root/.cache/huggingface/hub"), Path("/root/.cache/huggingface/xet"),
+        ]
+        for pat in ("work_qwen4*", "out_qwen4*", "work_swift*", "out_swift*"):
+            clean_targets.extend(Path("/content").glob(pat))
+        for p in clean_targets:
             if p.exists():
                 print(f"[Cleanup] Removing old workspace {p} to free Colab disk...", flush=True)
                 shutil.rmtree(p, ignore_errors=True)
+        print(f"[Cleanup] Free disk on /content: {shutil.disk_usage('/content').free/1e9:.1f} GB", flush=True)
 
     if not LLAMA_DIR.exists():
         print("[Prep] Cloning llama.cpp...", flush=True)
@@ -290,8 +295,8 @@ def main():
         uploader.upload_and_verify(alloc_p, remote_name=alloc_p.name)
 
     for t in pending:
-        if hf_uploader is not None and shutil.disk_usage("/content").free < 110e9:
-            print(f"[Disk] Free disk {shutil.disk_usage('/content').free/1e9:.1f} GB < 110 GB -> waiting for pending HF uploads to finish & reclaim space...", flush=True)
+        if hf_uploader is not None and shutil.disk_usage("/content").free < 120e9:
+            print(f"[Disk] Free disk {shutil.disk_usage('/content').free/1e9:.1f} GB < 120 GB -> waiting for pending HF uploads to finish & reclaim space...", flush=True)
             hf_uploader.wait_all()
         while shutil.disk_usage("/content").free < 75e9 and upload_futs:
             old_path, old_fut = upload_futs.pop(0)
@@ -337,41 +342,35 @@ def main():
 
         gc.collect()
         torch.cuda.empty_cache()
-        ev_s1 = ne.evaluate_nemochonk_gguf(s1_gguf, cache_dir=cache_dir)
 
         if args.steps > 0:
+            # Strict 3-way hygiene: Stage 2 gates its own LR & monotonic S1-vs-S2 acceptance
+            # exclusively on internal dev_gate (NEVER reads reported eval before selecting!)
+            s2_gguf = ns2.run_nemochonk_stage2(s1_gguf, steps=args.steps, cache_dir=cache_dir)
             gc.collect()
             torch.cuda.empty_cache()
-            s2_gguf = ns2.run_nemochonk_stage2(s1_gguf, steps=args.steps, cache_dir=cache_dir, s1_kl=float(ev_s1["mean_kl"]))
-            gc.collect()
-            torch.cuda.empty_cache()
-            ev_s2 = ne.evaluate_nemochonk_gguf(s2_gguf, cache_dir=cache_dir)
         else:
-            s2_gguf, ev_s2 = s1_gguf, ev_s1
+            s2_gguf = s1_gguf
 
         final_name = f"NemoChonk-Nano-95B-A7B-FiskQ-{t}.gguf"
         final_local = out_dir / final_name
-
-        if ev_s2["mean_kl"] <= ev_s1["mean_kl"]:
-            winner_ev, winner_stage = ev_s2, ("S2" if args.steps > 0 else "S1")
+        if s2_gguf != s1_gguf:
+            winner_stage = "S2"
             if s1_gguf.exists() and s1_gguf != final_local:
                 s1_gguf.unlink()
             if s2_gguf != final_local:
                 os.replace(s2_gguf, final_local)
         else:
-            print(f"[Sweep:{t}] Stage 1 KL ({ev_s1['mean_kl']:.5f}) beat Stage 2 ({ev_s2['mean_kl']:.5f}) -> keeping S1!", flush=True)
-            winner_ev, winner_stage = ev_s1, "S1"
-            if s2_gguf.exists() and s2_gguf != final_local:
-                s2_gguf.unlink()
+            winner_stage = "S1"
             if s1_gguf != final_local:
                 os.replace(s1_gguf, final_local)
+
+        winner_ev = ne.evaluate_nemochonk_gguf(final_local, cache_dir=cache_dir)
 
         rec = {
             "tier": t,
             "file": final_name,
             "selected_stage": winner_stage,
-            "s1_eval": ev_s1,
-            "s2_eval": ev_s2,
             "selected_eval": winner_ev,
         }
         summary.append(rec)
@@ -389,7 +388,7 @@ def main():
 
         free_gb = shutil.disk_usage("/content").free / 1e9
         if hf_uploader is not None:
-            print(f"[Sweep:{t}] Queuing direct HF upload -> {args.hf_repo} (mean_kl={mean_kl:.5f}, free_disk={free_gb:.1f} GB)", flush=True)
+            print(f"[Sweep:{t}] Queuing direct HF upload -> {args.hf_repo} (mean_kl={mean_kl:.5f}, ppl={winner_ev.get('ppl')}, free_disk={free_gb:.1f} GB)", flush=True)
             hf_uploader.submit_tier(
                 final_local,
                 tier=t,
@@ -397,7 +396,7 @@ def main():
                 alloc_path=alloc_paths[t],
                 remote_name=final_name,
                 delete_after=(not args.keep_local),
-                extra_meta={"selected_stage": winner_stage},
+                extra_meta={"selected_stage": winner_stage, "gpu": props.name},
             )
         elif uploader is not None:
             print(f"[Sweep:{t}] Kept locally at {final_local} (Colab free disk: {free_gb:.1f} GB) | queued background Drive upload!", flush=True)

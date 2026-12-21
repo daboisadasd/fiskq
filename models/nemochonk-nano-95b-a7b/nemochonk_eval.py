@@ -65,6 +65,7 @@ def evaluate_nemochonk_gguf(gguf_path: Path, cache_dir: Path = DEFAULT_CACHE_DIR
         st = states[dom]
         ti = val[dom]["top_idx"]
         tlp = val[dom]["top_lp"]
+        ids_dom = val[dom]["ids"]
         mask = val[dom].get("mask")
         B, T, _, _ = st.shape
         kl_sum = 0.0
@@ -74,12 +75,23 @@ def evaluate_nemochonk_gguf(gguf_path: Path, cache_dir: Path = DEFAULT_CACHE_DIR
         end_kl = 0.0
         close_pos = val[dom].get("close_pos")
         end_pos = val[dom].get("end_pos")
+        nll_chunks: list[float] = []
 
         for b in range(B):
             hg = wide_read(st[b : b + 1].to(dev), hc_head, out_norm, gg.rms_eps)[0]  # [T, D]
+            seq_nll = 0.0
+            seq_nll_cnt = 0
+            ids_b = ids_dom[b].to(dev, dtype=torch.long) if dom == "wikitext2" else None
             for t0_i in range(0, T, 512):
                 t1_i = min(t0_i + 512, T)
                 lp_q = F.log_softmax(F.linear(hg[t0_i:t1_i].float(), out_w), dim=-1)
+                if ids_b is not None:
+                    # Exact next-token NLL on positions t0_i..min(t1_i, T-1)-1 (zero extra forward pass!)
+                    n_end = min(t1_i, T - 1) - t0_i
+                    if n_end > 0:
+                        tgt = ids_b[t0_i + 1 : t0_i + 1 + n_end]
+                        seq_nll += float((-lp_q[:n_end].gather(1, tgt.unsqueeze(-1)).squeeze(-1)).sum().item())
+                        seq_nll_cnt += n_end
                 idx = ti[b, t0_i:t1_i].to(dev, dtype=torch.long)
                 lp_p = tlp[b, t0_i:t1_i].to(dev, dtype=torch.float32)
                 p = lp_p.exp()
@@ -101,10 +113,20 @@ def evaluate_nemochonk_gguf(gguf_path: Path, cache_dir: Path = DEFAULT_CACHE_DIR
                     close_kl += float(kl[close_pos[b] - t0_i].item())
                 if end_pos is not None and t0_i <= end_pos[b] < t1_i:
                     end_kl += float(kl[end_pos[b] - t0_i].item())
+            if ids_b is not None and seq_nll_cnt > 0:
+                nll_chunks.append(seq_nll / seq_nll_cnt)
 
         res[f"{dom}_kl"] = round(kl_sum / max(1, tot), 5)
         res[f"{dom}_top1"] = round(100.0 * t1_hit / max(1, tot), 2)
         kls.append(kl_sum / max(1, tot))
+        if nll_chunks:
+            import math as _m
+            mean_nll = sum(nll_chunks) / len(nll_chunks)
+            var_nll = sum((v - mean_nll) ** 2 for v in nll_chunks) / max(1, len(nll_chunks) - 1)
+            se_nll = _m.sqrt(var_nll / len(nll_chunks)) if len(nll_chunks) > 1 else 0.0
+            ppl_v = _m.exp(min(mean_nll, 20.0))
+            res["ppl"] = round(ppl_v, 4)
+            res["ppl_se"] = round(ppl_v * se_nll, 5)
         if close_pos is not None:
             res["chat_close_kl"] = round(close_kl / len(close_pos), 5)
             res["chat_end_kl"] = round(end_kl / len(end_pos), 5)

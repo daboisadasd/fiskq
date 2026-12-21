@@ -240,7 +240,7 @@ def run_nemochonk_stage2(
     grad_accum: int = 4,
     code_flips: bool = True,
     s1_kl: float | None = None,
-    flip_min_kl: float = 0.01,
+    flip_min_kl: float = 0.0,
     prox_l2: float = 0.05,
 ) -> Path:
     t0 = time.time()
@@ -495,6 +495,36 @@ def run_nemochonk_stage2(
         return fn
 
     block_fns = [make_block_fn(il) for il in range(gg.n_trunk)]
+
+    @torch.no_grad()
+    def _quick_dev_kl_nc() -> float:
+        tot_kl, n_dom = 0.0, 0
+        lm_w_v = unpack_gguf_chunked(gg, eng, "output.weight", dev, gpu_raw_cache)
+        if lm_s is not None:
+            lm_w_v = (lm_w_v.view(lm_e.shape_pt[0], -1, lm_qk) * lm_s.clamp(0.5, 2.0).to(torch.bfloat16).unsqueeze(-1)).view(*lm_e.shape_pt)
+        for dom in ("fineweb", "code_math"):
+            ids_v = dev_gate[dom]["ids"]
+            st = emb_cpu[ids_v].to(dev, dtype=torch.bfloat16).unsqueeze(-2).expand(-1, -1, gg.n_stream, -1).contiguous()
+            for il in range(gg.n_trunk):
+                st = block_fns[il](st)
+            h = wide_read(st, hc_head_p, out_norm_p, gg.rms_eps).reshape(-1, gg.n_embd)
+            ti_v = dev_gate[dom]["top_idx"].reshape(-1, 64).to(dev, dtype=torch.long)
+            tlp_v = dev_gate[dom]["top_lp"].reshape(-1, 64).to(dev, dtype=torch.float32)
+            d_kl = 0.0
+            for c0 in range(0, h.shape[0], 256):
+                c1 = min(c0 + 256, h.shape[0])
+                d_kl += float(v11.partitioned_kl_loss(F.linear(h[c0:c1], lm_w_v), ti_v[c0:c1], tlp_v[c0:c1]).item()) * (c1 - c0) / h.shape[0]
+            tot_kl += d_kl; n_dom += 1
+        return tot_kl / max(1, n_dom)
+
+    dev_kl_s1 = _quick_dev_kl_nc()
+    print(f"[NemoChonk S2] Baseline internal dev_KL={dev_kl_s1:.5f} (blind eval 100% untouched)", flush=True)
+    if s1_kl is None and dev_kl_s1 < 0.015:
+        for pg, cap in zip(opt.param_groups, (1.5e-4, 1.5e-4, 3.5e-4, 1.5e-4, 1.5e-4)):
+            pg["lr"] = min(pg["lr"], cap)
+            pg["initial_lr"] = pg["lr"]
+        sched.base_lrs = [pg["lr"] for pg in opt.param_groups]
+        print(f"[NemoChonk S2] Low-KL Stage 1 (dev_KL={dev_kl_s1:.5f} < 0.015) -> gentle polish LRs", flush=True)
     rng = torch.Generator().manual_seed(2026)
 
     for step in range(1, steps + 1):
@@ -590,6 +620,8 @@ def run_nemochonk_stage2(
             for p, e in zip(all_params, ema_buf):
                 p.copy_(e.to(p.device))
         print(f"[NemoChonk S2] Applied Scale Soup EMA (decay={ema_decay}, steps {ema_start}..{steps})", flush=True)
+    del opt, sched, ema_buf
+    torch.cuda.empty_cache()
 
     # Fold learned non-expert AND per-row MoE expert scales into gpu_raw_cache & prepare final raw buffers
     folded_nonexp: dict[str, torch.Tensor] = {}
@@ -623,31 +655,9 @@ def run_nemochonk_stage2(
     # V11+ Upgrade 4 & 5: Dev-Gated 2-Fold Consensus Sub-Block (sc,m) + Discrete Code Flips!
     # Strictly gated on internal disjoint dev_gate (NEVER loads reported val/WikiText-2 cache!).
     supported_cf = {"Q3_K", "Q4_K", "Q5_K", "Q6_K"}
+    val_before = _quick_dev_kl_nc()
     if code_flips and gpu_raw_cache:
         t_cf = time.time()
-
-        @torch.no_grad()
-        def _quick_dev_kl_nc() -> float:
-            tot_kl, n_dom = 0.0, 0
-            lm_w_v = unpack_gguf_chunked(gg, eng, "output.weight", dev, gpu_raw_cache)
-            if lm_s is not None:
-                lm_w_v = (lm_w_v.view(lm_e.shape_pt[0], -1, lm_qk) * lm_s.clamp(0.5, 2.0).to(torch.bfloat16).unsqueeze(-1)).view(*lm_e.shape_pt)
-            for dom in ("fineweb", "code_math"):
-                ids_v = dev_gate[dom]["ids"]
-                st = emb_cpu[ids_v].to(dev, dtype=torch.bfloat16).unsqueeze(-2).expand(-1, -1, gg.n_stream, -1).contiguous()
-                for il in range(gg.n_trunk):
-                    st = block_fns[il](st)
-                h = wide_read(st, hc_head_p, out_norm_p, gg.rms_eps).reshape(-1, gg.n_embd)
-                ti_v = dev_gate[dom]["top_idx"].reshape(-1, 64).to(dev, dtype=torch.long)
-                tlp_v = dev_gate[dom]["top_lp"].reshape(-1, 64).to(dev, dtype=torch.float32)
-                d_kl = 0.0
-                for c0 in range(0, h.shape[0], 256):
-                    c1 = min(c0 + 256, h.shape[0])
-                    d_kl += float(v11.partitioned_kl_loss(F.linear(h[c0:c1], lm_w_v), ti_v[c0:c1], tlp_v[c0:c1]).item()) * (c1 - c0) / h.shape[0]
-                tot_kl += d_kl; n_dom += 1
-            return tot_kl / max(1, n_dom)
-
-        val_before = _quick_dev_kl_nc()
         if flip_min_kl > 0.0 and val_before < flip_min_kl:
             print(
                 f"  [NemoChonk S2 Flips] val_KL={val_before:.5f} < {flip_min_kl:.3f} "
@@ -855,8 +865,18 @@ def run_nemochonk_stage2(
                     torch.cuda.empty_cache()
                 print(f"  [NemoChonk S2 HotExp] {accepted_ef}/{len(hot_exp_layers)} layers accepted ({tot_ef:,} expert updates) | val_KL={val_before:.5f} ({time.time()-t_ef:.1f}s)", flush=True)
 
+    dev_kl_final = val_before
     gpu_raw_cache.clear()
     torch.cuda.empty_cache()
+    if dev_kl_final > dev_kl_s1:
+        print(
+            f"[NemoChonk S2] Internal dev_KL regressed ({dev_kl_s1:.5f} -> {dev_kl_final:.5f}) -> "
+            f"keeping untouched Stage 1 ({s1_gguf.name})!",
+            flush=True,
+        )
+        gg.close()
+        return s1_gguf
+    print(f"[NemoChonk S2] Internal dev_KL improved: {dev_kl_s1:.5f} -> {dev_kl_final:.5f}", flush=True)
     # Fold learned scales & continuous weights into a clean stock GGUF copy!
     print(f"[NemoChonk S2] Copying & folding updated scales into {out_gguf}...", flush=True)
     tmp_out = out_gguf.with_suffix(".gguf.tmp")
