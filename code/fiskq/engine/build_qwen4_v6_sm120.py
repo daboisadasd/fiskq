@@ -26,9 +26,12 @@ from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpTextDecoderLayer,
     Qwen4ExpTextGatedResidual,
     Qwen4ExpTextRotaryEmbedding,
-    create_compression_mask,
     create_recurrent_attention_mask,
 )
+try:
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import create_compression_mask
+except ImportError:
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import create_causal_mask as create_compression_mask
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_iq3xxs_vs_ista as core
