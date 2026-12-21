@@ -1,8 +1,10 @@
 """Stage 2 development selection. No blind scores enter these functions."""
+import atexit
 import json
 import math
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import torch
 
@@ -27,7 +29,18 @@ class Champions:
         if len(baseline) not in (1, 2) or not safe(baseline, baseline) or min(baseline) <= 0:
             raise ValueError("Bad development KL baseline")
         out = Path(output).resolve()
-        self.root = Path(tempfile.mkdtemp(dir=out.parent, prefix=out.stem+"-selection-"))
+        # Prefer RAM disk (/dev/shm) when >= 16 GiB free so multi-GB snapshots never stall on throttled cloud disks!
+        snap_parent = out.parent
+        shm = Path("/dev/shm")
+        if shm.is_dir():
+            try:
+                if shutil.disk_usage(shm).free >= 16 * (1024 ** 3):
+                    snap_parent = shm
+            except OSError:
+                pass
+        self.root = Path(tempfile.mkdtemp(dir=snap_parent, prefix=out.stem + "-selection-"))
+        if snap_parent == shm:
+            atexit.register(shutil.rmtree, self.root, True)
         self.roles, self.history = {}, {}
         print(f"[Selection] pre-head snapshots in {self.root}", flush=True)
 

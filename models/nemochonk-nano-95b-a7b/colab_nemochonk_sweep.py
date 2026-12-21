@@ -199,6 +199,7 @@ def main():
     ap.add_argument("--rebuild-existing", action="store_true", help="Rebuild & re-upload tiers even if already present on HF/Drive or locally")
     ap.add_argument("--resume-ckpt", action="store_true", help="With --rebuild-existing, keep existing Stage 1 block checkpoints (ckpt_<tier>) to resume mid-tier")
     ap.add_argument("--stream-ckpt-every", type=int, default=10, help="Save 12.9 GB running_streams.pt only every N blocks (default 10; 0 disables stream dump to avoid GCE disk throttling)")
+    ap.add_argument("--out-dir", type=str, default=None, help="Output/staging directory (default: auto /dev/shm/out_nemochonk if >=70 GiB free, else /content/out_nemochonk)")
     ap.add_argument("--multi-gpu", action="store_true", help="EXPERIMENTAL: shard Stage 1 MoE experts & attention projections across all visible local CUDA GPUs")
     ap.add_argument("--devices", type=int, nargs="+", default=None, help="EXPERIMENTAL: explicit local CUDA device indices, e.g. --devices 0 1")
     ap.add_argument("--no-drive", action="store_true")
@@ -206,7 +207,14 @@ def main():
 
     prep_dir = Path("/content/prep_nemochonk")
     cache_dir = Path("/content/caches_nemochonk")
-    out_dir = Path("/content/out_nemochonk")
+    if args.out_dir:
+        out_dir = Path(args.out_dir)
+    elif Path("/dev/shm").is_dir() and shutil.disk_usage("/dev/shm").free >= 70 * (1024 ** 3):
+        out_dir = Path("/dev/shm/out_nemochonk")
+        print(f"[FastIO] Using RAM disk {out_dir} ({shutil.disk_usage('/dev/shm').free/1e9:.1f} GB free, zero GCE disk throttling!)", flush=True)
+    else:
+        out_dir = Path("/content/out_nemochonk")
+    use_shm = str(out_dir).startswith("/dev/shm")
     alloc_dir = BASE_DIR / "allocs"
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -295,10 +303,11 @@ def main():
         uploader.upload_and_verify(alloc_p, remote_name=alloc_p.name)
 
     for t in pending:
-        if hf_uploader is not None and shutil.disk_usage("/content").free < 120e9:
-            print(f"[Disk] Free disk {shutil.disk_usage('/content').free/1e9:.1f} GB < 120 GB -> waiting for pending HF uploads to finish & reclaim space...", flush=True)
+        min_free = 55e9 if use_shm else 120e9
+        if hf_uploader is not None and shutil.disk_usage(out_dir).free < min_free:
+            print(f"[Disk] Free space on {out_dir} {shutil.disk_usage(out_dir).free/1e9:.1f} GB < {min_free/1e9:.0f} GB -> waiting for pending HF uploads to finish & reclaim space...", flush=True)
             hf_uploader.wait_all()
-        while shutil.disk_usage("/content").free < 75e9 and upload_futs:
+        while shutil.disk_usage(out_dir).free < (55e9 if use_shm else 75e9) and upload_futs:
             old_path, old_fut = upload_futs.pop(0)
             old_fut.result()
             if old_path.exists():
@@ -346,7 +355,7 @@ def main():
         if args.steps > 0:
             # Strict 3-way hygiene: Stage 2 gates its own LR & monotonic S1-vs-S2 acceptance
             # exclusively on internal dev_gate (NEVER reads reported eval before selecting!)
-            s2_gguf = ns2.run_nemochonk_stage2(s1_gguf, steps=args.steps, cache_dir=cache_dir)
+            s2_gguf = ns2.run_nemochonk_stage2(s1_gguf, steps=args.steps, cache_dir=cache_dir, in_place=use_shm)
             gc.collect()
             torch.cuda.empty_cache()
         else:
@@ -386,7 +395,7 @@ def main():
                 break
             continue
 
-        free_gb = shutil.disk_usage("/content").free / 1e9
+        free_gb = shutil.disk_usage(out_dir).free / 1e9
         if hf_uploader is not None:
             print(f"[Sweep:{t}] Queuing direct HF upload -> {args.hf_repo} (mean_kl={mean_kl:.5f}, ppl={winner_ev.get('ppl')}, free_disk={free_gb:.1f} GB)", flush=True)
             hf_uploader.submit_tier(

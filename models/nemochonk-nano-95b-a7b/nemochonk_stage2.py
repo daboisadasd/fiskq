@@ -242,6 +242,7 @@ def run_nemochonk_stage2(
     s1_kl: float | None = None,
     flip_min_kl: float = 0.0,
     prox_l2: float = 0.05,
+    in_place: bool = False,
 ) -> Path:
     t0 = time.time()
     if out_gguf is None:
@@ -877,31 +878,42 @@ def run_nemochonk_stage2(
         gg.close()
         return s1_gguf
     print(f"[NemoChonk S2] Internal dev_KL improved: {dev_kl_s1:.5f} -> {dev_kl_final:.5f}", flush=True)
-    # Fold learned scales & continuous weights into a clean stock GGUF copy!
-    print(f"[NemoChonk S2] Copying & folding updated scales into {out_gguf}...", flush=True)
-    tmp_out = out_gguf.with_suffix(".gguf.tmp")
-    shutil.copy2(s1_gguf, tmp_out)
-    with open(tmp_out, "r+b") as fp:
+    # Fold learned scales & continuous weights into a clean stock GGUF!
+    # When in_place=True (e.g. RAM disk /dev/shm), patch s1_gguf directly (0 extra GB peak, 10x faster!)
+    lm_folded_bytes: bytes | None = None
+    if lm_s is not None:
+        raw_lm = torch.from_numpy(gg.raw_bytes_np("output.weight").copy()).view(lm_e.shape_pt[0], lm_e.shape_pt[1] // lm_qk, -1)
+        lm_folded_bytes = fold_scales_into_raw(raw_lm, lm_fmt, lm_s.detach().clamp(0.5, 2.0).cpu()).numpy().tobytes()
+    tensor_meta_map = {k: (e.offset, e.nbytes, e.qtype) for k, e in gg.tensors.items()}
+    gg.close()
+
+    if in_place:
+        print(f"[NemoChonk S2] Folding updated scales in-place -> {out_gguf} (0 extra disk peak)...", flush=True)
+        target_fp = s1_gguf
+    else:
+        print(f"[NemoChonk S2] Copying & folding updated scales into {out_gguf}...", flush=True)
+        target_fp = out_gguf.with_suffix(".gguf.tmp")
+        shutil.copy2(s1_gguf, target_fp)
+
+    with open(target_fp, "r+b") as fp:
         def write_at(name: str, data_bytes: bytes):
-            e = gg.tensors[name]
-            assert len(data_bytes) == e.nbytes, f"{name}: {len(data_bytes)} != {e.nbytes}"
-            fp.seek(e.offset)
+            off, nb, _ = tensor_meta_map[name]
+            assert len(data_bytes) == nb, f"{name}: {len(data_bytes)} != {nb}"
+            fp.seek(off)
             fp.write(data_bytes)
 
-        write_at("hc_head_read.weight", pack_float_tensor(hc_head_p, gg.tensors["hc_head_read.weight"].qtype))
-        write_at("output_norm.weight", pack_float_tensor(out_norm_p, gg.tensors["output_norm.weight"].qtype))
+        write_at("hc_head_read.weight", pack_float_tensor(hc_head_p, tensor_meta_map["hc_head_read.weight"][2]))
+        write_at("output_norm.weight", pack_float_tensor(out_norm_p, tensor_meta_map["output_norm.weight"][2]))
 
-        if lm_s is not None:
-            raw_lm = torch.from_numpy(gg.raw_bytes_np("output.weight").copy()).view(lm_e.shape_pt[0], lm_e.shape_pt[1] // lm_qk, -1)
-            folded = fold_scales_into_raw(raw_lm, lm_fmt, lm_s.detach().clamp(0.5, 2.0).cpu())
-            write_at("output.weight", folded.numpy().tobytes())
+        if lm_folded_bytes is not None:
+            write_at("output.weight", lm_folded_bytes)
 
         for il, bm in enumerate(blocks_meta):
             pfx = f"blk.{il}."
             for grp in ("norms", "hc", "ssm"):
                 for sub, p in bm[grp].items():
                     tname = f"{pfx}{sub}"
-                    write_at(tname, pack_float_tensor(p, gg.tensors[tname].qtype))
+                    write_at(tname, pack_float_tensor(p, tensor_meta_map[tname][2]))
             for sub, (p_s, fmt, qk, sh) in bm["scales"].items():
                 tname = f"{pfx}{sub}"
                 write_at(tname, folded_nonexp[tname].numpy().tobytes())
@@ -910,8 +922,8 @@ def run_nemochonk_stage2(
                 if tname in folded_exps:
                     write_at(tname, folded_exps[tname].numpy().tobytes())
 
-    os.replace(tmp_out, out_gguf)
-    gg.close()
+    if target_fp != out_gguf:
+        os.replace(target_fp, out_gguf)
     print(f"[NemoChonk S2] COMPLETE: {out_gguf} ({out_gguf.stat().st_size/1e9:.3f} GB) in {(time.time()-t0)/60:.2f} min!", flush=True)
     return out_gguf
 

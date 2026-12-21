@@ -726,12 +726,20 @@ def run_nemochonk_stage1(
     if staging.exists():
         staging.unlink()
     writer = b3.AsyncGGUFWriter(str(gguf_path), str(staging), replace_types)
-    writer.write_tensor("token_embd.weight", torch.load(ckpt_dir / "token_embd.pt", map_location="cpu", weights_only=True))
+    emb_p = ckpt_dir / "token_embd.pt"
+    emb_raw = torch.load(emb_p, map_location="cpu", weights_only=True)
+    writer.write_tensor("token_embd.weight", emb_raw)
+    del emb_raw
+    if str(ckpt_dir).startswith("/dev/shm"):
+        emb_p.unlink(missing_ok=True)
     for il in range(gg.n_trunk):
-        blk_raw = torch.load(ckpt_dir / f"blk_{il:02d}.pt", map_location="cpu", weights_only=True)
+        bp = ckpt_dir / f"blk_{il:02d}.pt"
+        blk_raw = torch.load(bp, map_location="cpu", weights_only=True)
         for gn, raw in blk_raw.items():
             writer.write_tensor(gn, raw)
         del blk_raw
+        if str(ckpt_dir).startswith("/dev/shm"):
+            bp.unlink(missing_ok=True)
     writer.write_tensor("output.weight", raw_lm)
     writer.close()
     os.replace(staging, out_gguf)

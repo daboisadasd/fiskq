@@ -368,6 +368,14 @@ def main() -> None:
         alloc_p = alloc_paths[tier]
         s1_gguf = stage_dir / f"{RECIPE['tag']}-{tier}-stage1.gguf"
         s2_gguf = stage_dir / f"{RECIPE['tag']}-{tier}-stage2.gguf"
+        if not s2_gguf.exists() and Path("/dev/shm").is_dir():
+            try:
+                if shutil.disk_usage("/dev/shm").free >= 40 * (1024 ** 3):
+                    shm_stage = Path("/dev/shm/fiskq_stage")
+                    shm_stage.mkdir(parents=True, exist_ok=True)
+                    s2_gguf = shm_stage / f"{RECIPE['tag']}-{tier}-stage2.gguf"
+            except OSError:
+                pass
         final_gguf = out_dir / f"{RECIPE['tag']}-{tier}.gguf"
         t_s1_start = time.perf_counter()
 
