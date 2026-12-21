@@ -205,7 +205,7 @@ class Batch:
         return self.gather(states)
 
 
-def training_plan(cache, count, batches, seed=8502):
+def training_plan(cache, count, batches, seed=8502, start_row=None):
     """Group long views with short ones. Never drop a partial epoch.
 
     For an odd number of rows, bridge epochs with two distinct short rows.
@@ -213,7 +213,7 @@ def training_plan(cache, count, batches, seed=8502):
     """
     if not count or not batches:
         return [], 0
-    offset = closure.split(cache)
+    offset = closure.split(cache) if start_row is None else int(start_row)
     lengths = [limit(cache, r) for r in range(offset, len(cache["input_ids"]))]
     n = len(lengths)
     if not 0 < count <= n:

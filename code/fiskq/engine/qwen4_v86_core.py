@@ -187,12 +187,13 @@ def build_multidomain_stage1_calib(
     mc = torch.load(mathcode_path, map_location="cpu", weights_only=True)
     n_m = int(mc.get("n_math", 64))
     mc_ids = mc["input_ids"].to(torch.int32)
-    math_1024 = mc_ids[:n_m].reshape(n_m // 2, 1024)[:32]
-    code_1024 = mc_ids[n_m:n_m + 64].reshape(32, 1024)[:32]
-    assert math_1024.shape == (32, 1024) and code_1024.shape == (32, 1024)
+    # Strictly skip reported val rows (0:16 math, n_m:n_m+16 code)
+    math_1024 = mc_ids[16:n_m].reshape(-1, 1024)
+    code_1024 = mc_ids[n_m + 16 : n_m + 64].reshape(-1, 1024)
 
     lc = torch.load(longctx_path, map_location="cpu", weights_only=True)
-    lc_1024 = lc["input_ids"][:16, :1024].to(torch.int32)
+    n_lc_val = int(lc.get("n_val", min(8, len(lc["input_ids"]) // 2)))
+    lc_1024 = lc["input_ids"][n_lc_val:, :2048].reshape(-1, 1024)[:16].to(torch.int32)
     assert lc_1024.shape == (16, 1024)
 
     chat = closure.load_chat(str(chat_path), require_pairs=True)

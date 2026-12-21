@@ -1050,11 +1050,19 @@ def run_stage2_tier(
     gg = MuseGlimmerGGUF(s1_gguf, eng=eng)
 
     tc = torch.load(cache_dir / "teacher_glimmer15_f07_train.pt", map_location="cpu", weights_only=False)
-    tr_ids = torch.cat([tc["fineweb"]["ids"], tc["code_math"]["ids"]], dim=0)
-    tr_ti = torch.cat([tc["fineweb"]["top_idx"], tc["code_math"]["top_idx"]], dim=0)
-    tr_tlp = torch.cat([tc["fineweb"]["top_lp"], tc["code_math"]["top_lp"]], dim=0)
+    # Strict 3-way integrity split: internal dev_gate from train cache (reported val/WikiText-2 NEVER touched!)
+    n_fw_tot, n_cm_tot = int(tc["fineweb"]["ids"].shape[0]), int(tc["code_math"]["ids"].shape[0])
+    fw_cut = n_fw_tot - min(8, max(2, n_fw_tot // 6))
+    cm_cut = n_cm_tot - min(8, max(2, n_cm_tot // 4))
+    dev_gate = {
+        "fineweb": {k: tc["fineweb"][k][fw_cut:] for k in ("ids", "top_idx", "top_lp")},
+        "code_math": {k: tc["code_math"][k][cm_cut:] for k in ("ids", "top_idx", "top_lp")},
+    }
+    tr_ids = torch.cat([tc["fineweb"]["ids"][:fw_cut], tc["code_math"]["ids"][:cm_cut]], dim=0)
+    tr_ti = torch.cat([tc["fineweb"]["top_idx"][:fw_cut], tc["code_math"]["top_idx"][:cm_cut]], dim=0)
+    tr_tlp = torch.cat([tc["fineweb"]["top_lp"][:fw_cut], tc["code_math"]["top_lp"][:cm_cut]], dim=0)
     has_t16 = ("tail16" in tc["fineweb"]) and ("tail16" in tc["code_math"])
-    tr_t16 = torch.cat([tc["fineweb"]["tail16"], tc["code_math"]["tail16"]], dim=0) if has_t16 else None
+    tr_t16 = torch.cat([tc["fineweb"]["tail16"][:fw_cut], tc["code_math"]["tail16"][:cm_cut]], dim=0) if has_t16 else None
     chat_tr = tc.get("chat")
     lc_tr = tc.get("longctx")
     del tc
@@ -1245,10 +1253,10 @@ def run_stage2_tier(
                     if wrap.on_gpu: wrap.raw_fast = wrap.raw_cpu.to(dev)
                     wrap.s_d = None
 
-    # V11+ Upgrade 4: Val-Gated 2-Fold Consensus Discrete Integer Code Flips (q -> q +- 1)!
+    # V11+ Upgrade 4: Dev-Gated 2-Fold Consensus Discrete Integer Code Flips (q -> q +- 1)!
+    # Strictly gated on internal disjoint dev_gate (NEVER loads reported val/WikiText-2 cache!).
     if code_flips:
         t_cf = time.time()
-        val_d = torch.load(cache_dir / "teacher_glimmer15_f07_val.pt", map_location="cpu", weights_only=False)
         supported_cf = {"Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_XS"}
         flip_wraps = [
             wrap for ld in layers_meta for wrap in ld["quant"].values()
@@ -1256,16 +1264,16 @@ def run_stage2_tier(
         ]
 
         @torch.no_grad()
-        def _quick_val_kl_muse() -> float:
+        def _quick_dev_kl_muse() -> float:
             tot_kl, n_dom = 0.0, 0
             lm_w_v = lm_wrap.materialize(dev)
-            for dom in ("fineweb", "wikitext2", "code_math"):
-                x = rms_norm(emb_cpu[val_d[dom]["ids"]].to(dev, dtype=torch.bfloat16), None, gg.rms_eps)
+            for dom in ("fineweb", "code_math"):
+                x = rms_norm(emb_cpu[dev_gate[dom]["ids"]].to(dev, dtype=torch.bfloat16), None, gg.rms_eps)
                 for il in range(gg.n_layers):
                     x = layer_fns[il](x)
                 h = rms_norm(x, out_norm_p, gg.rms_eps).reshape(-1, gg.n_embd)
-                ti_v = val_d[dom]["top_idx"].reshape(-1, 64).to(dev, dtype=torch.long)
-                tlp_v = val_d[dom]["top_lp"].reshape(-1, 64).to(dev, dtype=torch.float32)
+                ti_v = dev_gate[dom]["top_idx"].reshape(-1, 64).to(dev, dtype=torch.long)
+                tlp_v = dev_gate[dom]["top_lp"].reshape(-1, 64).to(dev, dtype=torch.float32)
                 d_kl = 0.0
                 for c0 in range(0, h.shape[0], 512):
                     c1 = min(c0 + 512, h.shape[0])
@@ -1275,7 +1283,7 @@ def run_stage2_tier(
             return tot_kl / max(1, n_dom)
 
         if flip_wraps:
-            val_before = _quick_val_kl_muse()
+            val_before = _quick_dev_kl_muse()
             # Layer-chunked 2-fold consensus gradients (8 layers at a time to stay light on VRAM!)
             backup_cpu: dict[str, torch.Tensor] = {}
             tot_flips = 0
@@ -1345,7 +1353,7 @@ def run_stage2_tier(
                             tot_flips += nf_tot
                 del g_folds
 
-            val_after = _quick_val_kl_muse()
+            val_after = _quick_dev_kl_muse()
             if val_after < val_before:
                 print(f"  [Glimmer1.5 S2 Flips] ACCEPTED {tot_flips:,} discrete flips | val_KL {val_before:.5f} -> {val_after:.5f} ({time.time()-t_cf:.1f}s)", flush=True)
             else:

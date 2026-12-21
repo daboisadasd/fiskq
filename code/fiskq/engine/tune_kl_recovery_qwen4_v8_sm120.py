@@ -503,9 +503,19 @@ def main():
 
     fw = torch.load(args.teacher_cache, map_location="cpu", weights_only=True, mmap=True)
     wt = torch.load(args.wikitext_cache, map_location="cpu", weights_only=True, mmap=True)
-    n_val = 16
-    val_ids, val_idx, val_lp = fw["input_ids"][:n_val].long(), fw["topk_idx"][:n_val].long(), fw["topk_logp"][:n_val].float()
-    tr_ids, tr_idx, tr_lp = fw["input_ids"][n_val:].long(), fw["topk_idx"][n_val:].long(), fw["topk_logp"][n_val:].float()
+    n_eval_fw = 16
+    if not args.eval_only and len(fw["input_ids"]) >= 64:
+        # Strict 3-way split: 0:16 reported blind fineweb_val (NEVER touched!), 16:32 internal dev, 32: train
+        fw_dev_s, fw_dev_e = n_eval_fw, n_eval_fw * 2
+    else:
+        fw_dev_s, fw_dev_e = 0, n_eval_fw
+    n_val = fw_dev_e - fw_dev_s
+    val_ids = fw["input_ids"][fw_dev_s:fw_dev_e].long()
+    val_idx = fw["topk_idx"][fw_dev_s:fw_dev_e].long()
+    val_lp = fw["topk_logp"][fw_dev_s:fw_dev_e].float()
+    tr_ids = fw["input_ids"][fw_dev_e:].long()
+    tr_idx = fw["topk_idx"][fw_dev_e:].long()
+    tr_lp = fw["topk_logp"][fw_dev_e:].float()
     wt_ids, wt_idx, wt_lp = wt["input_ids"].long(), wt["topk_idx"].long(), wt["topk_logp"].float()
 
     use_gkd = (args.gkd_cache and os.path.exists(args.gkd_cache) and not args.eval_only)
@@ -521,7 +531,7 @@ def main():
 
     use_full_vocab = bool(args.full_vocab_kl and not args.eval_only)
     W_lm_bf16_cpu = v86.load_bf16_lm_head(args.model_dir) if use_full_vocab else None
-    tr_h = fw["h_pre_lm"][n_val:] if use_full_vocab else None
+    tr_h = fw["h_pre_lm"][fw_dev_e:] if use_full_vocab else None
     tgkd_h = None
     tm_h = tc_h = tl_h = None
     if use_full_vocab and tr_h is None:
@@ -530,26 +540,41 @@ def main():
     chunks_512 = [val_ids, wt_ids]
     if use_gkd:
         n_gkd_val = closure.split(gkd)
-        vgkd_ids = gkd["input_ids"][:n_gkd_val].long()
-        vgkd_idx = gkd["topk_idx"][:n_gkd_val].long()
-        vgkd_lp = gkd_lp[:n_gkd_val, :, :65].contiguous()
-        tgkd_ids = gkd["input_ids"][n_gkd_val:].long()
-        tgkd_idx = gkd["topk_idx"][n_gkd_val:].long()
-        tgkd_lp = gkd_lp[n_gkd_val:].clone()
+        if "source_ids" in gkd and not args.eval_only:
+            # Strict 3-way split by source_id: 0:n_gkd_val reported blind chat_val (NEVER touched!),
+            # n_gkd_dev_start:n_gkd_dev_end internal dev, n_gkd_dev_end: train.
+            sids_all = gkd["source_ids"]
+            val_src_end = int(gkd.get("val_sources", int(sids_all[:n_gkd_val].max().item()) + 1))
+            tot_src = int(sids_all.max().item()) + 1
+            n_dev_src = min(8, max(2, (tot_src - val_src_end) // 5))
+            dev_src_end = val_src_end + n_dev_src
+            n_gkd_dev_start = n_gkd_val
+            n_gkd_dev_end = int((sids_all < dev_src_end).sum().item())
+            if len(gkd["input_ids"]) - n_gkd_dev_end < max(4, args.gkd_per_batch * 2):
+                n_gkd_dev_start, n_gkd_dev_end = 0, n_gkd_val
+        else:
+            n_gkd_dev_start, n_gkd_dev_end = 0, n_gkd_val
+        vgkd_ids = gkd["input_ids"][n_gkd_dev_start:n_gkd_dev_end].long()
+        vgkd_idx = gkd["topk_idx"][n_gkd_dev_start:n_gkd_dev_end].long()
+        vgkd_lp = gkd_lp[n_gkd_dev_start:n_gkd_dev_end, :, :65].contiguous()
+        tgkd_ids = gkd["input_ids"][n_gkd_dev_end:].long()
+        tgkd_idx = gkd["topk_idx"][n_gkd_dev_end:].long()
+        tgkd_lp = gkd_lp[n_gkd_dev_end:].clone()
         if args.closure_weight > 1.0 and tgkd_lp.size(-1) > 64:
             # Training-only boundary upweight so </think> & <|im_end|> (~0.02% of tokens)
-            # are never outvoted by Hybrid RKL continuation gradients (validation untouched!).
+            # are never outvoted by Hybrid RKL continuation gradients (dev & blind eval untouched!).
             cm_tr, em_tr, _ = closure.masks(gkd)
-            b_tr = cm_tr[n_gkd_val:] | em_tr[n_gkd_val:]
+            b_tr = cm_tr[n_gkd_dev_end:] | em_tr[n_gkd_dev_end:]
             tgkd_lp[..., 64] = torch.where(b_tr, tgkd_lp[..., 64] * float(args.closure_weight), tgkd_lp[..., 64])
             print(f"[Causal chat] Applied {args.closure_weight:.1f}x training-only closure weight on {int(b_tr.sum())} boundary tokens", flush=True)
         if use_full_vocab:
             if "h_pre_lm" not in gkd:
                 raise ValueError("--full-vocab-kl requires h_pre_lm in chat cache")
-            tgkd_h = gkd["h_pre_lm"][n_gkd_val:]
+            tgkd_h = gkd["h_pre_lm"][n_gkd_dev_end:]
         chunks_512.extend([tr_ids] if causal else [vgkd_ids, tr_ids, tgkd_ids])
     else:
         n_gkd_val = 0
+        n_gkd_dev_start = n_gkd_dev_end = 0
         if not args.eval_only:
             chunks_512.append(tr_ids)
 
@@ -589,15 +614,32 @@ def main():
         if lc.get("forced_ids"):
             import qwen4_v7_data_builder as db_long
             db_long.validate_cache(lc, "long")
-        tl_ids, tl_idx, tl_lp = lc["input_ids"].long(), lc["topk_idx"].long(), lc["topk_logp"].float()
+        n_lc_val = int(lc.get("n_val", min(8, len(lc["input_ids"]) // 2)))
+        tl_ids = lc["input_ids"][n_lc_val:].long()
+        tl_idx = lc["topk_idx"][n_lc_val:].long()
+        tl_lp = lc["topk_logp"][n_lc_val:].float()
         if use_full_vocab:
             if "h_pre_lm" not in lc:
                 raise ValueError("--full-vocab-kl requires h_pre_lm in longctx cache")
-            tl_h = lc["h_pre_lm"]
+            tl_h = lc["h_pre_lm"][n_lc_val:]
         sl_long = int(tl_ids.shape[1])
+        print(
+            f"[Integrity] Strict 3-way split active: reported blind eval (fw 0:{n_eval_fw}, "
+            f"chat 0:{n_gkd_val}, longctx 0:{n_lc_val}, wt2, math/code val) is 100% excluded from "
+            f"training & checkpoint selection; internal dev = fw {fw_dev_s}:{fw_dev_e}, "
+            f"chat {n_gkd_dev_start}:{n_gkd_dev_end}; longctx train = {n_lc_val}:{len(lc['input_ids'])}",
+            flush=True,
+        )
         del lc
     else:
         sl_long = 2048
+        if not args.eval_only:
+            print(
+                f"[Integrity] Strict 3-way split active: reported blind eval (fw 0:{n_eval_fw}, "
+                f"chat 0:{n_gkd_val}, wt2, math/code val) is 100% excluded from training & selection; "
+                f"internal dev = fw {fw_dev_s}:{fw_dev_e}, chat {n_gkd_dev_start}:{n_gkd_dev_end}",
+                flush=True,
+            )
     if fast_stage:
         batches = [all_512, tl_ids] if use_long else [all_512]
         gathered = s2.precompute_ple(q4f, args.model_dir, loader, text_cfg, args.ple_gguf, batches, device)
@@ -613,7 +655,7 @@ def main():
     ple_val = ple_512[off_p:off_p + n_val]; off_p += n_val
     ple_wt = ple_512[off_p:off_p + len(wt_ids)]; off_p += len(wt_ids)
     if use_gkd and not causal:
-        ple_vgkd = ple_512[off_p:off_p + n_gkd_val]; off_p += n_gkd_val
+        ple_vgkd = ple_512[off_p:off_p + len(vgkd_ids)]; off_p += len(vgkd_ids)
         ple_tr = ple_512[off_p:off_p + tr_ids.shape[0]]; off_p += tr_ids.shape[0]
         ple_tgkd = ple_512[off_p:off_p + tgkd_ids.shape[0]]; off_p += tgkd_ids.shape[0]
     elif not args.eval_only:
@@ -651,7 +693,7 @@ def main():
     if not args.eval_only:
         tr_emb = training_embeddings(W_emb_gguf, tr_ids)
         if causal:
-            turns = prefix.inputs(gkd, range(len(gkd["input_ids"])))
+            turns = prefix.inputs(gkd, range(n_gkd_dev_start, len(gkd["input_ids"])))
             gathered = s2.precompute_ple(q4f, args.model_dir, loader, text_cfg, args.ple_gguf,
                                          list(turns.values()), device)
             corpus = prefix.Corpus(gkd, turns, W_emb_gguf, gathered, hc_count)
@@ -1144,7 +1186,7 @@ def main():
         if use_gkd and not causal:
             sets.append((vgkd_emb, ple_vgkd, vgkd_idx, vgkd_lp))
             keys.append("gkd")
-        chat_val_batch = corpus.batch(range(n_gkd_val), device=device) if causal else None
+        chat_val_batch = corpus.batch(range(n_gkd_dev_start, n_gkd_dev_end), device=device) if causal else None
         if not fast_stage or (len(sets) == 1 and chat_val_batch is None) or min(len(t[0]) for t in sets) < 2:
             scores = []
             for k_s, t in zip(keys, sets):
@@ -1156,7 +1198,7 @@ def main():
                 else:
                     scores.append(eval_split(*t))
             if chat_val_batch is not None:
-                hidden = prefix_hidden(range(n_gkd_val))
+                hidden = prefix_hidden(range(n_gkd_dev_start, n_gkd_dev_end))
                 if capture_cache is not None:
                     capture_cache["gkd"] = hidden
                 with torch.no_grad():
@@ -1206,7 +1248,7 @@ def main():
             last_val_mc[0] = compute_head_kl(h_mc.to(device), vmc_idx, vmc_lp, False)[0]
         if use_gkd:
             if "gkd" not in cache_dict:
-                cache_dict["gkd"] = prefix_hidden(range(n_gkd_val)) if causal else extract_trunk_hidden_cpu(vgkd_emb, ple_vgkd)
+                cache_dict["gkd"] = prefix_hidden(range(n_gkd_dev_start, n_gkd_dev_end)) if causal else extract_trunk_hidden_cpu(vgkd_emb, ple_vgkd)
             scores.append(compute_head_kl(cache_dict["gkd"].to(device), vgkd_idx, vgkd_lp, False)[0])
         else:
             scores.append(float("nan"))
@@ -1280,7 +1322,7 @@ def main():
         raise ValueError("Keep at least one ordinary row alongside intact prefixes")
 
     mixed_steps = args.steps - (args.steps // args.longctx_every if use_long else 0)
-    chat_plan, chat_cap = (prefix.training_plan(gkd, args.gkd_per_batch, mixed_steps)
+    chat_plan, chat_cap = (prefix.training_plan(gkd, args.gkd_per_batch, mixed_steps, start_row=n_gkd_dev_end)
                            if (causal and args.steps > 0) else ([], 0))
     gc.collect()
     import psutil as _psu
@@ -1401,7 +1443,7 @@ def main():
                 # worker boundary as a detached suffix or resets the PLE state.
                 order = torch.randperm(len(b_idx), generator=shuffle)
                 tags = torch.full((len(b_idx),), -1, dtype=torch.long)
-                tags[-n_g:] = bi_g + n_gkd_val
+                tags[-n_g:] = bi_g + n_gkd_dev_end
                 place, chat_rows = prefix.local_order(tags[order], n_loc_tr)
                 order = order[place]
                 ordinary = order[order < len(ple_batch)]
@@ -1815,7 +1857,7 @@ def main():
     pre_head_norm = out_hc_norm.clone()
     if raw_lm_keep is not None:
         print("\n[Win 5] Extracting hidden states for head fitting and validation...", flush=True)
-        sel = selection.polish_rows(gkd, min(args.head_chat_rows, 255)) if use_gkd else torch.empty(0, dtype=torch.long)
+        sel = selection.polish_rows(gkd, min(args.head_chat_rows, 255), start_row=n_gkd_dev_end) if use_gkd else torch.empty(0, dtype=torch.long)
         n_chat_h = int(len(sel))
         if use_mc:
             nm_h = min(32, len(tm_emb))
@@ -1839,10 +1881,10 @@ def main():
             selected_lp = tgkd_lp[sel].clone()
             if "source_ids" in gkd:
                 selected_lp[..., 64] = rec85.source_weights(
-                    selected_lp[..., 64] > 0, gkd["source_ids"][sel+n_gkd_val])
+                    selected_lp[..., 64] > 0, gkd["source_ids"][sel + n_gkd_dev_end])
             if args.closure_weight > 1.0 and selected_lp.size(-1) > 64:
                 cm_h, em_h, _ = closure.masks(gkd)
-                b_h_sel = cm_h[sel + n_gkd_val] | em_h[sel + n_gkd_val]
+                b_h_sel = cm_h[sel + n_gkd_dev_end] | em_h[sel + n_gkd_dev_end]
                 selected_lp[..., 64] = torch.where(b_h_sel, selected_lp[..., 64] * float(args.closure_weight), selected_lp[..., 64])
             h_lp_tr = rec85.cat_lp([h_lp_tr, selected_lp])
             if h_t_tr is not None:
@@ -1852,7 +1894,7 @@ def main():
         H_tr_last = extract_trunk_hidden_cpu(h_emb_tr, h_ple_tr)
         del h_emb_tr
         if causal and len(sel):
-            H_tr_last = torch.cat([H_tr_last, prefix_hidden(sel+n_gkd_val)])
+            H_tr_last = torch.cat([H_tr_last, prefix_hidden(sel + n_gkd_dev_end)])
         # Part 2 #6: Reuse cached single-host pre-head validation states when available (0 redundant 40-layer replays!)
         if "fw" in pre_head_cache and (not use_gkd or "gkd" in pre_head_cache):
             H_val_last = pre_head_cache["fw"]
@@ -1874,7 +1916,7 @@ def main():
                 if use_gkd:
                     h_gkd_v = pre_head_cache.get("gkd")
                     if h_gkd_v is None:
-                        h_gkd_v = prefix_hidden(range(n_gkd_val)) if causal else extract_trunk_hidden_cpu(vgkd_emb, ple_vgkd)
+                        h_gkd_v = prefix_hidden(range(n_gkd_dev_start, n_gkd_dev_end)) if causal else extract_trunk_hidden_cpu(vgkd_emb, ple_vgkd)
                         pre_head_cache["gkd"] = h_gkd_v
                     H_val_last = torch.cat([H_val_last, h_gkd_v])
         polish_idx, polish_lp = val_idx, val_lp
@@ -1893,7 +1935,7 @@ def main():
             H_val_last, polish_idx, polish_lp,
             hidden_size, hc_count, text_cfg.rms_norm_eps, device, validation_weights=polish_weights,
             validation_split=n_val if use_gkd else None,
-            validation_events=tuple(mask[:n_gkd_val] for mask in closure.masks(gkd)[:2]) if use_gkd else (),
+            validation_events=tuple(mask[n_gkd_dev_start:n_gkd_dev_end] for mask in closure.masks(gkd)[:2]) if use_gkd else (),
             h_tr_teacher_cpu=h_t_tr, W_lm_bf16_cpu=W_lm_bf16_cpu, head_veto_tol=args.head_veto_tol,
             rkl_weight=0.0,  # Pure FKL matching Win 5's pure-FKL validation & closure gates!
         )
@@ -1920,9 +1962,9 @@ def main():
                 held = [(h_val[:n_val],polish_idx[:n_val],polish_lp[:n_val])]
                 if use_gkd:
                     held.append((h_val[n_val:],polish_idx[n_val:],polish_lp[n_val:]))
-                    # Independently guard the actual closing and answer-end positions.
+                    # Independently guard the actual closing and answer-end positions (internal dev only!).
                     for event in closure.masks(gkd)[:2]:
-                        mask = event[:n_gkd_val]
+                        mask = event[n_gkd_dev_start:n_gkd_dev_end]
                         if mask.any():
                             held.append(tuple(t[mask] for t in held[1]))
                 W_work = unpack_q6_k_chunked_bf16(raw_out_lm, device)

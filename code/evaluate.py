@@ -252,7 +252,11 @@ def evaluate_ggufs_bf16ple(
     ch_idx, ch_lp, ch_h = chat["topk_idx"][:n_chat_val].long(), chat_lp_all[:n_chat_val, :, :65].contiguous(), chat["h_pre_lm"][:n_chat_val]
     chat_turns = prefix.inputs(chat, range(n_chat_val))
     if lc is not None:
-        lc_ids, lc_idx, lc_lp, lc_h = lc["input_ids"].long(), lc["topk_idx"].long(), lc["topk_logp"].float(), lc["h_pre_lm"]
+        n_lc_val = int(lc.get("n_val", min(8, len(lc["input_ids"]) // 2)))
+        lc_ids = lc["input_ids"][:n_lc_val].long()
+        lc_idx = lc["topk_idx"][:n_lc_val].long()
+        lc_lp = lc["topk_logp"][:n_lc_val].float()
+        lc_h = lc["h_pre_lm"][:n_lc_val]
     del fw, wt, mc, lc
 
     all_512 = torch.cat([fw_ids, wt_ids, m_ids, c_ids], dim=0)

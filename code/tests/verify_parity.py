@@ -275,6 +275,42 @@ def test_shared_and_model_imports() -> None:
     print("[PASS] 8. All 12 mandatory V11+ standard levers & Direct-to-HF factory verified")
 
 
+def test_zero_eval_leak_in_stage2() -> None:
+    """Anti-benchmaxxing guard: guarantee ZERO reported eval/WikiText-2 data enters Stage 1/2 training or gating."""
+    checked = 0
+    for p in sorted((REPO_ROOT / "models").rglob("*.py")):
+        src = p.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src, filename=str(p))
+        lines = src.splitlines()
+        for n in ast.walk(tree):
+            if isinstance(n, ast.FunctionDef) and ("stage1" in n.name.lower() or "stage2" in n.name.lower()):
+                rel = str(p.relative_to(REPO_ROOT))
+                str_lits = [
+                    sub.value for sub in ast.walk(n)
+                    if isinstance(sub, ast.Constant) and isinstance(sub.value, str)
+                ]
+                for s in str_lits:
+                    assert "_f07_val.pt" not in s, f"LEAK: {rel}:{n.name} loads reported *_f07_val.pt cache ({s!r})!"
+                    assert s != "wikitext2", f"LEAK: {rel}:{n.name} references blind 'wikitext2' inside {n.name}!"
+                checked += 1
+    assert checked >= 5, f"Expected >=5 Stage 1/2 functions checked across models/, got {checked}"
+
+    # Verify Qwen4 strict 3-way split (longctx train/val split + internal dev separate from reported eval)
+    q4_s2 = (CODE_ROOT / "fiskq" / "engine" / "tune_kl_recovery_qwen4_v8_sm120.py").read_text(encoding="utf-8")
+    assert 'lc["input_ids"][n_lc_val:]' in q4_s2, "LEAK: Qwen4 Stage 2 must exclude longctx val rows [:n_lc_val]!"
+    assert "fw_dev_s, fw_dev_e = n_eval_fw, n_eval_fw * 2" in q4_s2, "LEAK: Qwen4 Stage 2 must not select on reported fineweb_val 0:16!"
+    assert "start_row=n_gkd_dev_end" in q4_s2, "LEAK: Qwen4 Stage 2 must not select on reported chat_val 0:n_gkd_val!"
+
+    q4_eval = (CODE_ROOT / "evaluate.py").read_text(encoding="utf-8")
+    assert 'lc["input_ids"][:n_lc_val]' in q4_eval, "LEAK: evaluate.py must score strictly held-out longctx [:n_lc_val]!"
+
+    q4_td = (CODE_ROOT / "fiskq" / "teacher_data.py").read_text(encoding="utf-8")
+    assert "lc_ids[:n_lc_val].reshape(-1, 512)" in q4_td, "LEAK: teacher_data.py must hash-guard held-out longctx val rows!"
+    assert "lc_tr_docs = lc_ids[n_lc_val:]" in q4_td, "LEAK: teacher_data.py must build Stage 1 calib from longctx train rows only!"
+
+    print(f"[PASS] 9. Zero eval/WikiText-2 leak across ALL {checked} model Stage 1/2 functions + Qwen4 (strict 3-way split verified)")
+
+
 def main() -> None:
     test_zero_leaks()
     test_ast_compile_all()
@@ -284,7 +320,8 @@ def main() -> None:
     test_gguf_sanitizer()
     test_cli_help()
     test_shared_and_model_imports()
-    print("\nALL 8/8 FISKQ REPOSITORY VERIFICATION CHECKS PASSED!")
+    test_zero_eval_leak_in_stage2()
+    print("\nALL 9/9 FISKQ REPOSITORY VERIFICATION CHECKS PASSED!")
 
 
 if __name__ == "__main__":

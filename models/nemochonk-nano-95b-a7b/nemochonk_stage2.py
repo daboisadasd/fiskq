@@ -266,12 +266,20 @@ def run_nemochonk_stage2(
     gg.format_engine = eng
 
     # Load leak-free F07 FP32 train cache (FineWeb + Code/Math + Causal Chat + optional V11+ tail16!)
+    # Strict 3-way integrity split: carve internal dev_gate from train cache (reported val/WikiText-2 NEVER touched!)
     tc = torch.load(cache_dir / "teacher_nemochonk_f07_train.pt", map_location="cpu", weights_only=False)
-    ord_ids = torch.cat([tc["fineweb"]["ids"], tc["code_math"]["ids"]], dim=0)        # [80, 512]
-    ord_ti = torch.cat([tc["fineweb"]["top_idx"], tc["code_math"]["top_idx"]], dim=0)
-    ord_tlp = torch.cat([tc["fineweb"]["top_lp"], tc["code_math"]["top_lp"]], dim=0)
+    n_fw_tot, n_cm_tot = int(tc["fineweb"]["ids"].shape[0]), int(tc["code_math"]["ids"].shape[0])
+    fw_cut = n_fw_tot - min(8, max(2, n_fw_tot // 6))
+    cm_cut = n_cm_tot - min(8, max(2, n_cm_tot // 4))
+    dev_gate = {
+        "fineweb": {k: tc["fineweb"][k][fw_cut:] for k in ("ids", "top_idx", "top_lp")},
+        "code_math": {k: tc["code_math"][k][cm_cut:] for k in ("ids", "top_idx", "top_lp")},
+    }
+    ord_ids = torch.cat([tc["fineweb"]["ids"][:fw_cut], tc["code_math"]["ids"][:cm_cut]], dim=0)
+    ord_ti = torch.cat([tc["fineweb"]["top_idx"][:fw_cut], tc["code_math"]["top_idx"][:cm_cut]], dim=0)
+    ord_tlp = torch.cat([tc["fineweb"]["top_lp"][:fw_cut], tc["code_math"]["top_lp"][:cm_cut]], dim=0)
     has_t16 = ("tail16" in tc["fineweb"]) and ("tail16" in tc["code_math"])
-    ord_t16 = torch.cat([tc["fineweb"]["tail16"], tc["code_math"]["tail16"]], dim=0) if has_t16 else None
+    ord_t16 = torch.cat([tc["fineweb"]["tail16"][:fw_cut], tc["code_math"]["tail16"][:cm_cut]], dim=0) if has_t16 else None
 
     chat_ids = tc["chat"]["ids"]       # [48, 1536]
     chat_mask = tc["chat"]["mask"]     # [48, 1536] bool
@@ -612,26 +620,26 @@ def run_nemochonk_stage2(
                         gpu_raw_cache[tname] = folded_e.reshape(-1).to(dev)
                     bm[s_key].fill_(1.0)
 
-    # V11+ Upgrade 4 & 5: Val-Gated 2-Fold Consensus Sub-Block (sc,m) + Discrete Code Flips!
+    # V11+ Upgrade 4 & 5: Dev-Gated 2-Fold Consensus Sub-Block (sc,m) + Discrete Code Flips!
+    # Strictly gated on internal disjoint dev_gate (NEVER loads reported val/WikiText-2 cache!).
     supported_cf = {"Q3_K", "Q4_K", "Q5_K", "Q6_K"}
     if code_flips and gpu_raw_cache:
         t_cf = time.time()
-        val_d = torch.load(cache_dir / "teacher_nemochonk_f07_val.pt", map_location="cpu", weights_only=False)
 
         @torch.no_grad()
-        def _quick_val_kl_nc() -> float:
+        def _quick_dev_kl_nc() -> float:
             tot_kl, n_dom = 0.0, 0
             lm_w_v = unpack_gguf_chunked(gg, eng, "output.weight", dev, gpu_raw_cache)
             if lm_s is not None:
                 lm_w_v = (lm_w_v.view(lm_e.shape_pt[0], -1, lm_qk) * lm_s.clamp(0.5, 2.0).to(torch.bfloat16).unsqueeze(-1)).view(*lm_e.shape_pt)
-            for dom in ("fineweb", "wikitext2", "code_math"):
-                ids_v = val_d[dom]["ids"][:8]
+            for dom in ("fineweb", "code_math"):
+                ids_v = dev_gate[dom]["ids"]
                 st = emb_cpu[ids_v].to(dev, dtype=torch.bfloat16).unsqueeze(-2).expand(-1, -1, gg.n_stream, -1).contiguous()
                 for il in range(gg.n_trunk):
                     st = block_fns[il](st)
                 h = wide_read(st, hc_head_p, out_norm_p, gg.rms_eps).reshape(-1, gg.n_embd)
-                ti_v = val_d[dom]["top_idx"][:8].reshape(-1, 64).to(dev, dtype=torch.long)
-                tlp_v = val_d[dom]["top_lp"][:8].reshape(-1, 64).to(dev, dtype=torch.float32)
+                ti_v = dev_gate[dom]["top_idx"].reshape(-1, 64).to(dev, dtype=torch.long)
+                tlp_v = dev_gate[dom]["top_lp"].reshape(-1, 64).to(dev, dtype=torch.float32)
                 d_kl = 0.0
                 for c0 in range(0, h.shape[0], 256):
                     c1 = min(c0 + 256, h.shape[0])
@@ -639,7 +647,7 @@ def run_nemochonk_stage2(
                 tot_kl += d_kl; n_dom += 1
             return tot_kl / max(1, n_dom)
 
-        val_before = _quick_val_kl_nc()
+        val_before = _quick_dev_kl_nc()
         if flip_min_kl > 0.0 and val_before < flip_min_kl:
             print(
                 f"  [NemoChonk S2 Flips] val_KL={val_before:.5f} < {flip_min_kl:.3f} "
@@ -733,7 +741,7 @@ def run_nemochonk_stage2(
                             tot_flips += nf_tot
                 del g_folds
 
-            val_after = _quick_val_kl_nc()
+            val_after = _quick_dev_kl_nc()
             if val_after < val_before:
                 print(f"  [NemoChonk S2 Flips] ACCEPTED {tot_flips:,} subblock+code updates | val_KL {val_before:.5f} -> {val_after:.5f} ({time.time()-t_cf:.1f}s)", flush=True)
                 val_before = val_after
@@ -835,7 +843,7 @@ def run_nemochonk_stage2(
                             del r_c, ga_c, gb_c, wc_c
                         if nf_e > 0:
                             gpu_raw_cache[tn_e] = r_new_cpu.reshape(-1).to(dev)
-                            v_try = _quick_val_kl_nc()
+                            v_try = _quick_dev_kl_nc()
                             if v_try < val_before:
                                 folded_exps[tn_e] = r_new_cpu
                                 val_before = v_try

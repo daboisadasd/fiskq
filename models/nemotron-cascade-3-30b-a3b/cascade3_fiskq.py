@@ -1186,11 +1186,19 @@ def run_stage2(
     dev = torch.device("cuda")
     gg = Cascade3GGUF(s1_gguf)
     tr = torch.load(cache_dir / "teacher_cascade3_f07_train.pt", map_location="cpu", weights_only=False)
-    all_ids = torch.cat([tr["fineweb"]["ids"], tr["code_math"]["ids"]], dim=0)        # [80, 512]
-    all_ti = torch.cat([tr["fineweb"]["top_idx"], tr["code_math"]["top_idx"]], dim=0)
-    all_tlp = torch.cat([tr["fineweb"]["top_lp"], tr["code_math"]["top_lp"]], dim=0)
+    # Strict 3-way integrity split: carve internal dev_gate from train cache (reported val/WikiText-2 NEVER touched!)
+    n_fw_tot, n_cm_tot = int(tr["fineweb"]["ids"].shape[0]), int(tr["code_math"]["ids"].shape[0])
+    fw_cut = n_fw_tot - min(8, max(2, n_fw_tot // 6))
+    cm_cut = n_cm_tot - min(8, max(2, n_cm_tot // 4))
+    dev_gate = {
+        "fineweb": {k: tr["fineweb"][k][fw_cut:] for k in ("ids", "top_idx", "top_lp")},
+        "code_math": {k: tr["code_math"][k][cm_cut:] for k in ("ids", "top_idx", "top_lp")},
+    }
+    all_ids = torch.cat([tr["fineweb"]["ids"][:fw_cut], tr["code_math"]["ids"][:cm_cut]], dim=0)
+    all_ti = torch.cat([tr["fineweb"]["top_idx"][:fw_cut], tr["code_math"]["top_idx"][:cm_cut]], dim=0)
+    all_tlp = torch.cat([tr["fineweb"]["top_lp"][:fw_cut], tr["code_math"]["top_lp"][:cm_cut]], dim=0)
     has_t16 = ("tail16" in tr["fineweb"]) and ("tail16" in tr["code_math"])
-    all_t16 = torch.cat([tr["fineweb"]["tail16"], tr["code_math"]["tail16"]], dim=0) if has_t16 else None
+    all_t16 = torch.cat([tr["fineweb"]["tail16"][:fw_cut], tr["code_math"]["tail16"][:cm_cut]], dim=0) if has_t16 else None
     chat_tr = tr.get("chat")
     lc_tr = tr.get("longctx")
     del tr
@@ -1420,10 +1428,10 @@ def run_stage2(
                 sb = lm["s_dn_row"].detach().clamp(0.5, 2.0).cpu().unsqueeze(-1).expand(n_exp, r_d, c_d // QK32)
                 gpu_raw[tn] = fold_scales_qk32(gpu_raw[tn].cpu(), lm["down_fmt"], sb).to(dev)
 
-    # V11+ Upgrade 4: Val-gated 2-Fold Consensus Discrete Integer Code Flips (q -> q +- 1) on QK=32!
+    # V11+ Upgrade 4: Dev-gated 2-Fold Consensus Discrete Integer Code Flips (q -> q +- 1) on QK=32!
+    # Strictly gated on internal disjoint dev_gate (NEVER loads reported val/WikiText-2 cache!).
     if code_flips:
         t_cf = time.time()
-        val_d = torch.load(cache_dir / "teacher_cascade3_f07_val.pt", map_location="cpu", weights_only=False)
         flip_targets = []
         for il in range(gg.n_layers):
             pfx = f"blk.{il}."
@@ -1436,12 +1444,12 @@ def run_stage2(
                     flip_targets.append((tn, id_to_fmt[gg.tensors[tn].qtype], gg.tensors[tn].shape_pt))
 
         @torch.no_grad()
-        def _quick_val_kl_gpu() -> float:
+        def _quick_dev_kl_gpu() -> float:
             tot_kl, n_dom = 0.0, 0
             out_w_v = unpack_qk32(lm_fmt, gpu_raw["output.weight"], lm_e.shape_pt, torch.bfloat16) if lm_fmt else gpu_f32["output.weight"].to(torch.bfloat16)
             on_v = gpu_f32["output_norm.weight"]
-            for dom in ("fineweb", "wikitext2", "code_math"):
-                x = emb_cpu[val_d[dom]["ids"]].to(dev, dtype=torch.bfloat16)
+            for dom in ("fineweb", "code_math"):
+                x = emb_cpu[dev_gate[dom]["ids"]].to(dev, dtype=torch.bfloat16)
                 for il in range(gg.n_layers):
                     pfx = f"blk.{il}."; lt = gg.layer_types[il]
                     w = {tn[len(pfx):]: (unpack_qk32(id_to_fmt[e.qtype], gpu_raw[tn], e.shape_pt, torch.bfloat16) if tn in gpu_raw else gpu_f32[tn])
@@ -1449,8 +1457,8 @@ def run_stage2(
                     xn = rms_norm(x, w["attn_norm.weight"], gg.rms_eps)
                     x = x + (run_mamba2_block(xn, w, gg) if lt == "M" else (run_attn_block(xn, w, gg, il) if lt == "*" else run_moe_block(xn, w, gg)))
                 h = rms_norm(x, on_v, gg.rms_eps).reshape(-1, gg.d_model)
-                ti_v = val_d[dom]["top_idx"].reshape(-1, 64).to(dev, dtype=torch.long)
-                tlp_v = val_d[dom]["top_lp"].reshape(-1, 64).to(dev, dtype=torch.float32)
+                ti_v = dev_gate[dom]["top_idx"].reshape(-1, 64).to(dev, dtype=torch.long)
+                tlp_v = dev_gate[dom]["top_lp"].reshape(-1, 64).to(dev, dtype=torch.float32)
                 d_kl = 0.0
                 for c0 in range(0, h.shape[0], 512):
                     c1 = min(c0 + 512, h.shape[0])
@@ -1458,7 +1466,7 @@ def run_stage2(
                 tot_kl += d_kl; n_dom += 1
             return tot_kl / max(1, n_dom)
 
-        val_before = _quick_val_kl_gpu()
+        val_before = _quick_dev_kl_gpu()
         # Accumulate 2-fold consensus weight gradients (Fold A = first 16 seqs, Fold B = next 16 seqs)
         w_params: dict[str, nn.Parameter] = {}
         for tn, fmt, sh in flip_targets:
@@ -1520,7 +1528,7 @@ def run_stage2(
             if nf > 0:
                 gpu_raw[tn] = r_out.reshape_as(gpu_raw[tn])
                 tot_flips += nf
-        val_after = _quick_val_kl_gpu()
+        val_after = _quick_dev_kl_gpu()
         if val_after < val_before:
             print(f"  [Cascade3 S2 Flips] ACCEPTED {tot_flips:,} discrete flips | val_KL {val_before:.5f} -> {val_after:.5f} ({time.time()-t_cf:.1f}s)", flush=True)
             val_before = val_after
@@ -1594,7 +1602,7 @@ def run_stage2(
                     r_out, nf_e = v11.proximal_code_flips_any(fmt_e, r_in, g_ef[0].view(n_e * r_e, c_e), g_ef[1].view(n_e * r_e, c_e), max_flips_per_block=1, mu_scale=3.5, min_rel_gain=2e-2, max_frac=0.0002)
                     if nf_e > 0:
                         gpu_raw[tn_e] = r_out.reshape_as(gpu_raw[tn_e])
-                        v_try = _quick_val_kl_gpu()
+                        v_try = _quick_dev_kl_gpu()
                         if v_try < val_before:
                             val_before = v_try
                             tot_ef += nf_e

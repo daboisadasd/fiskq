@@ -69,10 +69,10 @@ class Champions:
                           weights_only=True, map_location="cpu", mmap=True)
 
 
-def polish_rows(cache, count):
+def polish_rows(cache, count, start_row=None):
     """Relative to the training split. Prefer different prompts and balance events."""
     import qwen4_v85_closure as closure
-    val = closure.split(cache)
+    val = closure.split(cache) if start_row is None else int(start_row)
     close, end = [m[val:].any(1).tolist() for m in closure.masks(cache)[:2]]
     sources = cache.get("source_ids", torch.arange(len(cache["input_ids"])))[val:].tolist()
     chosen, seen = [], set()

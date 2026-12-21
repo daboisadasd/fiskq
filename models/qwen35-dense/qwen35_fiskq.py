@@ -1820,23 +1820,39 @@ def run_stage2_tier(
         print(f"[Qwen3.5 S2 Multi-GPU] Pipeline layer split: {dist_str} (+ LM head on cuda:{head_dev.index})", flush=True)
 
     tc = torch.load(cache_dir / "teacher_qwen35_f07_train.pt", map_location="cpu", weights_only=False)
-    tr_ids = torch.cat([tc["fineweb"]["ids"], tc["code_math"]["ids"]], dim=0)
-    tr_ti = torch.cat([tc["fineweb"]["top_idx"], tc["code_math"]["top_idx"]], dim=0)
-    tr_tlp = torch.cat([tc["fineweb"]["top_lp"], tc["code_math"]["top_lp"]], dim=0)
+    # Strict 3-way integrity split: carve internal dev_gate rows from train cache so reported
+    # teacher_qwen35_f07_val.pt (incl. blind WikiText-2) is NEVER loaded or touched during Stage 2!
+    n_fw_tot, n_cm_tot = int(tc["fineweb"]["ids"].shape[0]), int(tc["code_math"]["ids"].shape[0])
+    n_dev_fw = min(8, max(2, n_fw_tot // 6))
+    n_dev_cm = min(8, max(2, n_cm_tot // 6))
+    fw_cut, cm_cut = n_fw_tot - n_dev_fw, n_cm_tot - n_dev_cm
+    dev_gate: dict[str, dict[str, torch.Tensor]] = {
+        "fineweb": {k: tc["fineweb"][k][fw_cut:] for k in ("ids", "top_idx", "top_lp")},
+        "code_math": {k: tc["code_math"][k][cm_cut:] for k in ("ids", "top_idx", "top_lp")},
+    }
+    tr_ids = torch.cat([tc["fineweb"]["ids"][:fw_cut], tc["code_math"]["ids"][:cm_cut]], dim=0)
+    tr_ti = torch.cat([tc["fineweb"]["top_idx"][:fw_cut], tc["code_math"]["top_idx"][:cm_cut]], dim=0)
+    tr_tlp = torch.cat([tc["fineweb"]["top_lp"][:fw_cut], tc["code_math"]["top_lp"][:cm_cut]], dim=0)
     has_t16 = ("tail16" in tc["fineweb"]) and ("tail16" in tc["code_math"])
-    tr_t16 = torch.cat([tc["fineweb"]["tail16"], tc["code_math"]["tail16"]], dim=0) if has_t16 else None
+    tr_t16 = torch.cat([tc["fineweb"]["tail16"][:fw_cut], tc["code_math"]["tail16"][:cm_cut]], dim=0) if has_t16 else None
     tap_layers: list[int] = list(tc.get("tap_layers", []))
     tr_hid_taps: dict[int, torch.Tensor] | None = None
     if hid_w_eff > 0.0 and tap_layers and ("hid_taps" in tc["fineweb"]) and ("hid_taps" in tc["code_math"]):
         tr_hid_taps = {
-            il: torch.cat([tc["fineweb"]["hid_taps"][il], tc["code_math"]["hid_taps"][il]], dim=0)
+            il: torch.cat([tc["fineweb"]["hid_taps"][il][:fw_cut], tc["code_math"]["hid_taps"][il][:cm_cut]], dim=0)
             for il in tap_layers
             if il in tc["fineweb"]["hid_taps"] and il in tc["code_math"]["hid_taps"]
         }
         if not tr_hid_taps:
             tr_hid_taps = None
     chat_tr = tc.get("chat")
-    lc_tr = tc.get("longctx")
+    lc_raw = tc.get("longctx")
+    if lc_raw is not None and int(lc_raw["ids"].shape[0]) >= 4:
+        lc_cut = int(lc_raw["ids"].shape[0]) - 2
+        dev_gate["longctx"] = {k: lc_raw[k][lc_cut:] for k in ("ids", "top_idx", "top_lp")}
+        lc_tr = {k: (v[:lc_cut] if torch.is_tensor(v) else v) for k, v in lc_raw.items()}
+    else:
+        lc_tr = lc_raw
     del tc
 
     nv_gran = 16 if min_gb >= 24.0 else 64
@@ -2197,21 +2213,21 @@ def run_stage2_tier(
                         wrap.s_d = None
                         wrap.s_dm = None
 
-    # Val-Gated 2-Fold Consensus Sub-Block (sc, m) Refinement + Discrete Integer Code Flips (trunk + lm_head)!
+    # Dev-Gated 2-Fold Consensus Sub-Block (sc, m) Refinement + Discrete Integer Code Flips (trunk + lm_head)!
+    # Strictly gated on internal disjoint dev_gate (NEVER loads reported val/WikiText-2 cache!).
     if code_flips:
         t_cf = time.time()
-        val_d = torch.load(cache_dir / "teacher_qwen35_f07_val.pt", map_location="cpu", weights_only=False)
         supported_cf = {"Q3_K", "Q4_K", "Q5_K", "Q6_K", "NVFP4"}
         flip_wraps = [wrap for ld in layers_meta for wrap in ld["quant"].values() if wrap.fmt in supported_cf]
 
         @torch.no_grad()
-        def _quick_val_kl() -> float:
+        def _quick_dev_kl() -> float:
             tot_kl, n_dom = 0.0, 0
             lm_w_v = lm_wrap.materialize(head_dev)
-            for dom in ("fineweb", "wikitext2", "code_math", "longctx"):
-                if dom not in val_d:
+            for dom in ("fineweb", "code_math", "longctx"):
+                if dom not in dev_gate:
                     continue
-                ids_v = val_d[dom]["ids"][:2] if dom == "longctx" else val_d[dom]["ids"]
+                ids_v = dev_gate[dom]["ids"]
                 bs_v = 1 if dom == "longctx" else 4
                 d_kl = 0.0
                 for s0 in range(0, ids_v.shape[0], bs_v):
@@ -2222,8 +2238,8 @@ def run_stage2_tier(
                         x = layer_fns[il](x)
                     x = mgpu.move_tensor(x, head_dev)
                     h = rms_norm(x, out_norm_p, gg.rms_eps).reshape(-1, gg.n_embd)
-                    ti_v = val_d[dom]["top_idx"][s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.long)
-                    tlp_v = val_d[dom]["top_lp"][s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.float32)
+                    ti_v = dev_gate[dom]["top_idx"][s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.long)
+                    tlp_v = dev_gate[dom]["top_lp"][s0:s1].reshape(-1, 64).to(head_dev, dtype=torch.float32)
                     for c0 in range(0, h.shape[0], 256):
                         c1 = min(c0 + 256, h.shape[0])
                         logits = F.linear(h[c0:c1], lm_w_v).float()
@@ -2233,7 +2249,7 @@ def run_stage2_tier(
             return tot_kl / max(1, n_dom)
 
         if flip_wraps or (gg.has_output and lm_wrap.fmt in supported_cf):
-            val_before = _quick_val_kl()
+            val_before = _quick_dev_kl()
             if flip_min_kl > 0.0 and val_before < flip_min_kl:
                 print(
                     f"  [Qwen3.5 S2 Flips] val_KL={val_before:.5f} < {flip_min_kl:.3f} "
@@ -2371,7 +2387,7 @@ def run_stage2_tier(
                             tot_flips += nf_lm
                     del g_lm_folds
 
-                val_after = _quick_val_kl()
+                val_after = _quick_dev_kl()
                 if val_after < val_before:
                     print(f"  [Qwen3.5 S2 Flips] ACCEPTED {tot_flips:,} discrete updates | val_KL {val_before:.5f} -> {val_after:.5f} ({time.time()-t_cf:.1f}s)", flush=True)
                 else:

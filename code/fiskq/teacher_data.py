@@ -617,8 +617,10 @@ def capture_f07_teacher_caches(
         "h_pre_lm": h_512[n_fw + n_mc :].contiguous(),
     }, paths["wikitext"])
 
+    n_lc_val = min(8, len(lc_ids) // 2)
     lc_out = {
         **meta_common,
+        "n_val": n_lc_val,
         "input_ids": lc_ids.to(torch.int32),
         "topk_idx": ti_lc.contiguous(),
         "topk_logp": tl_lc.contiguous(),
@@ -680,16 +682,17 @@ def build_f03_stage1_calib_640x512(
     tag: str,
 ) -> Path:
     """Builds exact F03 (640, 512) Stage 1 calibration tensor with 0% val overlap & 0 cross-doc joins:
-      - 448 FineWeb train (rows 16:464)
+      - 448 FineWeb train (rows 16:464; reported eval is 0:16)
       -  64 Math train (rows 16:64 + 16 extra single-doc)
       -  64 Code train (rows 80:128 + 16 extra single-doc)
-      -  32 LongCtx (first two 512-tok blocks from each of 16 long docs)
+      -  32 LongCtx train ONLY (four 512-tok blocks from each of 8 train long docs `8:16`; held-out eval `0:8` excluded!)
       -  32 Causal Chat train (strictly source_ids >= val_sources)
     """
     import qwen4_v85_closure as closure
 
+    n_lc_val = min(8, len(lc_ids) // 2)
     val_hashes: set[str] = set()
-    for t_val in (fw_ids[:16], wt_ids, mc_ids[:16], mc_ids[64:80]):
+    for t_val in (fw_ids[:16], wt_ids, mc_ids[:16], mc_ids[64:80], lc_ids[:n_lc_val].reshape(-1, 512)):
         for r in t_val:
             val_hashes.add(_row_sha256(r))
     val_rows = int(chat_cache["val_rows"])
@@ -700,7 +703,8 @@ def build_f03_stage1_calib_640x512(
     fw_s1 = fw_ids[16:464].to(torch.int32)
     math_s1 = torch.cat([mc_ids[16:64], extra_math[:16]], dim=0).to(torch.int32)
     code_s1 = torch.cat([mc_ids[80:128], extra_code[:16]], dim=0).to(torch.int32)
-    lc_s1 = torch.cat([lc_ids[:16, :512], lc_ids[:16, 512:1024]], dim=0).to(torch.int32)
+    lc_tr_docs = lc_ids[n_lc_val:]
+    lc_s1 = lc_tr_docs[:, :2048].reshape(-1, 512)[:32].to(torch.int32)
 
     # 32 train-only Chat rows (distinct/non-val sources, prioritizing closing windows)
     chat_tr_rows = []
