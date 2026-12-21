@@ -1299,6 +1299,7 @@ def main():
             layer.to(device).eval()
             if args.fp32_router:
                 v86.install_fp32_router(layer)
+            v86.install_grouped_moe(layer)
             protected = closing_profile(layer,profile,args.batch_seqs)
             if protected:
                 print(f"[Closing profile] Layer {idx}: +1 CD sweep for {len(protected)} experts",flush=True)

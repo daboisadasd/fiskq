@@ -937,11 +937,17 @@ def profile_sensitivity_bf16ple(
         if chat_batch is not None else None
         for _ in range(n_layers)
     ]
-    with torch.no_grad():
+    from concurrent.futures import ThreadPoolExecutor
+    with torch.no_grad(), ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(q4b.load_qwen4_layer_cpu, text_cfg, loader, 0, ple_mod if 0 == ple_lidx else None)
         for idx in range(n_layers):
             X_ckpts[idx] = X_cur.clone()
-            layer = q4b.load_qwen4_layer_cpu(text_cfg, loader, idx, ple_mod if idx == ple_lidx else None).to(device).eval()
+            layer = fut.result()
+            if idx + 1 < n_layers:
+                fut = pool.submit(q4b.load_qwen4_layer_cpu, text_cfg, loader, idx + 1, ple_mod if (idx + 1) == ple_lidx else None)
+            layer = layer.to(device).eval()
             v86.install_fp32_router(layer)
+            v86.install_grouped_moe(layer)
             for s0 in range(0, n_ord, bs_fwd):
                 s1 = min(n_ord, s0 + bs_fwd)
                 cur = s1 - s0
@@ -1035,12 +1041,22 @@ def profile_sensitivity_bf16ple(
     table = {}
     fisher_summary = {}
 
+    pool_bwd = ThreadPoolExecutor(max_workers=1)
+    fut_bwd = pool_bwd.submit(
+        q4b.load_qwen4_layer_cpu, text_cfg, loader, n_layers - 1, ple_mod if (n_layers - 1) == ple_lidx else None
+    )
     for idx in range(n_layers - 1, -1, -1):
         tl0 = time.perf_counter()
         lt = text_cfg.layer_types[idx]
         is_lin = (lt == "linear_attention")
-        layer = q4b.load_qwen4_layer_cpu(text_cfg, loader, idx, ple_mod if idx == ple_lidx else None).to(device).eval()
+        layer = fut_bwd.result()
+        if idx - 1 >= 0:
+            fut_bwd = pool_bwd.submit(
+                q4b.load_qwen4_layer_cpu, text_cfg, loader, idx - 1, ple_mod if (idx - 1) == ple_lidx else None
+            )
+        layer = layer.to(device).eval()
         v86.install_fp32_router(layer)
+        v86.install_grouped_moe(layer)
         for p in layer.parameters():
             p.requires_grad_(False)
         mods = dict(layer.named_modules())
@@ -1089,10 +1105,16 @@ def profile_sensitivity_bf16ple(
             moe_cache["rw"] = inp[2].detach()
         def _moe_bwd_hook(mod, gin, gout):
             # Exact per-expert output Fisher for down, gate, up using exact SwiGLU Jacobian!
-            # Caches routing & SwiGLU forward partials across the K Fisher probes (retain_graph=True -> 4x faster!).
+            # Uses hardware-fused CUTLASS torch._grouped_mm across all 256 experts in 1 launch (zero Python loop!).
             gy_all = gout[0].detach().float() * cur_scale[0]  # (T, D)
             gu_all = layer.mlp.experts.gate_up_proj
             dn_all = layer.mlp.experts.down_proj
+            use_gmm = (
+                hasattr(torch, "_grouped_mm")
+                and gy_all.is_cuda
+                and gu_all.dtype == torch.bfloat16
+                and dn_all.dtype == torch.bfloat16
+            )
             if "exp_parts" not in moe_cache:
                 xm = moe_cache["x"].reshape(-1, hidden_size)
                 ridx = moe_cache["ridx"]
@@ -1102,34 +1124,61 @@ def profile_sensitivity_bf16ple(
                 flat_w = rw.reshape(-1).float()
                 order = torch.argsort(flat_e)
                 se, st, sw = flat_e[order], flat_t[order], flat_w[order]
-                cnts = torch.bincount(se, minlength=n_exp).tolist()
-                exp_parts = []
-                off_e = 0
-                for ei, c in enumerate(cnts):
-                    if c == 0:
-                        continue
-                    t_e = st[off_e:off_e + c]
-                    w_e = sw[off_e:off_e + c]
-                    w2 = w_e.square()
-                    x_e = xm[t_e]
-                    g_e, u_e = F.linear(x_e, gu_all[ei]).chunk(2, dim=-1)
+                if use_gmm:
+                    hist = torch.bincount(se, minlength=n_exp)
+                    offs = hist.cumsum(0, dtype=torch.int32)
+                    x_perm = xm.index_select(0, st).to(torch.bfloat16)
+                    w2 = sw.square()
+                    gu_out = torch._grouped_mm(x_perm, gu_all.transpose(-1, -2), offs=offs)
+                    g_e, u_e = gu_out.chunk(2, dim=-1)
                     silu_g = F.silu(g_e)
                     act_e = silu_g * u_e
-                    exp_h_in[ei].add_((x_e.float().square() * w2[:, None]).sum(dim=0))
-                    exp_h_dn[ei].add_((act_e.float().square() * w2[:, None]).sum(dim=0))
-                    exp_mass[ei].add_(w2.sum())
-                    exp_cnt[ei].add_(float(c))
+                    se_long = se.long()
+                    exp_h_in.index_add_(0, se_long, x_perm.float().square() * w2[:, None])
+                    exp_h_dn.index_add_(0, se_long, act_e.float().square() * w2[:, None])
+                    exp_mass.index_add_(0, se_long, w2)
+                    exp_cnt.index_add_(0, se_long, torch.ones_like(w2))
                     sig_g = torch.sigmoid(g_e.float())
                     u_dsilu = (u_e.float() * sig_g * (1.0 + g_e.float() * (1.0 - sig_g))).to(torch.bfloat16)
-                    exp_parts.append((ei, t_e, w_e, silu_g, u_dsilu))
-                    off_e += c
-                moe_cache["exp_parts"] = exp_parts
-            for ei, t_e, w_e, silu_g, u_dsilu in moe_cache["exp_parts"]:
-                gy_e = gy_all[t_e] * w_e[:, None]
-                exp_f_dn[ei].add_(gy_e.square().sum(dim=0))
-                ga_e = torch.mm(gy_e.to(torch.bfloat16), dn_all[ei]).float()
-                exp_f_up[ei].add_((ga_e * silu_g.float()).square().sum(dim=0))
-                exp_f_gt[ei].add_((ga_e * u_dsilu.float()).square().sum(dim=0))
+                    moe_cache["exp_parts"] = ("gmm", se_long, st, sw, offs, silu_g, u_dsilu)
+                else:
+                    cnts = torch.bincount(se, minlength=n_exp).tolist()
+                    exp_parts = []
+                    off_e = 0
+                    for ei, c in enumerate(cnts):
+                        if c == 0:
+                            continue
+                        t_e = st[off_e:off_e + c]
+                        w_e = sw[off_e:off_e + c]
+                        w2 = w_e.square()
+                        x_e = xm[t_e]
+                        g_e, u_e = F.linear(x_e, gu_all[ei]).chunk(2, dim=-1)
+                        silu_g = F.silu(g_e)
+                        act_e = silu_g * u_e
+                        exp_h_in[ei].add_((x_e.float().square() * w2[:, None]).sum(dim=0))
+                        exp_h_dn[ei].add_((act_e.float().square() * w2[:, None]).sum(dim=0))
+                        exp_mass[ei].add_(w2.sum())
+                        exp_cnt[ei].add_(float(c))
+                        sig_g = torch.sigmoid(g_e.float())
+                        u_dsilu = (u_e.float() * sig_g * (1.0 + g_e.float() * (1.0 - sig_g))).to(torch.bfloat16)
+                        exp_parts.append((ei, t_e, w_e, silu_g, u_dsilu))
+                        off_e += c
+                    moe_cache["exp_parts"] = ("loop", exp_parts)
+            ep = moe_cache["exp_parts"]
+            if ep[0] == "gmm":
+                _, se_long, st, sw, offs, silu_g, u_dsilu = ep
+                gy_e = gy_all.index_select(0, st) * sw[:, None]
+                exp_f_dn.index_add_(0, se_long, gy_e.square())
+                ga_e = torch._grouped_mm(gy_e.to(torch.bfloat16), dn_all, offs=offs).float()
+                exp_f_up.index_add_(0, se_long, (ga_e * silu_g.float()).square())
+                exp_f_gt.index_add_(0, se_long, (ga_e * u_dsilu.float()).square())
+            else:
+                for ei, t_e, w_e, silu_g, u_dsilu in ep[1]:
+                    gy_e = gy_all[t_e] * w_e[:, None]
+                    exp_f_dn[ei].add_(gy_e.square().sum(dim=0))
+                    ga_e = torch.mm(gy_e.to(torch.bfloat16), dn_all[ei]).float()
+                    exp_f_up[ei].add_((ga_e * silu_g.float()).square().sum(dim=0))
+                    exp_f_gt[ei].add_((ga_e * u_dsilu.float()).square().sum(dim=0))
         hooks.append(layer.mlp.experts.register_forward_hook(_moe_fwd_hook))
         hooks.append(layer.mlp.experts.register_full_backward_hook(_moe_bwd_hook))
 
@@ -1242,6 +1291,7 @@ def profile_sensitivity_bf16ple(
         if idx % 8 == 0 or idx == n_layers - 1:
             torch.cuda.empty_cache()
             print(f"  [KL-Fisher] Layer {idx:2d} done ({time.perf_counter()-tl0:.1f}s, elapsed={(time.perf_counter()-t0)/60:.2f}m)", flush=True)
+    pool_bwd.shutdown(wait=True)
 
     payload = {
         "ple_type": "BF16",
