@@ -1277,7 +1277,8 @@ class _ApplyScale1Fn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, w_blk: torch.Tensor, s_d: torch.Tensor, shape_pt: tuple[int, ...]):
         sd_c = s_d.clamp(0.5, 2.0)
-        out = (w_blk * sd_c.to(torch.bfloat16).unsqueeze(-1)).view(*shape_pt)
+        # Multiply in FP32 to eliminate the BF16 deadzone around 1.0 ([0.998, 1.0039] -> 1.0)!
+        out = (w_blk.float() * sd_c.unsqueeze(-1)).to(torch.bfloat16).view(*shape_pt)
         ctx.save_for_backward(w_blk, s_d)
         return out
 
@@ -1299,9 +1300,10 @@ class _ApplyScale1Fn(torch.autograd.Function):
 class _ApplyScale2Fn(torch.autograd.Function):
     @staticmethod
     def forward(ctx, wp_blk: torch.Tensor, wn_blk: torch.Tensor, s_d: torch.Tensor, s_dm: torch.Tensor, shape_pt: tuple[int, ...]):
-        sd_c = s_d.clamp(0.5, 2.0).to(torch.bfloat16).unsqueeze(-1)
-        sm_c = s_dm.clamp(0.5, 2.0).to(torch.bfloat16).unsqueeze(-1)
-        out = (wp_blk * sd_c + wn_blk * sm_c).view(*shape_pt)
+        sd_c = s_d.clamp(0.5, 2.0).unsqueeze(-1)
+        sm_c = s_dm.clamp(0.5, 2.0).unsqueeze(-1)
+        # Multiply in FP32 to eliminate the BF16 deadzone around 1.0 ([0.998, 1.0039] -> 1.0)!
+        out = (wp_blk.float() * sd_c + wn_blk.float() * sm_c).to(torch.bfloat16).view(*shape_pt)
         ctx.save_for_backward(wp_blk, wn_blk, s_d, s_dm)
         return out
 
@@ -1371,24 +1373,24 @@ class QuantWeightWrapper:
             w = self.nv_eng.unpack(raw_g, self.scale2, dtype=torch.bfloat16)
             if self.s_d is None:
                 return w.view(*self.shape_pt)
-            s = self.s_d.clamp(0.5, 2.0).to(torch.bfloat16).unsqueeze(-1)
-            st = self.s_t.clamp(0.5, 2.0).to(torch.bfloat16) if self.s_t is not None else 1.0
-            return (w.view(*self.shape_pt[:-1], -1, self.nv_gran) * s * st).view(*self.shape_pt)
+            s = self.s_d.clamp(0.5, 2.0).unsqueeze(-1)
+            st = self.s_t.clamp(0.5, 2.0) if self.s_t is not None else 1.0
+            return (w.view(*self.shape_pt[:-1], -1, self.nv_gran).float() * s * st).to(torch.bfloat16).view(*self.shape_pt)
         use_split = (self.s_dm is not None and self.s_d is not None)
         out = torch.empty((self.n_rows, self.cols), device=device, dtype=torch.bfloat16)
         chunk = 32768
-        sd_flat = self.s_d.clamp(0.5, 2.0).to(torch.bfloat16).reshape(self.n_rows, -1, 1) if self.s_d is not None else None
-        sm_flat = self.s_dm.clamp(0.5, 2.0).to(torch.bfloat16).reshape(self.n_rows, -1, 1) if use_split else None
+        sd_flat = self.s_d.clamp(0.5, 2.0).reshape(self.n_rows, -1, 1) if self.s_d is not None else None
+        sm_flat = self.s_dm.clamp(0.5, 2.0).reshape(self.n_rows, -1, 1) if use_split else None
         for r0 in range(0, self.n_rows, chunk):
             r1 = min(r0 + chunk, self.n_rows)
             raw_c = self.raw_fast[r0:r1] if self.on_gpu else self.raw_fast[r0:r1].to(device=device, non_blocking=True)
             if use_split:
                 _, wp, wn = self.eng.unpack_scaled_bf16_any(self.fmt, raw_c, want_components=True)
-                out[r0:r1] = (wp.view(r1 - r0, -1, self.qk) * sd_flat[r0:r1] + wn.view(r1 - r0, -1, self.qk) * sm_flat[r0:r1]).view(r1 - r0, self.cols)
+                out[r0:r1] = (wp.view(r1 - r0, -1, self.qk).float() * sd_flat[r0:r1] + wn.view(r1 - r0, -1, self.qk).float() * sm_flat[r0:r1]).to(torch.bfloat16).view(r1 - r0, self.cols)
             else:
                 w = q4f.unpack_q8_0(raw_c).to(torch.bfloat16) if self.fmt == "Q8_0" else self.eng.unpack_scaled_bf16_any(self.fmt, raw_c)[0]
                 if sd_flat is not None:
-                    out[r0:r1] = (w.view(r1 - r0, -1, self.qk) * sd_flat[r0:r1]).view(r1 - r0, self.cols)
+                    out[r0:r1] = (w.view(r1 - r0, -1, self.qk).float() * sd_flat[r0:r1]).to(torch.bfloat16).view(r1 - r0, self.cols)
                 else:
                     out[r0:r1] = w
         return out.view(*self.shape_pt)
@@ -1428,9 +1430,9 @@ class QuantWeightWrapper:
                 w = self.nv_eng.unpack(raw_g, self.scale2, dtype=torch.bfloat16)
             if self.s_d is None:
                 return w.view(*self.shape_pt)
-            s = self.s_d.clamp(0.5, 2.0).to(torch.bfloat16).unsqueeze(-1)
-            st = self.s_t.clamp(0.5, 2.0).to(torch.bfloat16) if self.s_t is not None else 1.0
-            return (w.view(*self.shape_pt[:-1], -1, self.nv_gran) * s * st).view(*self.shape_pt)
+            s = self.s_d.clamp(0.5, 2.0).unsqueeze(-1)
+            st = self.s_t.clamp(0.5, 2.0) if self.s_t is not None else 1.0
+            return (w.view(*self.shape_pt[:-1], -1, self.nv_gran).float() * s * st).to(torch.bfloat16).view(*self.shape_pt)
         use_split = (self.s_dm is not None and self.s_d is not None)
         with torch.no_grad():
             raw_g = self.raw_fast if self.on_gpu else self.raw_fast.to(device=device, non_blocking=True)
@@ -1453,8 +1455,8 @@ def run_stage2_tier(
     cache_dir: Path,
     out_gguf: Path,
     steps: int = 40,
-    lr_scale: float = 5e-5,
-    lr_norm: float = 1.5e-5,
+    lr_scale: float = 8e-5,
+    lr_norm: float = 2e-5,
     grad_accum: int = 8,
     micro_bs: int = 2,
     code_flips: bool = True,
