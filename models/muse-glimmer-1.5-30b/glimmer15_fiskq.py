@@ -1025,8 +1025,8 @@ class QuantWeightWrapper:
             w = w.view(*self.shape_pt)
         if self.s_d is None:
             return w
-        s = self.s_d.clamp(0.5, 2.0).to(torch.bfloat16).unsqueeze(-1)
-        return (w.view(*self.shape_pt[:-1], -1, self.qk) * s).view(*self.shape_pt)
+        s = self.s_d.clamp(0.5, 2.0).unsqueeze(-1)
+        return (w.view(*self.shape_pt[:-1], -1, self.qk).float() * s).to(torch.bfloat16).view(*self.shape_pt)
 
 
 def run_stage2_tier(

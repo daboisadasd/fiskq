@@ -147,9 +147,9 @@ class QuantWeightWrapper:
             w = w.view(*self.shape_pt)
         if self.s_d is None:
             return w
-        # Broadcast per-superblock scale across qk elements: [..., n_sb, qk]
-        s = self.s_d.clamp(0.5, 2.0).to(torch.bfloat16).unsqueeze(-1)
-        return (w.view(*self.shape_pt[:-1], -1, self.qk) * s).view(*self.shape_pt)
+        # Broadcast per-superblock scale in FP32 to eliminate BF16 deadzone around 1.0: [..., n_sb, qk]
+        s = self.s_d.clamp(0.5, 2.0).unsqueeze(-1)
+        return (w.view(*self.shape_pt[:-1], -1, self.qk).float() * s).to(torch.bfloat16).view(*self.shape_pt)
 
 
 def run_minicpm5_stage2(
