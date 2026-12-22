@@ -684,6 +684,7 @@ class NVRTCQK32Engine:
         H_fq: torch.Tensor | None = None,
         gptaq_beta: float = 0.25,
         sweeps: int | None = None,
+        hw_shift: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         R, C = W.shape
         H_f = H.float().contiguous()
@@ -693,13 +694,15 @@ class NVRTCQK32Engine:
             return self.quantize_imatrix(fmt, W, h_diag, n_iter=1)
 
         W_work = W.float().clone().contiguous()
-        if H_fq is not None and gptaq_beta > 0.0:
+        if (H_fq is not None and gptaq_beta > 0.0) or (hw_shift is not None):
             try:
                 L = torch.linalg.cholesky(H_f)
-                rhs = torch.matmul(W_work, H_fq.float() - H_f)
+                rhs = torch.matmul(W_work, H_fq.float() - H_f) * gptaq_beta if (H_fq is not None and gptaq_beta > 0.0) else torch.zeros_like(W_work)
+                if hw_shift is not None:
+                    rhs = rhs + hw_shift.float()
                 delta = torch.cholesky_solve(rhs.T, L).T
-                lim = 0.15 * W_work.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
-                W_work.add_(delta.clamp(-lim, lim), alpha=gptaq_beta)
+                lim = 0.15 * max(gptaq_beta, 0.25) * W_work.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+                W_work.add_(delta.clamp(-lim, lim))
             except RuntimeError:
                 pass
 

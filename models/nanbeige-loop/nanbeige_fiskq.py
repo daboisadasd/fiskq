@@ -1013,8 +1013,10 @@ def run_stage1_tier(
             return (W_f.view(W_f.shape[0], -1, qk_m) * mul.unsqueeze(-1)).view_as(W_f).contiguous()
         return W_f
 
-    def _quant_one_tensor(fmt: str, W_eff: torch.Tensor, Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor, h_cache=None):
+    def _quant_one_tensor(fmt: str, W_eff: torch.Tensor, Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor, h_cache=None, hw_shift: torch.Tensor | None = None):
         HW_t = torch.matmul(W_eff, Heff)
+        if hw_shift is not None:
+            HW_t = HW_t + hw_shift
         if fmt in ("Q5_K", "Q6_K"):
             r, wq = v9.qronos_refine_projection(eng, fmt, W_eff, Hr, Hd, HW_t, h_cache=h_cache, refine_passes=2)
         elif fmt in v9.QRONOS_IQ_FORMATS:
@@ -1025,15 +1027,18 @@ def run_stage1_tier(
             r, wq, _ = v9.refit_superblock_d_inplace(fmt, r, wq, Hr, HW_t, ridge=1e-2)
         return r, wq
 
-    def _quant_write(tname: str, fmt: str, W_f: torch.Tensor, Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor, h_cache=None) -> torch.Tensor:
+    def _quant_write(tname: str, fmt: str, W_f: torch.Tensor, Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor, h_cache=None, hw_shift: torch.Tensor | None = None) -> torch.Tensor:
         W_eff = _apply_boomerang_mul(tname, W_f, fmt)
         if fmt == "NVFP4":
             assert nv_eng is not None
-            r, s2, wq = nv_eng.quantize_hessian_cdvp(W_eff, Hr, HW_target=torch.matmul(W_eff, Heff), sweeps=5)
+            HW_nv = torch.matmul(W_eff, Heff)
+            if hw_shift is not None:
+                HW_nv = HW_nv + hw_shift
+            r, s2, wq = nv_eng.quantize_hessian_cdvp(W_eff, Hr, HW_target=HW_nv, sweeps=5)
             writer.write_tensor(tname, r.cpu())
             writer.write_f32_scalar(nv4.scale_name_for(tname), s2)
             return wq
-        r, wq = _quant_one_tensor(fmt, W_eff, Hr, Hd, Heff, h_cache=h_cache)
+        r, wq = _quant_one_tensor(fmt, W_eff, Hr, Hd, Heff, h_cache=h_cache, hw_shift=hw_shift)
         writer.write_tensor(tname, r.cpu())
         return wq
 
@@ -1080,10 +1085,14 @@ def run_stage1_tier(
         del x_run
         print(f"[Nanbeige S1:{tier_name}] Pre-computed {gg.n_loops}-loop coupled entry states in {time.time()-t_lp:.1f}s!", flush=True)
 
-    # 3. Layer-by-layer Dual-Loop Coupled Quantization
+    # 3. Layer-by-layer Dual-Loop Coupled Quantization (V17: V<->O Hadamard + Sigma-Delta Noise Shaping!)
     for il in range(gg.n_layers):
         t_l = time.time()
         w_fp = load_layer_weights(gg, il, device=dev, dtype=torch.bfloat16)
+        # V17 Breaker #3C: Exact GL(head_dim) V <-> O Head-Space Hadamard Gauge Rotation (0 bytes, 0 ops!)
+        w_fp["attn_v.weight"], w_fp["attn_output.weight"] = v11.apply_vo_hadamard(
+            w_fp["attn_v.weight"], w_fp["attn_output.weight"], gg.n_head, gg.n_head_kv, gg.head_dim
+        )
         w_q = dict(w_fp)
 
         # --- Sub-block A: Pre-Attention RMSNorm + Dual-Loop Channel Smoothing + Q/K/V ---
@@ -1111,9 +1120,10 @@ def run_stage1_tier(
             w_q[s] = _quant_write(f"blk.{il}.{s}", fmt, w_fp[s].float(), Hr_a, Hd_a, Heff_a, h_cache=hc_a).to(torch.bfloat16)
         del acc_a, Hr_a, Hd_a, Heff_a, hc_a
 
-        # --- Sub-block B: Attention Output Projection (Exact Dual-Loop Post-Attn Hessian) ---
+        # --- Sub-block B: Attention Output Projection (Dual-Loop Post-Attn Hessian + V17 Sigma-Delta!) ---
         d_out_in = w_fp["attn_output.weight"].shape[1]
         acc_o = v11.SplitHessianAccumulator(d_out_in, dev)
+        sd_o = v11.SigmaDeltaAccumulator(gg.n_embd, d_out_in, dev)
         F_fp_loops = [torch.empty_like(X_fp_loops[lp]) for lp in range(gg.n_loops)]
         F_q_in_loops = [torch.empty((n_seq, calib.shape[1], d_out_in), dtype=torch.bfloat16) for _ in range(gg.n_loops)]
         for lp in range(gg.n_loops):
@@ -1125,15 +1135,20 @@ def run_stage1_tier(
                 hq = rms_norm(xq, w_q["attn_norm.weight"], gg.rms_eps)
                 a_f, in_f = forward_attn(hf, w_fp, gg)
                 _, in_q = forward_attn(hq, w_q, gg)
-                acc_o.update(in_q.reshape(-1, d_out_in), in_f.reshape(-1, d_out_in), is_second_half=((s0 // bs) % 2 == 1))
+                is_sec = ((s0 // bs) % 2 == 1)
+                acc_o.update(in_q.reshape(-1, d_out_in), in_f.reshape(-1, d_out_in), is_second_half=is_sec)
+                sd_o.update(xq - xf, in_q, is_second_half=is_sec)
                 F_fp_loops[lp][s0:s1].copy_((xf + a_f).cpu())
                 F_q_in_loops[lp][s0:s1].copy_(in_q.to(torch.bfloat16).cpu())
+        sd_o_shift = sd_o.hw_shift(beta=0.25)
+        del sd_o
         Hr_o, Hd_o, Heff_o, _ = acc_o.finalize(gptaq_beta=0.25)
+        del acc_o
         w_q["attn_output.weight"] = _quant_write(
             f"blk.{il}.attn_output.weight", alloc[f"blk.{il}.attn_output.weight"],
-            w_fp["attn_output.weight"].float(), Hr_o, Hd_o, Heff_o,
+            w_fp["attn_output.weight"].float(), Hr_o, Hd_o, Heff_o, hw_shift=sd_o_shift,
         ).to(torch.bfloat16)
-        del acc_o, Hr_o, Hd_o, Heff_o
+        del Hr_o, Hd_o, Heff_o, sd_o_shift
 
         F_q_loops = [torch.empty_like(X_q_loops[lp]) for lp in range(gg.n_loops)]
         for lp in range(gg.n_loops):
@@ -1229,22 +1244,30 @@ def run_stage1_tier(
             w_q["ffn_up.weight"] = _quant_write(f"blk.{il}.ffn_up.weight", fmt_fu, w_fp["ffn_up.weight"].float(), Hr_f1, Hd_f1, Heff_f1, h_cache=hc_f).to(torch.bfloat16)
         del acc_f1, Hr_f1, Hd_f1, Heff_f1, hc_f
 
-        # Dual-Loop Post-SwiGLU Hessian for ffn_down
+        # Dual-Loop Post-SwiGLU Hessian for ffn_down + V17 Sigma-Delta Depth Residual Noise Shaping!
         acc_fd = v11.SplitHessianAccumulator(gg.n_ff, dev)
+        sd_fd = v11.SigmaDeltaAccumulator(gg.n_embd, gg.n_ff, dev)
         for lp in range(gg.n_loops):
             for s0 in range(0, n_seq, bs):
                 s1 = min(s0 + bs, n_seq)
-                hf = rms_norm(F_fp_loops[lp][s0:s1].to(dev), w_q["ffn_norm.weight"], gg.rms_eps)
-                hq = rms_norm(F_q_loops[lp][s0:s1].to(dev), w_q["ffn_norm.weight"], gg.rms_eps)
+                ff_b = F_fp_loops[lp][s0:s1].to(dev)
+                fq_b = F_q_loops[lp][s0:s1].to(dev)
+                hf = rms_norm(ff_b, w_q["ffn_norm.weight"], gg.rms_eps)
+                hq = rms_norm(fq_b, w_q["ffn_norm.weight"], gg.rms_eps)
                 af = (F.silu(F.linear(hf, w_fp["ffn_gate.weight"])) * F.linear(hf, w_fp["ffn_up.weight"])).reshape(-1, gg.n_ff)
                 aq = (F.silu(F.linear(hq, w_q["ffn_gate.weight"])) * F.linear(hq, w_q["ffn_up.weight"])).reshape(-1, gg.n_ff)
-                acc_fd.update(aq, af, is_second_half=((s0 // bs) % 2 == 1))
+                is_sec = ((s0 // bs) % 2 == 1)
+                acc_fd.update(aq, af, is_second_half=is_sec)
+                sd_fd.update(fq_b - ff_b, aq, is_second_half=is_sec)
+        sd_fd_shift = sd_fd.hw_shift(beta=0.25)
+        del sd_fd
         Hr_fd, Hd_fd, Heff_fd, _ = acc_fd.finalize(gptaq_beta=0.25)
+        del acc_fd
         w_q["ffn_down.weight"] = _quant_write(
             f"blk.{il}.ffn_down.weight", alloc[f"blk.{il}.ffn_down.weight"],
-            w_fp["ffn_down.weight"].float(), Hr_fd, Hd_fd, Heff_fd,
+            w_fp["ffn_down.weight"].float(), Hr_fd, Hd_fd, Heff_fd, hw_shift=sd_fd_shift,
         ).to(torch.bfloat16)
-        del acc_fd, Hr_fd, Hd_fd, Heff_fd
+        del Hr_fd, Hd_fd, Heff_fd, sd_fd_shift
 
         # Propagate ALL loop streams forward through blk.il
         for lp in range(gg.n_loops):

@@ -299,6 +299,14 @@ def run_nemochonk_stage1(
         has_moe = ("ffn_up_exps.weight" in w_fp)
         has_ffn = ("ffn_norm.weight" in w_fp)
 
+        # V17 Breaker #3C: Exact GL(head_dim) V <-> O Head-Space Hadamard on ungated Full-Attn layers!
+        if (not is_gdp) and ("attn_v.weight" in w_fp) and ("attn_output.weight" in w_fp):
+            wv_h, wo_h = v11.apply_vo_hadamard(w_fp["attn_v.weight"], w_fp["attn_output.weight"], gg.n_heads, 1, gg.head_dim)
+            w_fp["attn_v.weight"] = wv_h
+            w_fp["attn_output.weight"] = wo_h
+            w_q["attn_v.weight"] = wv_h.clone()
+            w_q["attn_output.weight"] = wo_h.clone()
+
         # --- Step 1: Mixer input projections (Split-Half EB Hessian on `cur`) ---
         half_seq = n_seq // 2
         acc_a = v11.SplitHessianAccumulator(D, dev)

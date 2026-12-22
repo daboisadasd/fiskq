@@ -686,8 +686,10 @@ def run_stage1_tier(
         staging.unlink()
     writer = b3.AsyncGGUFWriter(str(gguf_path), str(staging), replace_types)
 
-    def _quant_v13(fmt_k: str, W_f: torch.Tensor, Hr_k: torch.Tensor, Hd_k: torch.Tensor, Heff_k: torch.Tensor, h_cache=None):
+    def _quant_v13(fmt_k: str, W_f: torch.Tensor, Hr_k: torch.Tensor, Hd_k: torch.Tensor, Heff_k: torch.Tensor, h_cache=None, hw_shift: torch.Tensor | None = None):
         HW_k = torch.matmul(W_f, Heff_k)
+        if hw_shift is not None:
+            HW_k = HW_k + hw_shift
         if fmt_k in ("Q5_K", "Q6_K"):
             r_k, wq_k = v9.qronos_refine_projection(eng, fmt_k, W_f, Hr_k, Hd_k, HW_k, h_cache=h_cache, refine_passes=2)
         elif fmt_k in v9.QRONOS_IQ_FORMATS:
@@ -745,10 +747,11 @@ def run_stage1_tier(
             w_q[sfx] = Wq.to(torch.bfloat16)
         del H_a, H_fq, Hr, Hd, H_eff, hc_a
 
-        # --- Step 2: Attention Output projection (attn_output.weight) ---
+        # --- Step 2: Attention Output projection (attn_output.weight + V17 Sigma-Delta!) ---
         O_dim = gg.n_heads * gg.head_dim
         H_o = torch.zeros((O_dim, O_dim), device=dev, dtype=torch.float32)
         H_ofq = torch.zeros((O_dim, O_dim), device=dev, dtype=torch.float32)
+        sd_o = v11.SigmaDeltaAccumulator(D, O_dim, dev)
         cos, sin = get_rope_cos_sin(seq_len, gg.head_dim, gg.rope_theta, dev)
         rep = gg.n_heads // gg.n_kv_heads
 
@@ -765,18 +768,22 @@ def run_stage1_tier(
 
         for s0 in range(0, n_seq, bs):
             s1 = min(s0 + bs, n_seq)
-            af = attn_pre_o(X_fp[s0:s1].to(dev), w_fp)
-            aq = attn_pre_o(X_q[s0:s1].to(dev), w_q)
+            xf_b = X_fp[s0:s1].to(dev); xq_b = X_q[s0:s1].to(dev)
+            af = attn_pre_o(xf_b, w_fp)
+            aq = attn_pre_o(xq_b, w_q)
             H_o.addmm_(aq.T, aq, alpha=1.0 / N_tok)
             H_ofq.addmm_(af.T, aq, alpha=1.0 / N_tok)
+            sd_o.update(xq_b - xf_b, aq, is_second_half=((s0 // bs) % 2 == 1))
+        sd_o_shift = sd_o.hw_shift(beta=0.25)
+        del sd_o
         Hr, Hd = _reg_hessian(H_o, 0.01)
         H_eff = (1.0 - gptaq_beta) * Hr + gptaq_beta * H_ofq
         gn = f"blk.{il}.attn_output.weight"
         fmt = alloc[gn]
-        raw, Wq = _quant_v13(fmt, w_fp["attn_output.weight"].float(), Hr, Hd, H_eff)
+        raw, Wq = _quant_v13(fmt, w_fp["attn_output.weight"].float(), Hr, Hd, H_eff, hw_shift=sd_o_shift)
         writer.write_tensor(gn, raw.cpu())
         w_q["attn_output.weight"] = Wq.to(torch.bfloat16)
-        del H_o, H_ofq, Hr, Hd, H_eff
+        del H_o, H_ofq, Hr, Hd, H_eff, sd_o_shift
 
         # Compute post-attention residual (ffn_inp) for both FP and Q
         F_fp = torch.empty_like(X_fp)
@@ -822,21 +829,26 @@ def run_stage1_tier(
             del hc_f
             H_dn = torch.zeros((inter_d, inter_d), device=dev, dtype=torch.float32)
             H_dn_fq = torch.zeros((inter_d, inter_d), device=dev, dtype=torch.float32)
+            sd_dn = v11.SigmaDeltaAccumulator(D, inter_d, dev)
             for s0 in range(0, n_seq, bs):
                 s1 = min(s0 + bs, n_seq)
-                hf = rms_norm(F_fp[s0:s1].to(dev), w_fp["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
-                hq = rms_norm(F_q[s0:s1].to(dev), w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
+                ff_b = F_fp[s0:s1].to(dev); fq_b = F_q[s0:s1].to(dev)
+                hf = rms_norm(ff_b, w_fp["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
+                hq = rms_norm(fq_b, w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
                 af = (F.silu(F.linear(hf, w_fp["ffn_gate.weight"])) * F.linear(hf, w_fp["ffn_up.weight"])).float()
                 aq = (F.silu(F.linear(hq, w_q["ffn_gate.weight"])) * F.linear(hq, w_q["ffn_up.weight"])).float()
                 H_dn.addmm_(aq.T, aq, alpha=1.0 / N_tok)
                 H_dn_fq.addmm_(af.T, aq, alpha=1.0 / N_tok)
+                sd_dn.update(fq_b - ff_b, aq, is_second_half=((s0 // bs) % 2 == 1))
+            sd_dn_shift = sd_dn.hw_shift(beta=0.25)
+            del sd_dn
             Hr_d, Hd_d = _reg_hessian(H_dn, 0.01)
             Heff_d = (1.0 - gptaq_beta) * Hr_d + gptaq_beta * H_dn_fq
             gn = f"blk.{il}.ffn_down.weight"; fmt = alloc[gn]
             W = w_fp["ffn_down.weight"].float()
-            raw, Wq = _quant_v13(fmt, W, Hr_d, Hd_d, Heff_d)
+            raw, Wq = _quant_v13(fmt, W, Hr_d, Hd_d, Heff_d, hw_shift=sd_dn_shift)
             writer.write_tensor(gn, raw.cpu()); w_q["ffn_down.weight"] = Wq.to(torch.bfloat16)
-            del H_dn, H_dn_fq, Hr_d, Hd_d, Heff_d
+            del H_dn, H_dn_fq, Hr_d, Hd_d, Heff_d, sd_dn_shift
         else:
             # Shared expert (+ lossless SwiGLU equalization!)
             sh_i = w_fp["ffn_down_shexp.weight"].shape[1]
@@ -860,20 +872,25 @@ def run_stage1_tier(
             del hc_sh
             H_sd = torch.zeros((sh_i, sh_i), device=dev, dtype=torch.float32)
             H_sd_fq = torch.zeros((sh_i, sh_i), device=dev, dtype=torch.float32)
+            sd_sh = v11.SigmaDeltaAccumulator(D, sh_i, dev)
             for s0 in range(0, n_seq, bs):
                 s1 = min(s0 + bs, n_seq)
-                hf = rms_norm(F_fp[s0:s1].to(dev), w_fp["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
-                hq = rms_norm(F_q[s0:s1].to(dev), w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
+                ff_b = F_fp[s0:s1].to(dev); fq_b = F_q[s0:s1].to(dev)
+                hf = rms_norm(ff_b, w_fp["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
+                hq = rms_norm(fq_b, w_q["ffn_norm.weight"], gg.rms_eps).reshape(-1, D)
                 af = (F.silu(F.linear(hf, w_fp["ffn_gate_shexp.weight"])) * F.linear(hf, w_fp["ffn_up_shexp.weight"])).float()
                 aq = (F.silu(F.linear(hq, w_q["ffn_gate_shexp.weight"])) * F.linear(hq, w_q["ffn_up_shexp.weight"])).float()
                 H_sd.addmm_(aq.T, aq, alpha=1.0 / N_tok)
                 H_sd_fq.addmm_(af.T, aq, alpha=1.0 / N_tok)
+                sd_sh.update(fq_b - ff_b, aq, is_second_half=((s0 // bs) % 2 == 1))
+            sd_sh_shift = sd_sh.hw_shift(beta=0.25)
+            del sd_sh
             Hr_sd, Hd_sd = _reg_hessian(H_sd, 0.01)
             gn = f"blk.{il}.ffn_down_shexp.weight"; fmt = alloc[gn]
             W = w_fp["ffn_down_shexp.weight"].float()
-            raw, Wq = _quant_v13(fmt, W, Hr_sd, Hd_sd, (1.0 - gptaq_beta) * Hr_sd + gptaq_beta * H_sd_fq)
+            raw, Wq = _quant_v13(fmt, W, Hr_sd, Hd_sd, (1.0 - gptaq_beta) * Hr_sd + gptaq_beta * H_sd_fq, hw_shift=sd_sh_shift)
             writer.write_tensor(gn, raw.cpu()); w_q["ffn_down_shexp.weight"] = Wq.to(torch.bfloat16)
-            del H_sd, H_sd_fq, Hr_sd, Hd_sd
+            del H_sd, H_sd_fq, Hr_sd, Hd_sd, sd_sh_shift
 
             # Routed experts (160 experts x gate/up/down with exact H37 SwiGLU activation caching!)
             fmt_g = alloc[f"blk.{il}.ffn_gate_exps.weight"]

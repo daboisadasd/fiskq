@@ -1225,9 +1225,11 @@ def run_stage1_tier(
         return W_f
 
     def _quant_one_tensor(
-        f_eng, fmt: str, W_eff: torch.Tensor, Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor, h_cache=None
+        f_eng, fmt: str, W_eff: torch.Tensor, Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor, h_cache=None, hw_shift: torch.Tensor | None = None
     ) -> tuple[torch.Tensor, torch.Tensor]:
         HW_t = torch.matmul(W_eff, Heff)
+        if hw_shift is not None:
+            HW_t = HW_t + hw_shift
         if fmt in ("Q5_K", "Q6_K"):
             r, wq = v9.qronos_refine_projection(
                 f_eng, fmt, W_eff, Hr, Hd, HW_t, h_cache=h_cache, refine_passes=2
@@ -1244,15 +1246,18 @@ def run_stage1_tier(
             r, wq, _ = v9.refit_superblock_d_inplace(fmt, r, wq, Hr, HW_t, ridge=1e-2)
         return r, wq
 
-    def _quant_write(tname: str, fmt: str, W_f: torch.Tensor, Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor, h_cache=None) -> torch.Tensor:
+    def _quant_write(tname: str, fmt: str, W_f: torch.Tensor, Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor, h_cache=None, hw_shift: torch.Tensor | None = None) -> torch.Tensor:
         W_eff = _apply_boomerang_mul(tname, W_f, fmt)
         if fmt == "NVFP4":
             assert nv_eng is not None
-            r, s2, wq = nv_eng.quantize_hessian_cdvp(W_eff, Hr, HW_target=torch.matmul(W_eff, Heff), sweeps=5)
+            HW_nv = torch.matmul(W_eff, Heff)
+            if hw_shift is not None:
+                HW_nv = HW_nv + hw_shift
+            r, s2, wq = nv_eng.quantize_hessian_cdvp(W_eff, Hr, HW_target=HW_nv, sweeps=5)
             writer.write_tensor(tname, r.cpu())
             writer.write_f32_scalar(nv4.scale_name_for(tname), s2)
             return wq
-        r, wq = _quant_one_tensor(eng, fmt, W_eff, Hr, Hd, Heff, h_cache=h_cache)
+        r, wq = _quant_one_tensor(eng, fmt, W_eff, Hr, Hd, Heff, h_cache=h_cache, hw_shift=hw_shift)
         writer.write_tensor(tname, r.cpu())
         return wq
 
@@ -1372,10 +1377,11 @@ def run_stage1_tier(
         _quant_proj_group(il, in_projs, w_fp, w_q, Hr_a, Hd_a, Heff_a)
         del acc_a, Hr_a, Hd_a, Heff_a
 
-        # --- Sub-block B: Attention / DeltaNet Output Projection (Exact H37 Post-Op Hessian!) ---
+        # --- Sub-block B: Attention / DeltaNet Output Projection (Exact H37 Post-Op Hessian + V17 Sigma-Delta!) ---
         out_s = "ssm_out.weight" if gg.is_recr[il] else "attn_output.weight"
         d_out_in = w_fp[out_s].shape[1]
         acc_o = v11.SplitHessianAccumulator(d_out_in, dev)
+        sd_o = v11.SigmaDeltaAccumulator(gg.n_embd, d_out_in, dev)
         F_fp = torch.empty_like(X_fp)
         F_q = torch.empty_like(X_q)
 
@@ -1391,16 +1397,21 @@ def run_stage1_tier(
             else:
                 a_f, in_f = forward_full_attn(hf, w_fp, gg)
                 _, in_q = forward_full_attn(hq, w_q, gg)
-            acc_o.update(in_q.reshape(-1, d_out_in), in_f.reshape(-1, d_out_in), is_second_half=((s0 // bs) % 2 == 1))
+            is_sec = ((s0 // bs) % 2 == 1)
+            acc_o.update(in_q.reshape(-1, d_out_in), in_f.reshape(-1, d_out_in), is_second_half=is_sec)
+            sd_o.update(xq - xf, in_q, is_second_half=is_sec)
             F_fp[s0:s1].copy_((xf + a_f).cpu())
             F_q[s0:s1].copy_(in_q.to(torch.bfloat16).cpu())
 
+        sd_o_shift = sd_o.hw_shift(beta=0.25)
+        del sd_o
         Hr_o, Hd_o, Heff_o, _ = acc_o.finalize(gptaq_beta=0.25)
+        del acc_o
         fmt_o = alloc[f"blk.{il}.{out_s}"]
         Wo_f = w_fp[out_s].float()
-        woq = _quant_write(f"blk.{il}.{out_s}", fmt_o, Wo_f, Hr_o, Hd_o, Heff_o)
+        woq = _quant_write(f"blk.{il}.{out_s}", fmt_o, Wo_f, Hr_o, Hd_o, Heff_o, hw_shift=sd_o_shift)
         w_q[out_s] = woq.to(torch.bfloat16)
-        del acc_o, Hr_o, Hd_o, Heff_o
+        del Hr_o, Hd_o, Heff_o, sd_o_shift
 
         # Compute quantized residual entering FFN
         for s0 in range(0, n_seq, bs):
@@ -1493,21 +1504,29 @@ def run_stage1_tier(
             _quant_proj_group(il, ["ffn_up.weight"], w_fp, w_q, Hr_f1, Hd_f1, Heff_f1)
         del acc_f1, Hr_f1, Hd_f1, Heff_f1
 
-        # Exact H37 post-SwiGLU Hessian for ffn_down
+        # Exact H37 post-SwiGLU Hessian for ffn_down + V17 Sigma-Delta Depth Residual Noise Shaping!
         acc_fd = v11.SplitHessianAccumulator(gg.n_ff, dev)
+        sd_fd = v11.SigmaDeltaAccumulator(gg.n_embd, gg.n_ff, dev)
         for s0 in range(0, n_seq, bs):
             s1 = min(s0 + bs, n_seq)
-            hf = rms_norm(F_fp[s0:s1].to(dev), w_q["post_attention_norm.weight"], gg.rms_eps)
-            hq = rms_norm(F_q[s0:s1].to(dev), w_q["post_attention_norm.weight"], gg.rms_eps)
+            ff_b = F_fp[s0:s1].to(dev)
+            fq_b = F_q[s0:s1].to(dev)
+            hf = rms_norm(ff_b, w_q["post_attention_norm.weight"], gg.rms_eps)
+            hq = rms_norm(fq_b, w_q["post_attention_norm.weight"], gg.rms_eps)
             af = (F.silu(F.linear(hf, w_fp["ffn_gate.weight"])) * F.linear(hf, w_fp["ffn_up.weight"])).reshape(-1, gg.n_ff)
             aq = (F.silu(F.linear(hq, w_q["ffn_gate.weight"])) * F.linear(hq, w_q["ffn_up.weight"])).reshape(-1, gg.n_ff)
-            acc_fd.update(aq, af, is_second_half=((s0 // bs) % 2 == 1))
+            is_sec = ((s0 // bs) % 2 == 1)
+            acc_fd.update(aq, af, is_second_half=is_sec)
+            sd_fd.update(fq_b - ff_b, aq, is_second_half=is_sec)
+        sd_fd_shift = sd_fd.hw_shift(beta=0.25)
+        del sd_fd
         Hr_fd, Hd_fd, Heff_fd, _ = acc_fd.finalize(gptaq_beta=0.25)
+        del acc_fd
         fmt_fd = alloc[f"blk.{il}.ffn_down.weight"]
         Wd_f = w_fp["ffn_down.weight"].float()
-        wdq = _quant_write(f"blk.{il}.ffn_down.weight", fmt_fd, Wd_f, Hr_fd, Hd_fd, Heff_fd)
+        wdq = _quant_write(f"blk.{il}.ffn_down.weight", fmt_fd, Wd_f, Hr_fd, Hd_fd, Heff_fd, hw_shift=sd_fd_shift)
         w_q["ffn_down.weight"] = wdq.to(torch.bfloat16)
-        del acc_fd, Hr_fd, Hd_fd, Heff_fd
+        del Hr_fd, Hd_fd, Heff_fd, sd_fd_shift
 
         # Propagate X_fp and X_q to next layer
         for s0 in range(0, n_seq, bs):

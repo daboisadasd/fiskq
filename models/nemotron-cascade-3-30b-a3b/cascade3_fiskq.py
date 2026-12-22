@@ -920,6 +920,11 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
                 writer.write_tensor(f"blk.{il}.attn_norm.weight", v11.pack_unquantized_u8(an_new, gg.tensors[f"blk.{il}.attn_norm.weight"].qtype))
                 acc_in.apply_channel_scale(s_in)
         elif lt == "*":
+            # V17 Breaker #3C: Exact GL(head_dim) V <-> O Head-Space Hadamard on ungated Full-Attn layers!
+            nh_v, nkv_v, hd_v = gg.n_heads_arr[il], gg.n_kv_arr[il], gg.head_dim
+            wv_h, wo_h = v11.apply_vo_hadamard(w_fp["attn_v.weight"], w_fp["attn_output.weight"], nh_v, nkv_v, hd_v)
+            w_fp["attn_v.weight"] = wv_h; w_q["attn_v.weight"] = wv_h
+            w_fp["attn_output.weight"] = wo_h; w_q["attn_output.weight"] = wo_h
             s_in, a_in, _ = v11.select_rmsnorm_smooth_scale(acc_in.act_var(), [w_fp["attn_q.weight"], w_fp["attn_k.weight"], w_fp["attn_v.weight"]])
             if a_in > 0.0:
                 an_new, [wq_sm, wk_sm, wv_sm] = v11.apply_smooth_to_weights_and_norm(an, s_in, [w_fp["attn_q.weight"], w_fp["attn_k.weight"], w_fp["attn_v.weight"]])
@@ -948,9 +953,10 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
             raw, wq = quantize_hessian_cdvp_qk32(alloc[gn], w_fp["ssm_in.weight"], H_in_r, H_fq, gptaq_beta=0.25)
             writer.write_tensor(gn, raw); w_q["ssm_in.weight"] = wq
 
-            # 2. Collect ssm_out Split-Half EB Hessian + Offline Channel Smoothing on ssm_norm!
+            # 2. Collect ssm_out Split-Half EB Hessian + Offline Channel Smoothing + V17 Sigma-Delta!
             d_in = gg.ssm_d_inner
             acc_o = v11.SplitHessianAccumulator(d_in, dev)
+            sd_o = v11.SigmaDeltaAccumulator(D, d_in, dev)
             def pre_ssm_out(x_in_b, ww):
                 xn = rms_norm(x_in_b, ww["attn_norm.weight"], gg.rms_eps)
                 B0, T0, _ = xn.shape
@@ -974,19 +980,26 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
 
             for s0 in range(0, n_seq, bs):
                 s1 = min(s0 + bs, n_seq)
-                yf = pre_ssm_out(X_fp[s0:s1].to(dev), w_fp)
-                yq = pre_ssm_out(X_q[s0:s1].to(dev), w_q)
-                acc_o.update(yq, yf, is_second_half=((s0 // bs) % 2 == 1))
+                xf_b = X_fp[s0:s1].to(dev); xq_b = X_q[s0:s1].to(dev)
+                yf = pre_ssm_out(xf_b, w_fp)
+                yq = pre_ssm_out(xq_b, w_q)
+                is_sec = ((s0 // bs) % 2 == 1)
+                acc_o.update(yq, yf, is_second_half=is_sec)
+                sd_o.update(xq_b - xf_b, yq, is_second_half=is_sec)
             s_o, a_o, _ = v11.select_rmsnorm_smooth_scale(acc_o.act_var(), [w_fp["ssm_out.weight"]])
+            sd_o_shift = sd_o.hw_shift(beta=0.25)
+            del sd_o
             if a_o > 0.0:
                 sn_new, [wo_sm] = v11.apply_smooth_to_weights_and_norm(w_fp["ssm_norm.weight"], s_o, [w_fp["ssm_out.weight"]])
                 w_fp["ssm_norm.weight"] = sn_new; w_q["ssm_norm.weight"] = sn_new
                 w_fp["ssm_out.weight"] = wo_sm
                 writer.write_tensor(f"blk.{il}.ssm_norm.weight", v11.pack_unquantized_u8(sn_new, gg.tensors[f"blk.{il}.ssm_norm.weight"].qtype))
                 acc_o.apply_channel_scale(s_o)
+                if sd_o_shift is not None:
+                    sd_o_shift = sd_o_shift / s_o.to(dev)[None, :]
             H_o_r, _, H_o_fq, _ = acc_o.finalize(gptaq_beta=1.0)
             gn_o = f"blk.{il}.ssm_out.weight"
-            raw_o, wq_o = quantize_hessian_cdvp_qk32(alloc[gn_o], w_fp["ssm_out.weight"], H_o_r, H_o_fq, gptaq_beta=0.25)
+            raw_o, wq_o = quantize_hessian_cdvp_qk32(alloc[gn_o], w_fp["ssm_out.weight"], H_o_r, H_o_fq, gptaq_beta=0.25, hw_shift=sd_o_shift)
             writer.write_tensor(gn_o, raw_o); w_q["ssm_out.weight"] = wq_o
 
         elif lt == "*":
@@ -997,6 +1010,7 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
 
             o_dim = gg.n_heads_arr[il] * gg.head_dim
             acc_o = v11.SplitHessianAccumulator(o_dim, dev)
+            sd_o = v11.SigmaDeltaAccumulator(D, o_dim, dev)
             nh, nkv, hd = gg.n_heads_arr[il], gg.n_kv_arr[il], gg.head_dim
             for s0 in range(0, n_seq, bs):
                 s1 = min(s0 + bs, n_seq)
@@ -1007,12 +1021,17 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
                     k = F.linear(xn, ww["attn_k.weight"]).view(B0, T0, nkv, hd).transpose(1, 2)
                     v = F.linear(xn, ww["attn_v.weight"]).view(B0, T0, nkv, hd).transpose(1, 2)
                     return F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=(nh != nkv)).transpose(1, 2).reshape(-1, o_dim)
-                yf = pre_o(X_fp[s0:s1].to(dev), w_fp)
-                yq = pre_o(X_q[s0:s1].to(dev), w_q)
-                acc_o.update(yq, yf, is_second_half=((s0 // bs) % 2 == 1))
+                xf_b = X_fp[s0:s1].to(dev); xq_b = X_q[s0:s1].to(dev)
+                yf = pre_o(xf_b, w_fp)
+                yq = pre_o(xq_b, w_q)
+                is_sec = ((s0 // bs) % 2 == 1)
+                acc_o.update(yq, yf, is_second_half=is_sec)
+                sd_o.update(xq_b - xf_b, yq, is_second_half=is_sec)
+            sd_o_shift = sd_o.hw_shift(beta=0.25)
+            del sd_o
             H_o_r, _, H_o_fq, _ = acc_o.finalize(gptaq_beta=1.0)
             gn_o = f"blk.{il}.attn_output.weight"
-            raw_o, wq_o = quantize_hessian_cdvp_qk32(alloc[gn_o], w_fp["attn_output.weight"], H_o_r, H_o_fq, gptaq_beta=0.25)
+            raw_o, wq_o = quantize_hessian_cdvp_qk32(alloc[gn_o], w_fp["attn_output.weight"], H_o_r, H_o_fq, gptaq_beta=0.25, hw_shift=sd_o_shift)
             writer.write_tensor(gn_o, raw_o); w_q["attn_output.weight"] = wq_o
 
         elif lt == "E":
@@ -1050,16 +1069,21 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
             writer.write_tensor(gn_su, raw_su); w_q["ffn_up_shexp.weight"] = wq_su
 
             acc_sd = v11.SplitHessianAccumulator(sh_inter, dev)
+            sd_sh = v11.SigmaDeltaAccumulator(D, sh_inter, dev)
             for s0 in range(0, n_seq, bs):
                 s1 = min(s0 + bs, n_seq)
                 p0, p1 = s0 * seq_len, s1 * seq_len
                 af = F.relu(F.linear(all_xn_f[p0:p1].to(dev), wsu_eq)).pow(2)
                 aq = F.relu(F.linear(all_xn_q[p0:p1].to(dev), wq_su)).pow(2)
-                acc_sd.update(aq, af, is_second_half=((s0 // bs) % 2 == 1))
+                is_sec = ((s0 // bs) % 2 == 1)
+                acc_sd.update(aq, af, is_second_half=is_sec)
+                sd_sh.update(X_q[s0:s1].to(dev) - X_fp[s0:s1].to(dev), aq, is_second_half=is_sec)
 
+            sd_sh_shift = sd_sh.hw_shift(beta=0.25)
+            del sd_sh
             H_sd_r, _, H_sd_fq, _ = acc_sd.finalize(gptaq_beta=1.0)
             gn_sd = f"blk.{il}.ffn_down_shexp.weight"
-            raw_sd, wq_sd = quantize_hessian_cdvp_qk32(alloc[gn_sd], wsd_eq, H_sd_r, H_sd_fq, gptaq_beta=0.25)
+            raw_sd, wq_sd = quantize_hessian_cdvp_qk32(alloc[gn_sd], wsd_eq, H_sd_r, H_sd_fq, gptaq_beta=0.25, hw_shift=sd_sh_shift)
             writer.write_tensor(gn_sd, raw_sd); w_q["ffn_down_shexp.weight"] = wq_sd
 
             # 2. Routed experts: Router-weighted (gamma=2) EB Hessian + lossless ReLU^2 up<->down equalization!

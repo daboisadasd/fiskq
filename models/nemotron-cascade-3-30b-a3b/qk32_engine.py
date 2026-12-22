@@ -294,6 +294,7 @@ def quantize_hessian_cdvp_qk32(
     H_fq: torch.Tensor | None = None,# [C, C] optional GPTAQ cross-Hessian
     gptaq_beta: float = 0.25,
     sweeps: int | None = None,
+    hw_shift: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Exact V11 Hessian Coordinate-Descent + GPTAQ error-compensation quantizer for QK=32 formats!
@@ -303,7 +304,7 @@ def quantize_hessian_cdvp_qk32(
         try:
             from fiskq.engine.nvrtc_qk32 import NVRTCQK32Engine
             return NVRTCQK32Engine.get(W.device).quantize_hessian_cdvp(
-                fmt, W, H, H_fq=H_fq, gptaq_beta=gptaq_beta, sweeps=sweeps,
+                fmt, W, H, H_fq=H_fq, gptaq_beta=gptaq_beta, sweeps=sweeps, hw_shift=hw_shift,
             )
         except Exception:
             pass
@@ -314,17 +315,18 @@ def quantize_hessian_cdvp_qk32(
     if fmt == "Q8_0":
         return quantize_imatrix_qk32(fmt, W, h_diag, n_iter=1)
 
-    # 1. Exact GPTAQ activation-drift target compensation (W_target minimizes ||(W_q X_q - W X_fp)||_F^2)
+    # 1. Exact GPTAQ + V17 Sigma-Delta target compensation
     W_work = W.float().clone()
-    if H_fq is not None and gptaq_beta > 0.0:
+    if (H_fq is not None and gptaq_beta > 0.0) or (hw_shift is not None):
         try:
             L = torch.linalg.cholesky(H)
-            # Delta_W = beta * W @ (H_fq - H) @ H^-1 -> solve H @ X^T = (H_fq - H)^T @ W^T
-            rhs = torch.matmul(W_work, H_fq.float() - H.float())
+            rhs = torch.matmul(W_work, H_fq.float() - H.float()) * gptaq_beta if (H_fq is not None and gptaq_beta > 0.0) else torch.zeros_like(W_work)
+            if hw_shift is not None:
+                rhs = rhs + hw_shift.float()
             delta = torch.cholesky_solve(rhs.T, L).T
-            # Clip GPTAQ shift to prevent outlier blowup on rare experts
-            lim = 0.15 * W_work.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
-            W_work.add_(delta.clamp(-lim, lim), alpha=gptaq_beta)
+            # Clip shift to prevent outlier blowup on rare experts
+            lim = 0.15 * max(gptaq_beta, 0.25) * W_work.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+            W_work.add_(delta.clamp(-lim, lim))
         except RuntimeError:
             pass
 
