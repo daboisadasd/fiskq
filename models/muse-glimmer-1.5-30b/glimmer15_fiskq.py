@@ -812,8 +812,8 @@ def run_stage1_tier(
             return (W_f.view(W_f.shape[0], -1, qk_m) * mul.unsqueeze(-1)).view_as(W_f).contiguous()
         return W_f
 
-    def _quant_v13(fmt_k: str, W_f: torch.Tensor, Hr_k: torch.Tensor, Hd_k: torch.Tensor, Heff_k: torch.Tensor, h_cache=None, hw_shift: torch.Tensor | None = None):
-        HW_k = torch.matmul(W_f, Heff_k)
+    def _quant_v13(fmt_k: str, W_f: torch.Tensor, Hr_k: torch.Tensor, Hd_k: torch.Tensor, Heff_k: torch.Tensor | None, h_cache=None, hw_shift: torch.Tensor | None = None, HW_precomputed: torch.Tensor | None = None):
+        HW_k = HW_precomputed if HW_precomputed is not None else torch.matmul(W_f, Heff_k)
         if hw_shift is not None:
             HW_k = HW_k + hw_shift
         if fmt_k in ("Q5_K", "Q6_K"):
@@ -956,8 +956,8 @@ def run_stage1_tier(
         Di = w_fp["ffn_down.weight"].shape[1]  # 19968
         sw_a2 = torch.zeros((Di,), device=dev, dtype=torch.float32)
         silu_gate_q_cache = torch.empty((n_seq, seq_len, Di), dtype=torch.bfloat16) if cache_sq_cpu else None
-        for s0 in range(0, n_seq, bs_d):
-            s1 = min(s0 + bs_d, n_seq)
+        for s0 in range(0, n_seq, bs):
+            s1 = min(s0 + bs, n_seq)
             hq_s = rms_norm(F_q[s0:s1].to(dev, non_blocking=True), w_q["ffn_norm.weight"], gg.rms_eps)
             sg_q = F.silu(F.linear(hq_s, w_q["ffn_gate.weight"]))
             if silu_gate_q_cache is not None:
@@ -992,7 +992,12 @@ def run_stage1_tier(
             q_linear("ffn_up.weight", Hr_f, Hd_f, Heff_f, h_cache=hc_f)
         del acc_ff, Hr_f, Hd_f, Heff_f, hc_f
 
-        # 4. FFN Down (Split-Half EB + H37 + V17 Sigma-Delta + bit-exact single-pass X_fp & sq cache!)
+        # 4. FFN Down (Split-Half EB + H37 + V17 Sigma-Delta + aggressive VRAM freeing to stay <11 GB on 16 GB WDDM!)
+        if vram_gb_s1 < 20.0:
+            for _k_drop in ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "attn_output.weight"):
+                w_fp.pop(_k_drop, None)
+                w_q.pop(_k_drop, None)
+            torch.cuda.empty_cache()
         acc_dn = v11.SplitHessianAccumulator(Di, dev)
         sd_dn = v11.SigmaDeltaAccumulator(D, Di, dev)
         sq_cache = torch.empty((n_seq, seq_len, Di), dtype=torch.bfloat16) if cache_sq_cpu else None
@@ -1023,21 +1028,36 @@ def run_stage1_tier(
             del silu_gate_q_cache
         sd_d_shift = sd_dn.hw_shift(beta=0.25)
         del sd_dn
+        w_dn_fp = w_fp["ffn_down.weight"]
+        del w_fp
+        if sq_cache is not None:
+            w_q = {"post_ffw_norm.weight": w_q["post_ffw_norm.weight"]}
         if sd_d_shift is not None and vram_gb_s1 < 20.0:
             sd_d_shift = sd_d_shift.cpu()
         torch.cuda.empty_cache()
         Hr_d, Hd_d, Heff_d, _ = acc_dn.finalize(gptaq_beta=0.25)
         del acc_dn
         torch.cuda.empty_cache()
-        if sd_d_shift is not None and sd_d_shift.device != dev:
-            sd_d_shift = sd_d_shift.to(dev)
-        q_linear("ffn_down.weight", Hr_d, Hd_d, Heff_d, hw_shift=sd_d_shift)
-        del Hr_d, Hd_d, Heff_d, sd_d_shift
+        gn_dn = f"blk.{il}.ffn_down.weight"
+        fmt_dn = alloc[gn_dn]
+        W_dn_f = _apply_boomerang_mul(gn_dn, w_dn_fp.float(), fmt_dn)
+        del w_dn_fp
+        HW_dn = torch.matmul(W_dn_f, Heff_d)
+        del Heff_d
+        if sd_d_shift is not None:
+            HW_dn.add_(sd_d_shift.to(dev))
+            del sd_d_shift
+        if vram_gb_s1 < 20.0:
+            torch.cuda.empty_cache()
+        raw_dn, W_dn_dec = _quant_v13(fmt_dn, W_dn_f, Hr_d, Hd_d, None, HW_precomputed=HW_dn)
+        writer.write_tensor(gn_dn, raw_dn.cpu())
+        w_q["ffn_down.weight"] = W_dn_dec.to(torch.bfloat16)
+        del W_dn_f, HW_dn, raw_dn, W_dn_dec, Hr_d, Hd_d
 
         # Advance quantized layer output X_q (X_fp already advanced bit-exactly in Loop 1!)
         if sq_cache is not None:
-            for s0 in range(0, n_seq, bs_d):
-                s1 = min(s0 + bs_d, n_seq)
+            for s0 in range(0, n_seq, bs):
+                s1 = min(s0 + bs, n_seq)
                 fq_in = F_q[s0:s1].to(dev, non_blocking=True)
                 sq_in = sq_cache[s0:s1].to(dev, non_blocking=True)
                 oq = rms_norm(F.linear(sq_in, w_q["ffn_down.weight"]), w_q["post_ffw_norm.weight"], gg.post_norm_eps)
@@ -1051,7 +1071,9 @@ def run_stage1_tier(
                 oq = rms_norm(F.linear(F.silu(F.linear(hq, w_q["ffn_gate.weight"])) * F.linear(hq, w_q["ffn_up.weight"]), w_q["ffn_down.weight"]), w_q["post_ffw_norm.weight"], gg.post_norm_eps)
                 X_q[s0:s1].copy_((fq_in + oq).cpu())
 
-        del w_fp, w_q, F_fp, F_q
+        del w_q, F_fp, F_q
+        if vram_gb_s1 < 20.0:
+            torch.cuda.empty_cache()
         if il % 4 == 0 or il == gg.n_layers - 1:
             print(f"  [Glimmer1.5 S1:{tier_name}] L{il:02d}/{gg.n_layers-1} in {time.time()-t_l:.1f}s (elapsed {(time.time()-t0)/60:.1f}m)", flush=True)
 
