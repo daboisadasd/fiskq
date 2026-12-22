@@ -1,6 +1,6 @@
 # FiskQ — Open-Source Single-GPU Stock-GGUF Quantization
 
-**FiskQ** *(Fisher-Knapsack Quantization)* is an open-source, single-GPU quantization engine and stock-GGUF model factory built as an at-home extension of the work pioneered by [**ISTA-DASLab (`GSQ+RCO`)**](https://huggingface.co/ISTA-DASLab) — it genuinely could not have been built without their research and open-source releases.
+**FiskQ** *(Fisher-Knapsack Quantization)* is an open-source, single-GPU quantization engine and stock-GGUF model factory built from the ground up and inspired by the 2-stage quantization research pioneered by [**ISTA-DASLab (`GSQ+RCO`, `GPTAQ`, `Qronos`)**](https://huggingface.co/ISTA-DASLab) — huge credit to their work and open-source releases.
 
 Every quant produced by FiskQ uses **100% standard GGML block formats** (`Q8_0` through `IQ1_M`, `MXFP4`, and native Blackwell `NVFP4`) and runs out of the box in stock **`llama.cpp`** (and standard GGUF frontends like Ollama / LM Studio), as well as **`Strata`**, **`vLLM`** (`vllm-gguf-plugin`), and **`SGLang`** (`--load-format gguf`) wherever the backend supports the model architecture — with **zero custom quantization formats or runtime forks**.
 
@@ -92,7 +92,7 @@ cd code && python quantize.py --tiers IQ3_XXS --out-dir ./out
 - **Contributions & New Model Adapters:** PRs, kernel speedups, and adapters for new MoE/dense architectures are warmly welcomed as long as they stay **100% stock-GGUF compatible** (no custom engine forks) and enforce the V11+ standard in [`models/README.md`](./models/README.md).
 - **Provided As-Is:** Released under the **Apache 2.0 License** ([`LICENSE`](./LICENSE) & [`NOTICE`](./NOTICE)) with no obligation to maintain or update. Individual quantized model weights follow their respective upstream base-model licenses.
 - **Simple Credit Request:** If you use FiskQ to produce your own quants or build on this code, a simple link back to [`github.com/daboisadasd/fiskq`](https://github.com/daboisadasd/fiskq) is greatly appreciated.
-- **Credits:** Special thanks first and foremost to [**ISTA-DASLab**](https://huggingface.co/ISTA-DASLab) (`GSQ+RCO`), whose research and open-source releases made this at-home single-GPU extension possible — and to `llama.cpp`, `Strata`, Qwen, Meta Superintelligence Labs, NVIDIA Nemotron Labs, Mistral AI, OpenBMB, **Unsloth**, and **bartowski**.
+- **Credits:** Special thanks first and foremost to [**ISTA-DASLab**](https://huggingface.co/ISTA-DASLab) (`GSQ+RCO`, `GPTAQ`, `Qronos`), whose research and open-source releases inspired FiskQ's 2-stage stock-GGUF architecture — and to `llama.cpp`, `Strata`, Qwen, Meta Superintelligence Labs, NVIDIA Nemotron Labs, Mistral AI, OpenBMB, **Unsloth**, and **bartowski**.
 
 ### Contact
 I'm currently open to roles in the AI field — feel free to reach out on Discord (**`x_ref`**) for more info, or to share quant ideas and feedback.
