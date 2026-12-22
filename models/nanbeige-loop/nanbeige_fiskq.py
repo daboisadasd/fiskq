@@ -1178,11 +1178,55 @@ def run_stage1_tier(
         w_fp["ffn_up.weight"] = wu_eq
         w_fp["ffn_down.weight"] = wd_eq
 
-        fg_projs = ["ffn_gate.weight", "ffn_up.weight"]
-        non_nv4_f = tuple(alloc[f"blk.{il}.{s}"] for s in fg_projs if alloc[f"blk.{il}.{s}"] != "NVFP4")
+        # Quantize ffn_gate first, then run train-MSE-gated SwiGLU Multiplicative Anti-Phase Co-Quantization on ffn_up!
+        fmt_fg = alloc[f"blk.{il}.ffn_gate.weight"]
+        fmt_fu = alloc[f"blk.{il}.ffn_up.weight"]
+        non_nv4_f = tuple(f for f in (fmt_fg, fmt_fu) if f != "NVFP4")
         hc_f = eng.prepare_projection_cache(Hr_f1, non_nv4_f) if non_nv4_f else None
-        for s in fg_projs:
-            w_q[s] = _quant_write(f"blk.{il}.{s}", alloc[f"blk.{il}.{s}"], w_fp[s].float(), Hr_f1, Hd_f1, Heff_f1, h_cache=hc_f).to(torch.bfloat16)
+        w_q["ffn_gate.weight"] = _quant_write(f"blk.{il}.ffn_gate.weight", fmt_fg, w_fp["ffn_gate.weight"].float(), Hr_f1, Hd_f1, Heff_f1, h_cache=hc_f).to(torch.bfloat16)
+        if fmt_fg in ("IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K", "IQ3_XXS", "Q3_K", "IQ3_S", "IQ4_XS", "Q4_K", "NVFP4"):
+            hq_ap_all = [
+                rms_norm(F_q_loops[lp][s0:min(s0 + bs, min(n_seq, 16))].to(dev), w_q["ffn_norm.weight"], gg.rms_eps)
+                for lp in range(gg.n_loops)
+                for s0 in range(0, min(n_seq, 16), bs)
+            ]
+            mid_ap = max(1, len(hq_ap_all) // 2)
+            hq_fit = hq_ap_all[:mid_ap]
+            hq_chk = hq_ap_all[mid_ap:] if len(hq_ap_all) > mid_ap else hq_ap_all
+            alpha_ap = v11.compute_swiglu_antiphase_scales(
+                w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], hq_fit
+            )
+            tname_u = f"blk.{il}.ffn_up.weight"
+            W_u_base = _apply_boomerang_mul(tname_u, w_fp["ffn_up.weight"].float(), fmt_fu)
+            W_u_anti = _apply_boomerang_mul(tname_u, w_fp["ffn_up.weight"].float() * alpha_ap.unsqueeze(1), fmt_fu)
+            if fmt_fu == "NVFP4":
+                assert nv_eng is not None
+                r_b, s2_b, wq_b = nv_eng.quantize_hessian_cdvp(W_u_base, Hr_f1, HW_target=torch.matmul(W_u_base, Heff_f1), sweeps=5)
+                r_a, s2_a, wq_a = nv_eng.quantize_hessian_cdvp(W_u_anti, Hr_f1, HW_target=torch.matmul(W_u_anti, Heff_f1), sweeps=5)
+                mse_b = v11.eval_swiglu_mse(w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], wq_b, hq_chk)
+                mse_a = v11.eval_swiglu_mse(w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], wq_a, hq_chk)
+                if mse_a < mse_b:
+                    writer.write_tensor(tname_u, r_a.cpu())
+                    writer.write_f32_scalar(nv4.scale_name_for(tname_u), s2_a)
+                    w_q["ffn_up.weight"] = wq_a.to(torch.bfloat16)
+                else:
+                    writer.write_tensor(tname_u, r_b.cpu())
+                    writer.write_f32_scalar(nv4.scale_name_for(tname_u), s2_b)
+                    w_q["ffn_up.weight"] = wq_b.to(torch.bfloat16)
+            else:
+                r_b, wq_b = _quant_one_tensor(fmt_fu, W_u_base, Hr_f1, Hd_f1, Heff_f1, h_cache=hc_f)
+                r_a, wq_a = _quant_one_tensor(fmt_fu, W_u_anti, Hr_f1, Hd_f1, Heff_f1, h_cache=hc_f)
+                mse_b = v11.eval_swiglu_mse(w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], wq_b, hq_chk)
+                mse_a = v11.eval_swiglu_mse(w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], wq_a, hq_chk)
+                if mse_a < mse_b:
+                    writer.write_tensor(tname_u, r_a.cpu())
+                    w_q["ffn_up.weight"] = wq_a.to(torch.bfloat16)
+                else:
+                    writer.write_tensor(tname_u, r_b.cpu())
+                    w_q["ffn_up.weight"] = wq_b.to(torch.bfloat16)
+            del hq_ap_all, hq_fit, hq_chk, alpha_ap, W_u_base, W_u_anti
+        else:
+            w_q["ffn_up.weight"] = _quant_write(f"blk.{il}.ffn_up.weight", fmt_fu, w_fp["ffn_up.weight"].float(), Hr_f1, Hd_f1, Heff_f1, h_cache=hc_f).to(torch.bfloat16)
         del acc_f1, Hr_f1, Hd_f1, Heff_f1, hc_f
 
         # Dual-Loop Post-SwiGLU Hessian for ffn_down
@@ -1230,6 +1274,19 @@ def run_stage1_tier(
         Hr_lm, Hd_lm, Heff_lm, _ = acc_lm.finalize(gptaq_beta=0.25)
         lm_fp = gg.load_tensor("output.weight", device="cpu", dtype=torch.bfloat16)
         fmt_lm = alloc["output.weight"]
+        # Train-gated Softmax-Shift Nullspace Centering (-u_pi) on untied output.weight (exact softmax invariance!)
+        if fmt_lm not in ("Q8_0", "BF16", "F16", "F32"):
+            h_lm_tr = rms_norm(X_fp_last[:2].to(dev), out_norm, gg.rms_eps).reshape(-1, gg.n_embd)
+            lm_chosen, lm_shifted, lm_pct = v11.select_softmax_nullspace_shift(
+                lm_fp,
+                h_lm_tr,
+                lambda wc: eng.quantize_imatrix_fast(fmt_lm, wc, Hd_lm)[1],
+                train_cache_path=cache_dir / "teacher_nanbeige_f07_train.pt",
+            )
+            if lm_shifted:
+                lm_fp = lm_chosen
+                print(f"[Nanbeige S1:{tier_name}] Softmax-Shift Nullspace (-u_pi) ACCEPTED on output.weight ({fmt_lm}, {lm_pct:+.2f}% train LM-head KL)", flush=True)
+            del h_lm_tr
         lm_chunks = []
         hc_lm = eng.prepare_projection_cache(Hr_lm, (fmt_lm,))
         for r0 in range(0, lm_fp.shape[0], 16384):
@@ -1836,7 +1893,8 @@ def run_stage2_tier(
             backup_cpu: dict[str, torch.Tensor] = {}
             tot_flips = 0
             cf_bs = 2
-            blk_step = 3 if vram_gb < 16.0 else 6
+            _vram_gb = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
+            blk_step = 3 if _vram_gb < 16.0 else 6
             for blk0 in range(0, gg.n_layers, blk_step):
                 blk1 = min(blk0 + blk_step, gg.n_layers)
                 w_params: dict[str, nn.Parameter] = {}

@@ -1444,7 +1444,53 @@ def run_stage1_tier(
         w_fp["ffn_up.weight"] = wu_eq
         w_fp["ffn_down.weight"] = wd_eq
 
-        _quant_proj_group(il, ["ffn_gate.weight", "ffn_up.weight"], w_fp, w_q, Hr_f1, Hd_f1, Heff_f1)
+        # Quantize ffn_gate first, then run train-MSE-gated SwiGLU Multiplicative Anti-Phase Co-Quantization on ffn_up!
+        _quant_proj_group(il, ["ffn_gate.weight"], w_fp, w_q, Hr_f1, Hd_f1, Heff_f1)
+        fmt_fg = alloc[f"blk.{il}.ffn_gate.weight"]
+        fmt_fu = alloc[f"blk.{il}.ffn_up.weight"]
+        if fmt_fg in ("IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K", "IQ3_XXS", "Q3_K", "IQ3_S", "IQ4_XS", "Q4_K", "NVFP4"):
+            hq_ap_all = [
+                rms_norm(F_q[s0:min(s0 + bs, min(n_seq, 16))].to(dev), w_q["post_attention_norm.weight"], gg.rms_eps)
+                for s0 in range(0, min(n_seq, 16), bs)
+            ]
+            mid_ap = max(1, len(hq_ap_all) // 2)
+            hq_fit = hq_ap_all[:mid_ap]
+            hq_chk = hq_ap_all[mid_ap:] if len(hq_ap_all) > mid_ap else hq_ap_all
+            alpha_ap = v11.compute_swiglu_antiphase_scales(
+                w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], hq_fit
+            )
+            tname_u = f"blk.{il}.ffn_up.weight"
+            W_u_base = _apply_boomerang_mul(tname_u, w_fp["ffn_up.weight"].float(), fmt_fu)
+            W_u_anti = _apply_boomerang_mul(tname_u, w_fp["ffn_up.weight"].float() * alpha_ap.unsqueeze(1), fmt_fu)
+            if fmt_fu == "NVFP4":
+                assert nv_eng is not None
+                r_b, s2_b, wq_b = nv_eng.quantize_hessian_cdvp(W_u_base, Hr_f1, HW_target=torch.matmul(W_u_base, Heff_f1), sweeps=5)
+                r_a, s2_a, wq_a = nv_eng.quantize_hessian_cdvp(W_u_anti, Hr_f1, HW_target=torch.matmul(W_u_anti, Heff_f1), sweeps=5)
+                mse_b = v11.eval_swiglu_mse(w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], wq_b, hq_chk)
+                mse_a = v11.eval_swiglu_mse(w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], wq_a, hq_chk)
+                if mse_a < mse_b:
+                    writer.write_tensor(tname_u, r_a.cpu())
+                    writer.write_f32_scalar(nv4.scale_name_for(tname_u), s2_a)
+                    w_q["ffn_up.weight"] = wq_a.to(torch.bfloat16)
+                else:
+                    writer.write_tensor(tname_u, r_b.cpu())
+                    writer.write_f32_scalar(nv4.scale_name_for(tname_u), s2_b)
+                    w_q["ffn_up.weight"] = wq_b.to(torch.bfloat16)
+            else:
+                hc_u = eng.prepare_projection_cache(Hr_f1, (fmt_fu,))
+                r_b, wq_b = _quant_one_tensor(eng, fmt_fu, W_u_base, Hr_f1, Hd_f1, Heff_f1, h_cache=hc_u)
+                r_a, wq_a = _quant_one_tensor(eng, fmt_fu, W_u_anti, Hr_f1, Hd_f1, Heff_f1, h_cache=hc_u)
+                mse_b = v11.eval_swiglu_mse(w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], wq_b, hq_chk)
+                mse_a = v11.eval_swiglu_mse(w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], wq_a, hq_chk)
+                if mse_a < mse_b:
+                    writer.write_tensor(tname_u, r_a.cpu())
+                    w_q["ffn_up.weight"] = wq_a.to(torch.bfloat16)
+                else:
+                    writer.write_tensor(tname_u, r_b.cpu())
+                    w_q["ffn_up.weight"] = wq_b.to(torch.bfloat16)
+            del hq_ap_all, hq_fit, hq_chk, alpha_ap, W_u_base, W_u_anti
+        else:
+            _quant_proj_group(il, ["ffn_up.weight"], w_fp, w_q, Hr_f1, Hd_f1, Heff_f1)
         del acc_f1, Hr_f1, Hd_f1, Heff_f1
 
         # Exact H37 post-SwiGLU Hessian for ffn_down
@@ -1504,6 +1550,19 @@ def run_stage1_tier(
             print(f"[Qwen3.5 S1:{tier_name}] V14-A re-packing tied token_embd.weight ({alloc[tname_lm]}) with correlated H_lm + GPTAQ + Qronos + H11...", flush=True)
         lm_fp = gg.load_tensor(tname_lm, device="cpu", dtype=torch.bfloat16)
         fmt_lm = alloc[tname_lm]
+        # Train-gated Softmax-Shift Nullspace Centering (-u_pi) on untied output.weight (exact softmax invariance!)
+        if gg.has_output and fmt_lm not in ("Q8_0", "BF16", "F16", "F32"):
+            h_lm_tr = rms_norm(X_fp[:2].to(dev), out_norm, gg.rms_eps).reshape(-1, gg.n_embd)
+            lm_chosen, lm_shifted, lm_pct = v11.select_softmax_nullspace_shift(
+                lm_fp,
+                h_lm_tr,
+                lambda wc: eng.quantize_imatrix_fast(fmt_lm, wc, Hd_u)[1],
+                train_cache_path=cache_dir / "teacher_qwen35_f07_train.pt",
+            )
+            if lm_shifted:
+                lm_fp = lm_chosen
+                print(f"[Qwen3.5 S1:{tier_name}] Softmax-Shift Nullspace (-u_pi) ACCEPTED on output.weight ({fmt_lm}, {lm_pct:+.2f}% train LM-head KL)", flush=True)
+            del h_lm_tr
         lm_chunks = []
         h_cache_lm = eng.prepare_projection_cache(Hr_u, (fmt_lm,))
         for r0 in range(0, lm_fp.shape[0], 16384):
