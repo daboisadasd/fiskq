@@ -242,8 +242,10 @@ def main():
         _, dev_kl_base, dev_kl_s1 = g15.run_stage2_tier(s1_gguf, cache_dir, out_gguf=final_gguf, steps=args.stage2_steps)
 
         if cfg.get("boomerang", False) and dev_kl_base < dev_kl_s1 * 0.995:
+            ratios_p = out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}-boom-ratios.pt"
             print(f"[Glimmer1.5 Boomerang:{tier}] Extracting d_s2/d_s1 ratios and re-running Stage 1 -> Stage 2...", flush=True)
             ratios = g15.extract_boomerang_scale_ratios(s1_gguf, final_gguf)
+            g15.torch.save(ratios, ratios_p)
             if s1_gguf.exists():
                 s1_gguf.unlink()
             s1_b = out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}-S1-boom.gguf"
@@ -259,6 +261,8 @@ def main():
                     s2_b.unlink()
             if s1_b.exists():
                 s1_b.unlink()
+            if ratios_p.exists():
+                ratios_p.unlink()
 
         if s1_gguf.exists():
             s1_gguf.unlink()

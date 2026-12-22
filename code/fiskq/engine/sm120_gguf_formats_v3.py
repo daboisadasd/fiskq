@@ -275,31 +275,136 @@ extern "C" __global__ void fit_packed_fields(
     if (q5) mins[g] = win_m;
 }
 
+extern "C" __global__ void scale_grad_bf16_k(
+    const unsigned short* __restrict__ dW,
+    const unsigned short* __restrict__ base_a,
+    const unsigned short* __restrict__ base_b,
+    const float* __restrict__ s_d,
+    const float* __restrict__ s_dm,
+    float* __restrict__ g_sd,
+    float* __restrict__ g_sm,
+    int n_sb_tot, int qk, int has_split, int accumulate
+) {
+    const int sb = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (sb >= n_sb_tot) return;
+    const int lane = threadIdx.x & 31;
+    const long long off = (long long)sb * qk;
+    float acc_a = 0.0f, acc_b = 0.0f;
+    for (int i = lane; i < qk; i += 32) {
+        float dw = __uint_as_float(((unsigned int)dW[off + i]) << 16);
+        float ba = __uint_as_float(((unsigned int)base_a[off + i]) << 16);
+        acc_a = fmaf(dw, ba, acc_a);
+        if (has_split) {
+            float bb = __uint_as_float(((unsigned int)base_b[off + i]) << 16);
+            acc_b = fmaf(dw, bb, acc_b);
+        }
+    }
+    #pragma unroll
+    for (int m = 16; m > 0; m >>= 1) {
+        acc_a += __shfl_down_sync(0xffffffff, acc_a, m);
+        if (has_split) acc_b += __shfl_down_sync(0xffffffff, acc_b, m);
+    }
+    if (lane == 0) {
+        float sd = s_d[sb];
+        float va = (sd >= 0.5f && sd <= 2.0f) ? acc_a : 0.0f;
+        if (accumulate) g_sd[sb] += va; else g_sd[sb] = va;
+        if (has_split) {
+            float sm = s_dm[sb];
+            float vb = (sm >= 0.5f && sm <= 2.0f) ? acc_b : 0.0f;
+            if (accumulate) g_sm[sb] += vb; else g_sm[sb] = vb;
+        }
+    }
+}
+
 extern "C" __global__ void search_even_parity(
-    const float* weights, const float* importance, const float* scales,
-    const unsigned char* grid, void* indices, unsigned char* signs, float* nums, float* dens,
+    const float* __restrict__ weights, const float* __restrict__ importance, const float* __restrict__ scales,
+    const unsigned char* __restrict__ grid, void* indices, unsigned char* signs, float* nums, float* dens,
     int rows, int blocks, int subgroups, int entries, int width) {
+    __shared__ unsigned char s_grid[4096];
+    const int grid_bytes = entries * width;
+    if (grid_bytes <= 4096) {
+        for (int idx = threadIdx.x; idx < grid_bytes; idx += blockDim.x) {
+            s_grid[idx] = grid[idx];
+        }
+    }
+    __syncthreads();
+
     const long long group = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (group >= (long long)rows * blocks * 32) return;
     const int offset = (group % (blocks * 32)) * 8;
     const float scale = scales[(group / 32) * subgroups + (group % 32) / (32 / subgroups)];
+    const long long wbase = group * 8;
+
+    const float4 w0 = reinterpret_cast<const float4*>(weights + wbase)[0];
+    const float4 w1 = reinterpret_cast<const float4*>(weights + wbase)[1];
+    const float4 i0 = reinterpret_cast<const float4*>(importance + offset)[0];
+    const float4 i1 = reinterpret_cast<const float4*>(importance + offset)[1];
+
+    unsigned int mask =
+        ((unsigned)(w0.x < 0.0f) << 0) | ((unsigned)(w0.y < 0.0f) << 1) |
+        ((unsigned)(w0.z < 0.0f) << 2) | ((unsigned)(w0.w < 0.0f) << 3) |
+        ((unsigned)(w1.x < 0.0f) << 4) | ((unsigned)(w1.y < 0.0f) << 5) |
+        ((unsigned)(w1.z < 0.0f) << 6) | ((unsigned)(w1.w < 0.0f) << 7);
+
+    const float iw0 = i0.x * fabsf(w0.x), iw1 = i0.y * fabsf(w0.y), iw2 = i0.z * fabsf(w0.z), iw3 = i0.w * fabsf(w0.w);
+    const float iw4 = i1.x * fabsf(w1.x), iw5 = i1.y * fabsf(w1.y), iw6 = i1.z * fabsf(w1.z), iw7 = i1.w * fabsf(w1.w);
+
+    if (width == 8 && grid_bytes <= 4096) {
+        const unsigned long long* __restrict__ g64 = reinterpret_cast<const unsigned long long*>(s_grid);
+        float best0 = 3.4028234e38f, best1 = 3.4028234e38f;
+        float num0 = 0.0f, den0 = 0.0f, num1 = 0.0f, den1 = 0.0f;
+        int code0 = 0, code1 = 0, flip1 = 0;
+        for (int c = 0; c < entries; ++c) {
+            unsigned long long cw = g64[c];
+            unsigned int lo = (unsigned int)cw;
+            unsigned int hi = (unsigned int)(cw >> 32);
+            float num = 0.0f, den = 0.0f, cheapest = 3.4028234e38f;
+            int flip = 0;
+            unsigned int v;
+            float m, t;
+            v = lo & 0xFFu;         m = (float)v; t = iw0 * m; num += t; den += i0.x * m * m; if (t < cheapest) { cheapest = t; flip = 1; }
+            v = (lo >> 8) & 0xFFu;  m = (float)v; t = iw1 * m; num += t; den += i0.y * m * m; if (t < cheapest) { cheapest = t; flip = 2; }
+            v = (lo >> 16) & 0xFFu; m = (float)v; t = iw2 * m; num += t; den += i0.z * m * m; if (t < cheapest) { cheapest = t; flip = 4; }
+            v = (lo >> 24);         m = (float)v; t = iw3 * m; num += t; den += i0.w * m * m; if (t < cheapest) { cheapest = t; flip = 8; }
+            v = hi & 0xFFu;         m = (float)v; t = iw4 * m; num += t; den += i1.x * m * m; if (t < cheapest) { cheapest = t; flip = 16; }
+            v = (hi >> 8) & 0xFFu;  m = (float)v; t = iw5 * m; num += t; den += i1.y * m * m; if (t < cheapest) { cheapest = t; flip = 32; }
+            v = (hi >> 16) & 0xFFu; m = (float)v; t = iw6 * m; num += t; den += i1.z * m * m; if (t < cheapest) { cheapest = t; flip = 64; }
+            v = (hi >> 24);         m = (float)v; t = iw7 * m; num += t; den += i1.w * m * m; if (t < cheapest) { cheapest = t; flip = 128; }
+            float cost0 = scale * (scale * den - 2.0f * num);
+            if (cost0 < best0) { best0 = cost0; num0 = num; den0 = den; code0 = c; }
+            float adj1 = num - 2.0f * cheapest;
+            float cost1 = scale * (scale * den - 2.0f * adj1);
+            if (cost1 < best1) { best1 = cost1; num1 = adj1; den1 = den; code1 = c; flip1 = flip; }
+        }
+        int odd = __popc(mask) & 1;
+        int win_code = odd ? code1 : code0;
+        if (entries > 256) ((short*)indices)[group] = (short)win_code;
+        else ((unsigned char*)indices)[group] = (unsigned char)win_code;
+        nums[group] = odd ? num1 : num0;
+        dens[group] = odd ? den1 : den0;
+        signs[group] = (mask ^ (odd ? flip1 : 0)) & 127;
+        return;
+    }
+
+    const unsigned char* __restrict__ gptr = (grid_bytes <= 4096) ? s_grid : grid;
     const int parts = 8 / width;
     float best[2][2], numerator[2][2], denominator[2][2];
     int code[2][2], bit[2][2];
-    unsigned int mask = 0;
-    for (int j = 0; j < 8; ++j) mask |= (unsigned)(weights[group*8+j] < 0) << j;
+    float imp_r[8] = {i0.x, i0.y, i0.z, i0.w, i1.x, i1.y, i1.z, i1.w};
+    float iw_abs_r[8] = {iw0, iw1, iw2, iw3, iw4, iw5, iw6, iw7};
     for (int part = 0; part < parts; ++part) {
         best[part][0] = best[part][1] = 3.4028234e38f;
+        const int pbase = part * width;
         for (int c = 0; c < entries; ++c) {
-            float num = 0, den = 0, cheapest = 3.4028234e38f;
+            float num = 0.0f, den = 0.0f, cheapest = 3.4028234e38f;
             int flip = 0;
+            const int cbase = c * width;
             for (int k = 0; k < width; ++k) {
-                int j = part * width + k;
-                float mag = grid[c*width+k];
-                float iw = importance[offset+j];
-                float term = iw * fabsf(weights[group*8+j]) * mag;
+                int j = pbase + k;
+                float mag = (float)gptr[cbase + k];
+                float term = iw_abs_r[j] * mag;
                 num += term;
-                den += iw * mag * mag;
+                den += imp_r[j] * mag * mag;
                 if (term < cheapest) { cheapest = term; flip = 1 << j; }
             }
             for (int changed = 0; changed < 2; ++changed) {
@@ -4133,6 +4238,7 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                 ("fn_iq3s_v3",   b"iq3s_superblock_cd_v3"),
                 ("fn_iq4xs_v3",  b"iq4xs_superblock_cd_v3"),
                 ("fn_q4k_v3",    b"q4k_superblock_cd_v3"),
+                ("fn_scale_grad_bf16", b"scale_grad_bf16_k"),
             ]
             for attr, sym in names:
                 fn = ctypes.c_void_p()
@@ -4838,6 +4944,52 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
             same = eq_r if same is None else (same & eq_r)
         return (~same).to(torch.uint8).contiguous()
 
+    @torch.no_grad()
+    def accumulate_scale_grad_bf16(
+        self,
+        dW_bf16: torch.Tensor,
+        base_a_bf16: torch.Tensor,
+        base_b_bf16: torch.Tensor | None,
+        s_d: torch.nn.Parameter,
+        s_dm: torch.nn.Parameter | None,
+        qk: int,
+    ) -> None:
+        """Fused NVRTC BF16->FP32 superblock scale gradient dot-product with exact clamp(0.5, 2.0) mask."""
+        has_split = (s_dm is not None and base_b_bf16 is not None)
+        n_sb_tot = int(s_d.numel())
+        dW_c = dW_bf16.contiguous()
+        ba_c = base_a_bf16.contiguous()
+        bb_c = base_b_bf16.contiguous() if has_split else None
+        acc_flag = 1 if (s_d.grad is not None) else 0
+        if s_d.grad is None:
+            s_d.grad = torch.empty_like(s_d)
+        if has_split:
+            if s_dm.grad is None:
+                s_dm.grad = torch.zeros_like(s_dm) if acc_flag else torch.empty_like(s_dm)
+        args = [
+            ctypes.c_uint64(dW_c.data_ptr()),
+            ctypes.c_uint64(ba_c.data_ptr()),
+            ctypes.c_uint64(bb_c.data_ptr() if bb_c is not None else 0),
+            ctypes.c_uint64(s_d.data_ptr()),
+            ctypes.c_uint64(s_dm.data_ptr() if has_split else 0),
+            ctypes.c_uint64(s_d.grad.data_ptr()),
+            ctypes.c_uint64(s_dm.grad.data_ptr() if has_split else 0),
+            ctypes.c_int(n_sb_tot),
+            ctypes.c_int(int(qk)),
+            ctypes.c_int(1 if has_split else 0),
+            ctypes.c_int(acc_flag),
+        ]
+        argv = (ctypes.c_void_p * len(args))(*(ctypes.addressof(p) for p in args))
+        stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+        warps_per_blk = 8
+        grid_x = (n_sb_tot + warps_per_blk - 1) // warps_per_blk
+        with torch.cuda.device(self.device):
+            rc = self.base_kernels.cuda.cuLaunchKernel(
+                self.fn_scale_grad_bf16, grid_x, 1, 1, warps_per_blk * 32, 1, 1, 0, stream, argv, None
+            )
+        if rc:
+            raise RuntimeError(f"scale_grad_bf16_k launch failed: {rc}")
+
     def _initial_fields84_single_sb(self, fmt, weights_3d, diagonals_2d, initialize):
         """Part 1 #4: Dedicated 1-superblock batched initializer (zero sb_order / col_perm / gather)."""
         batch, rows, _ = weights_3d.shape
@@ -5008,6 +5160,7 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                     if fmt == "IQ2_S":
                         return base5.unpack_iq2_s(base5.pack_iq2_s(q, s, l, d), self.grid2s_f32)
                     return base5.unpack_iq3_s(base5.pack_iq3_s(q, s, l, d), self.grid3s_f32)
+                G_all = None
                 for sw in range(sweeps):
                     is_last = (sw == sweeps - 1)
                     cur_active = base_active if (parity and is_last) else ord_active
@@ -5015,9 +5168,10 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                         if parity and not is_last:
                             continue
                         break
-                    W_cur = _deq()
-                    G_all = torch.mm(W_cur, H_p).sub_(HW_p)
-                    del W_cur
+                    if G_all is None:
+                        W_cur = _deq()
+                        G_all = torch.mm(W_cur, H_p).sub_(HW_p)
+                        del W_cur
                     prev_state = (q.clone(), s.clone(), l.clone(), d.clone()) if sw < sweeps - 1 else None
                     kargs = [
                         ctypes.c_uint64(H_p.data_ptr()), ctypes.c_uint64(G_all.data_ptr()),
@@ -5037,6 +5191,8 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                     if prev_state is not None:
                         ch_u8 = self._row_changed_u8((q, s, l, d), prev_state, d_out)
                         ord_active = ch_u8 if ord_active is None else (ord_active & ch_u8)
+                        if bool(ch_u8.any().item()):
+                            G_all.addmm_(D_sb, H_p)
                 if fmt == "IQ3_XXS":
                     raw = core.pack_iq3_xxs(q, s, l, d)
                     return raw, core.unpack_iq3_xxs(raw, self.grid3xxs_f32, self.ksigns_sgn)
@@ -5055,12 +5211,14 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
             if fmt == "IQ4_XS":
                 q, l, d = self._imatrix_iq4xs_v3(W_fp32, H_diag, iters=4)
                 d = d.to(torch.float16).float().contiguous()
+                G_all = None
                 for sw in range(sweeps):
                     if ord_active is not None and not bool(ord_active.any().item()):
                         break
-                    W_cur = base5.unpack_iq4_xs(base5.pack_iq4_xs(q, l, d), self.kv4_f32)
-                    G_all = torch.mm(W_cur, H_p).sub_(HW_p)
-                    del W_cur
+                    if G_all is None:
+                        W_cur = base5.unpack_iq4_xs(base5.pack_iq4_xs(q, l, d), self.kv4_f32)
+                        G_all = torch.mm(W_cur, H_p).sub_(HW_p)
+                        del W_cur
                     prev_state = (q.clone(), l.clone(), d.clone()) if sw < sweeps - 1 else None
                     self._launch(self.fn_iq4xs_v3, d_out, [
                         ctypes.c_uint64(H_p.data_ptr()), ctypes.c_uint64(G_all.data_ptr()),
@@ -5073,6 +5231,8 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                     if prev_state is not None:
                         ch_u8 = self._row_changed_u8((q, l, d), prev_state, d_out)
                         ord_active = ch_u8 if ord_active is None else (ord_active & ch_u8)
+                        if bool(ch_u8.any().item()):
+                            G_all.addmm_(D_sb, H_p)
                 raw = base5.pack_iq4_xs(q, l, d)
                 return raw, base5.unpack_iq4_xs(raw, self.kv4_f32)
 
@@ -5080,12 +5240,14 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                 q, sc, m, d, dm = self._imatrix_q4k_v3(W_fp32, H_diag, iters=4)
                 d = d.to(torch.float16).float().contiguous()
                 dm = dm.to(torch.float16).float().contiguous()
+                G_all = None
                 for sw in range(sweeps):
                     if ord_active is not None and not bool(ord_active.any().item()):
                         break
-                    W_cur = f2.unpack_q4_k(f2.pack_q4_k(q, sc, m, d, dm))
-                    G_all = torch.mm(W_cur, H_p).sub_(HW_p)
-                    del W_cur
+                    if G_all is None:
+                        W_cur = f2.unpack_q4_k(f2.pack_q4_k(q, sc, m, d, dm))
+                        G_all = torch.mm(W_cur, H_p).sub_(HW_p)
+                        del W_cur
                     prev_state = (q.clone(), sc.clone(), m.clone(), d.clone(), dm.clone()) if sw < sweeps - 1 else None
                     self._launch(self.fn_q4k_v3, d_out, [
                         ctypes.c_uint64(H_p.data_ptr()), ctypes.c_uint64(G_all.data_ptr()),
@@ -5098,6 +5260,8 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                     if prev_state is not None:
                         ch_u8 = self._row_changed_u8((q, sc, m, d, dm), prev_state, d_out)
                         ord_active = ch_u8 if ord_active is None else (ord_active & ch_u8)
+                        if bool(ch_u8.any().item()):
+                            G_all.addmm_(D_sb, H_p)
                 raw = f2.pack_q4_k(q, sc, m, d, dm)
                 return raw, f2.unpack_q4_k(raw)
 

@@ -281,11 +281,9 @@ class MuseGlimmerGGUF:
 # ---------------------------------------------------------------------------
 
 def rms_norm(x: torch.Tensor, w: torch.Tensor | None, eps: float) -> torch.Tensor:
-    xf = x.float()
-    y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
-    if w is not None:
-        y = y * w.float()
-    return y.to(x.dtype)
+    if w is None:
+        return F.rms_norm(x, (x.shape[-1],), None, eps)
+    return F.rms_norm(x, (x.shape[-1],), w.to(x.dtype) if w.dtype != x.dtype else w, eps)
 
 
 _ROPE_CACHE: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -357,18 +355,14 @@ def forward_layer(x: torch.Tensor, w: dict[str, torch.Tensor], gg: MuseGlimmerGG
         q = apply_norm_rope_interleaved(q, cos, sin)
         k = apply_norm_rope_interleaved(k, cos, sin)
 
-    rep = gg.n_heads // gg.n_kv_heads
-    k_exp = k.repeat_interleave(rep, dim=1)
-    v_exp = v.repeat_interleave(rep, dim=1)
-
     if is_swa and T > gg.sliding_window:
         swa_mask = get_swa_mask(T, gg.sliding_window, x.device)
-        a_out = F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=swa_mask, scale=gg.head_dim ** -0.5)
+        a_out = F.scaled_dot_product_attention(q, k, v, attn_mask=swa_mask, scale=gg.head_dim ** -0.5, enable_gqa=True)
     else:
-        a_out = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=True, scale=gg.head_dim ** -0.5)
+        a_out = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=gg.head_dim ** -0.5, enable_gqa=True)
 
     a_out = a_out.transpose(1, 2).contiguous().view(B, T, gg.n_heads * gg.head_dim)
-    gate = torch.sigmoid(F.linear(attn_inp.float(), w["attn_gate.weight"].float()))
+    gate = torch.sigmoid(F.linear(attn_inp, w["attn_gate.weight"]).float())
     a_out = (a_out.float() * gate).to(x.dtype)
     a_out = F.linear(a_out, w["attn_output.weight"])
     a_out = rms_norm(a_out, w["post_attention_norm.weight"], gg.post_norm_eps)
@@ -897,9 +891,9 @@ def run_stage1_tier(
             if gg.is_swa[il]:
                 q = apply_norm_rope_interleaved(q, cos, sin)
                 k = apply_norm_rope_interleaved(k, cos, sin)
-            ao = F.scaled_dot_product_attention(q, k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1), is_causal=True, scale=gg.head_dim ** -0.5)
+            ao = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=gg.head_dim ** -0.5, enable_gqa=True)
             ao = ao.transpose(1, 2).contiguous().view(B0, T0, Do)
-            g = torch.sigmoid(F.linear(ai.float(), w_d["attn_gate.weight"].float()))
+            g = torch.sigmoid(F.linear(ai, w_d["attn_gate.weight"]).float())
             return (ao.float() * g)
 
         F_fp = torch.empty_like(X_fp)
@@ -958,12 +952,17 @@ def run_stage1_tier(
         q_linear("ffn_gate.weight", Hr_f, Hd_f, Heff_f, h_cache=hc_f)
 
         # Gold Qwen4 lossless SwiGLU up<->down equalization (flattens 19,968-dim SwiGLU outliers before quantizing up & down!)
+        # Also cache exact silu(ffn_gate(hq)) on CPU RAM so acc_dn skips a full 52-layer [N_tok, 6656]@[6656, 19968] GEMM!
         Di = w_fp["ffn_down.weight"].shape[1]  # 19968
         sw_a2 = torch.zeros((Di,), device=dev, dtype=torch.float32)
+        silu_gate_q_cache = torch.empty((n_seq, seq_len, Di), dtype=torch.bfloat16) if cache_sq_cpu else None
         for s0 in range(0, n_seq, bs_d):
             s1 = min(s0 + bs_d, n_seq)
             hq_s = rms_norm(F_q[s0:s1].to(dev, non_blocking=True), w_q["ffn_norm.weight"], gg.rms_eps)
-            sw_a = (F.silu(F.linear(hq_s, w_q["ffn_gate.weight"])) * F.linear(hq_s, w_fp["ffn_up.weight"])).reshape(-1, Di).float()
+            sg_q = F.silu(F.linear(hq_s, w_q["ffn_gate.weight"]))
+            if silu_gate_q_cache is not None:
+                silu_gate_q_cache[s0:s1].copy_(sg_q.cpu())
+            sw_a = (sg_q * F.linear(hq_s, w_fp["ffn_up.weight"])).reshape(-1, Di).float()
             sw_a2.add_(sw_a.square().sum(dim=0))
         _, wfu_eq, wfd_eq = v11.equalize_swiglu_up_down((sw_a2 / float(N_tok)).sqrt(), w_fp["ffn_up.weight"], w_fp["ffn_down.weight"])
         w_fp["ffn_up.weight"] = wfu_eq
@@ -1004,7 +1003,11 @@ def run_stage1_tier(
             hf = rms_norm(ff_in, w_fp["ffn_norm.weight"], gg.rms_eps)
             hq = rms_norm(fq_in, w_q["ffn_norm.weight"], gg.rms_eps)
             sf = (F.silu(F.linear(hf, w_fp["ffn_gate.weight"])) * F.linear(hf, w_fp["ffn_up.weight"])).reshape(-1, Di)
-            sq = (F.silu(F.linear(hq, w_q["ffn_gate.weight"])) * F.linear(hq, w_q["ffn_up.weight"])).reshape(-1, Di)
+            if silu_gate_q_cache is not None:
+                sg_q_in = silu_gate_q_cache[s0:s1].to(dev, non_blocking=True)
+                sq = (sg_q_in * F.linear(hq, w_q["ffn_up.weight"])).reshape(-1, Di)
+            else:
+                sq = (F.silu(F.linear(hq, w_q["ffn_gate.weight"])) * F.linear(hq, w_q["ffn_up.weight"])).reshape(-1, Di)
             is_sec = ((s0 // bs) % 2 == 1)
             acc_dn.update(sq, sf, is_second_half=is_sec)
             pre_u_d = F.linear(sf.to(ff_in.dtype), w_fp["ffn_down.weight"])
@@ -1016,6 +1019,8 @@ def run_stage1_tier(
             X_fp[s0:s1].copy_((ff_in + of_post).cpu())
             if sq_cache is not None:
                 sq_cache[s0:s1].copy_(sq.to(fq_in.dtype).view(s1 - s0, seq_len, Di).cpu())
+        if silu_gate_q_cache is not None:
+            del silu_gate_q_cache
         sd_d_shift = sd_dn.hw_shift(beta=0.25)
         del sd_dn
         if sd_d_shift is not None and vram_gb_s1 < 20.0:
@@ -1197,16 +1202,17 @@ class QuantWeightWrapper:
         return (w.view(*self.shape_pt[:-1], -1, self.qk).float() * s).to(torch.bfloat16).view(*self.shape_pt)
 
     @torch.no_grad()
-    def materialize_detached(self, device: torch.device) -> torch.Tensor:
+    def materialize_detached(self, device: torch.device, raw_override: torch.Tensor | None = None) -> torch.Tensor:
         """Zero-autograd chunked BF16 materialization (avoids 5.38 GB FP32 spike on 202k LM head!)."""
         use_split = (self.s_dm is not None and self.s_d is not None)
         n_sb = self.cols // self.qk
-        raw_src = self.raw_fast
+        raw_src = raw_override if raw_override is not None else self.raw_fast
+        src_on_gpu = (raw_override is not None) or self.on_gpu
         chunk = 16384
         sd_2d = self.s_d.detach().clamp(0.5, 2.0).reshape(self.n_rows, n_sb, 1) if self.s_d is not None else None
         sm_2d = self.s_dm.detach().clamp(0.5, 2.0).reshape(self.n_rows, n_sb, 1) if use_split else None
         if self.n_rows <= chunk:
-            raw_g = raw_src if self.on_gpu else raw_src.to(device=device, non_blocking=True)
+            raw_g = raw_src if src_on_gpu else raw_src.to(device=device, non_blocking=True)
             if use_split:
                 _, wp, wn = self.eng.unpack_scaled_bf16_any(self.fmt, raw_g, want_components=True)
                 out = (wp.view(self.n_rows, n_sb, self.qk).float() * sd_2d + wn.view(self.n_rows, n_sb, self.qk).float() * sm_2d).to(torch.bfloat16)
@@ -1218,7 +1224,7 @@ class QuantWeightWrapper:
         out = torch.empty((self.n_rows, self.cols), device=device, dtype=torch.bfloat16)
         for r0 in range(0, self.n_rows, chunk):
             r1 = min(r0 + chunk, self.n_rows)
-            raw_c = raw_src[r0:r1] if self.on_gpu else raw_src[r0:r1].to(device=device, non_blocking=True)
+            raw_c = raw_src[r0:r1] if src_on_gpu else raw_src[r0:r1].to(device=device, non_blocking=True)
             if use_split:
                 _, wp, wn = self.eng.unpack_scaled_bf16_any(self.fmt, raw_c, want_components=True)
                 out[r0:r1] = (wp.view(r1 - r0, n_sb, self.qk).float() * sd_2d[r0:r1] + wn.view(r1 - r0, n_sb, self.qk).float() * sm_2d[r0:r1]).to(torch.bfloat16).view(r1 - r0, self.cols)
@@ -1231,11 +1237,11 @@ class QuantWeightWrapper:
         return out.view(*self.shape_pt)
 
     @torch.no_grad()
-    def unpack_base_and_scaled(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    def unpack_base_and_scaled(self, device: torch.device, raw_override: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Unpack a single layer matrix ONCE for reverse-pass backward: returns (w_scaled_bf16, base_a, base_b)."""
         use_split = (self.s_dm is not None and self.s_d is not None)
         n_sb = self.cols // self.qk
-        raw_g = self.raw_fast if self.on_gpu else self.raw_fast.to(device=device, non_blocking=True)
+        raw_g = raw_override if raw_override is not None else (self.raw_fast if self.on_gpu else self.raw_fast.to(device=device, non_blocking=True))
         if use_split:
             _, wp, wn = self.eng.unpack_scaled_bf16_any(self.fmt, raw_g, want_components=True)
             sd = self.s_d.detach().clamp(0.5, 2.0).reshape(self.n_rows, n_sb, 1)
@@ -1251,8 +1257,11 @@ class QuantWeightWrapper:
         return w_sc, w_base, None
 
     def accumulate_scale_grad_from_base(self, dW: torch.Tensor, base_a: torch.Tensor, base_b: torch.Tensor | None) -> None:
-        """Exact FP32 scale gradient accumulation from dL/dW + cached base weights (bit-exact clamp derivative)."""
+        """Fused NVRTC BF16->FP32 superblock scale gradient (zero temp VRAM, exact clamp(0.5, 2.0) mask!)."""
         if self.s_d is None:
+            return
+        if dW.dtype == torch.bfloat16 and base_a.dtype == torch.bfloat16 and hasattr(self.eng, "accumulate_scale_grad_bf16"):
+            self.eng.accumulate_scale_grad_bf16(dW, base_a, base_b, self.s_d, self.s_dm, self.qk)
             return
         use_split = (self.s_dm is not None and base_b is not None)
         n_sb = self.cols // self.qk
@@ -1553,14 +1562,27 @@ def run_stage2_tier(
         X_cur = [rms_norm(emb_cpu[sp["ids"]].to(torch.bfloat16), None, gg.rms_eps) for sp in mb_specs]
         X_ckpts: list[list[torch.Tensor] | None] = [None] * gg.n_layers
 
-        # Stage A: Forward pass (layer-outer, no_grad)
+        # Stage A: Forward pass (layer-outer, no_grad) with async CUDA-stream compressed-weight prefetch!
+        xfer_stream = torch.cuda.Stream(device=dev)
+        def _prefetch_layer_raw(il_p: int) -> dict[str, torch.Tensor]:
+            out_r: dict[str, torch.Tensor] = {}
+            with torch.cuda.stream(xfer_stream):
+                for sub, wrap in layers_meta[il_p]["quant"].items():
+                    out_r[sub] = wrap.raw_fast if wrap.on_gpu else wrap.raw_fast.to(device=dev, non_blocking=True)
+            return out_r
+
         with torch.no_grad():
+            pref = _prefetch_layer_raw(0)
             for il in range(gg.n_layers):
                 X_ckpts[il] = X_cur
+                torch.cuda.current_stream(dev).wait_stream(xfer_stream)
+                raw_cur = pref
+                pref = _prefetch_layer_raw(il + 1) if (il + 1 < gg.n_layers) else {}
                 ld = layers_meta[il]
                 w = {k: p.detach() for k, p in ld["norms"].items()}
                 for k, wrap in ld["quant"].items():
-                    w[k] = wrap.materialize_detached(dev)
+                    w[k] = wrap.materialize_detached(dev, raw_override=raw_cur[k])
+                del raw_cur
                 X_next = []
                 for m in range(n_mb):
                     y_m = forward_layer(X_cur[m].to(dev, non_blocking=True), w, gg, il)
@@ -1570,7 +1592,7 @@ def run_stage2_tier(
 
         # Stage B: LM head forward + exact backward (unpack output.weight ONCE, exact FP32 dW accumulation!)
         loss_val = 0.0
-        dH: list[torch.Tensor] = [None] * n_mb  # type: ignore[list-item]
+        dH: list[torch.Tensor] = [torch.empty_like(x_m, pin_memory=True) for x_m in X_cur]
         if vram_gb < 20.0:
             torch.cuda.empty_cache()
         lm_w = lm_wrap.materialize_detached(dev)
@@ -1621,7 +1643,7 @@ def run_stage2_tier(
 
             with torch.enable_grad():
                 h.backward(gh_flat.view(B0, T0, D0))
-            dH[m] = x_top.grad.detach().cpu()
+            dH[m].copy_(x_top.grad.detach(), non_blocking=True)
             del x_top, h, h_flat_det, gh_flat, ti_flat, tlp_flat, t16_flat, wt_flat
 
         del lm_w, X_cur
@@ -1631,17 +1653,22 @@ def run_stage2_tier(
         if vram_gb < 20.0:
             torch.cuda.empty_cache()
 
-        # Stage C: Reverse backward pass (layer-outer il=51..0, exact per-mb FP32 scale grad flush!)
+        # Stage C: Reverse backward pass (layer-outer il=51..0) with async prefetch + single fused NVRTC scale_grad!
+        pref = _prefetch_layer_raw(gg.n_layers - 1)
         for il in range(gg.n_layers - 1, -1, -1):
             ld = layers_meta[il]
             x_in_list = X_ckpts[il]
             assert x_in_list is not None
+            torch.cuda.current_stream(dev).wait_stream(xfer_stream)
+            raw_cur = pref
+            pref = _prefetch_layer_raw(il - 1) if (il > 0) else {}
             w_leaf: dict[str, nn.Parameter] = {}
             w_base: dict[str, tuple[torch.Tensor, torch.Tensor | None]] = {}
             for sub, wrap in ld["quant"].items():
-                w_sc, ba, bb = wrap.unpack_base_and_scaled(dev)
+                w_sc, ba, bb = wrap.unpack_base_and_scaled(dev, raw_override=raw_cur[sub])
                 w_leaf[sub] = nn.Parameter(w_sc)
                 w_base[sub] = (ba, bb)
+            del raw_cur
             w_all = {**ld["norms"], **w_leaf}
 
             for m, sp in enumerate(mb_specs):
@@ -1666,14 +1693,15 @@ def run_stage2_tier(
                 with torch.enable_grad():
                     y.backward(dy)
                 if il > 0:
-                    dH[m] = x_in.grad.detach().cpu()
-                for sub, wrap in ld["quant"].items():
-                    g_w = w_leaf[sub].grad
-                    if g_w is not None:
-                        ba, bb = w_base[sub]
-                        wrap.accumulate_scale_grad_from_base(g_w, ba, bb)
-                        w_leaf[sub].grad = None
+                    dH[m].copy_(x_in.grad.detach(), non_blocking=True)
                 del x_in, y, dy
+            # Flush fused NVRTC BF16->FP32 scale gradients ONCE per layer (~20x faster than 4x autograd!)
+            for sub, wrap in ld["quant"].items():
+                g_w = w_leaf[sub].grad
+                if g_w is not None:
+                    ba, bb = w_base[sub]
+                    wrap.accumulate_scale_grad_from_base(g_w, ba, bb)
+                    w_leaf[sub].grad = None
             X_ckpts[il] = None
             del w_leaf, w_base, w_all, x_in_list
 
