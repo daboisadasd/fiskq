@@ -1378,7 +1378,7 @@ class QuantWeightWrapper:
             return (w.view(*self.shape_pt[:-1], -1, self.nv_gran).float() * s * st).to(torch.bfloat16).view(*self.shape_pt)
         use_split = (self.s_dm is not None and self.s_d is not None)
         out = torch.empty((self.n_rows, self.cols), device=device, dtype=torch.bfloat16)
-        chunk = 32768
+        chunk = 8192
         sd_flat = self.s_d.clamp(0.5, 2.0).reshape(self.n_rows, -1, 1) if self.s_d is not None else None
         sm_flat = self.s_dm.clamp(0.5, 2.0).reshape(self.n_rows, -1, 1) if use_split else None
         for r0 in range(0, self.n_rows, chunk):
@@ -1404,8 +1404,8 @@ class QuantWeightWrapper:
         n_sb = self.cols // self.qk
         g_sd = torch.empty((self.n_rows, n_sb), device=device, dtype=torch.float32)
         g_sm = torch.empty((self.n_rows, n_sb), device=device, dtype=torch.float32) if use_split else None
-        for r0 in range(0, self.n_rows, 16384):
-            r1 = min(r0 + 16384, self.n_rows)
+        for r0 in range(0, self.n_rows, 8192):
+            r1 = min(r0 + 8192, self.n_rows)
             raw_c = self.raw_fast[r0:r1] if self.on_gpu else self.raw_fast[r0:r1].to(device=device, non_blocking=True)
             gf = dw_2d[r0:r1].view(r1 - r0, n_sb, self.qk).float()
             if use_split:
@@ -1514,7 +1514,7 @@ def run_stage2_tier(
     fmt_lm = "NVFP4" if e_lm.qtype == nv4.GGML_TYPE_NVFP4 else gguf.GGMLQuantizationType(e_lm.qtype).name
     lm_qk = nv4.QK_NVFP4 if fmt_lm == "NVFP4" else (32 if fmt_lm == "Q8_0" else QK_K)
     lm_raw = gg.load_raw_u8(gg.output_name, device="cpu").view(*e_lm.shape_pt[:-1], e_lm.shape_pt[-1] // lm_qk, -1)
-    lm_wrap = QuantWeightWrapper(gg.output_name, fmt_lm, lm_raw, e_lm.shape_pt, dev, eng, keep_on_gpu=True)
+    lm_wrap = QuantWeightWrapper(gg.output_name, fmt_lm, lm_raw, e_lm.shape_pt, dev, eng, keep_on_gpu=False)
     if lm_wrap.s_d is not None:
         scale_params.append(lm_wrap.s_d)
     if lm_wrap.s_dm is not None:
