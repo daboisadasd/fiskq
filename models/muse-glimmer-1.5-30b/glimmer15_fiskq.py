@@ -1005,11 +1005,16 @@ def run_stage1_tier(
                 fq_in - ff_in, sq, is_second_half=is_sec,
                 post_norm_w=w_fp["post_ffw_norm.weight"], pre_postnorm_fp=pre_u_d, post_norm_eps=gg.post_norm_eps,
             )
-        Hr_d, Hd_d, Heff_d, _ = acc_dn.finalize(gptaq_beta=0.25)
-        del acc_dn
         sd_d_shift = sd_dn.hw_shift(beta=0.25)
         del sd_dn
+        if sd_d_shift is not None and vram_gb_s1 < 20.0:
+            sd_d_shift = sd_d_shift.cpu()
         torch.cuda.empty_cache()
+        Hr_d, Hd_d, Heff_d, _ = acc_dn.finalize(gptaq_beta=0.25)
+        del acc_dn
+        torch.cuda.empty_cache()
+        if sd_d_shift is not None and sd_d_shift.device != dev:
+            sd_d_shift = sd_d_shift.to(dev)
         q_linear("ffn_down.weight", Hr_d, Hd_d, Heff_d, hw_shift=sd_d_shift)
         del Hr_d, Hd_d, Heff_d, sd_d_shift
 

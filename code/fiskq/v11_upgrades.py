@@ -261,57 +261,71 @@ class SplitHessianAccumulator:
         """
         n_tot = max(1, self.n_a + self.n_b)
         inv_n = 1.0 / float(n_tot)
-        H_full = (self.H_a + self.H_b) * inv_n
-        H_diag = H_full.diagonal().clone()
+        H_diag = (self.H_a.diagonal() + self.H_b.diagonal()) * inv_n
 
-        has_fq = (gptaq_beta > 0.0 and self.H_fq.abs().max().item() > 0.0)
+        # Row-chunked EB shrinkage variance calculation BEFORE in-place mutation (saves ~10 GB VRAM on D=19968!)
+        if self.n_a >= 32 and self.n_b >= 32:
+            inv_sqrt = H_diag.clamp_min(1e-12).rsqrt()
+            inv_na = 1.0 / float(self.n_a)
+            inv_nb = 1.0 / float(self.n_b)
+            off_var2 = 0.0
+            off_tot2 = 0.0
+            for r0 in range(0, self.d_in, 1024):
+                r1 = min(self.d_in, r0 + 1024)
+                s_row = inv_sqrt[r0:r1, None]
+                ha_r = self.H_a[r0:r1]
+                hb_r = self.H_b[r0:r1]
+                d_blk = (ha_r * inv_na - hb_r * inv_nb) * s_row * inv_sqrt[None, :]
+                off_var2 += float((d_blk * d_blk).sum().item())
+                h_blk = ((ha_r + hb_r) * inv_n) * s_row * inv_sqrt[None, :]
+                off_tot2 += float((h_blk * h_blk).sum().item())
+                del d_blk, h_blk
+            diag_diff = (self.H_a.diagonal() * inv_na - self.H_b.diagonal() * inv_nb) * (inv_sqrt * inv_sqrt)
+            off_var2 = 0.25 * max(0.0, off_var2 - float((diag_diff * diag_diff).sum().item()))
+            diag_hat = H_diag * (inv_sqrt * inv_sqrt)
+            off_tot2 = max(0.0, off_tot2 - float((diag_hat * diag_hat).sum().item()))
+            alpha = max(0.0, min(1.0, off_var2 / max(off_tot2, 1e-12)))
+            damp = min_damp * float(H_diag.mean().clamp_min(1e-8).item())
+        else:
+            alpha = 0.0
+            damp = fallback_damp * float(H_diag.mean().clamp_min(1e-8).item())
+
+        # Reuse self.H_a in-place as H_full, immediately freeing self.H_b!
+        H_full = self.H_a
+        H_full.add_(self.H_b).mul_(inv_n)
+        self.H_b = torch.empty(0, device=self.device, dtype=torch.float32)
+
+        # Reuse self.H_fq in-place as Delta -> H_eff (zero extra D x D copies!)
+        has_fq = (gptaq_beta > 0.0 and float(self.H_fq.abs().max().item()) > 0.0)
         if has_fq:
-            H_fq_n = self.H_fq * inv_n
+            Delta = self.H_fq
+            Delta.mul_(inv_n)
             # Gold Qwen4 De-Wiener cosine normalization (eliminates deep-layer Wiener norm shrinkage!)
             norm2_fp = float(self.fp_diag.sum().item()) * inv_n
             if norm2_fp > 1e-12:
                 tr_qq = float(H_diag.sum().item())
-                tr_fq = float(H_fq_n.diagonal().sum().item())
+                tr_fq = float(Delta.diagonal().sum().item())
                 cos_fq = tr_fq / max((norm2_fp * max(tr_qq, 1e-12)) ** 0.5, 1e-12)
                 if 0.50 < cos_fq < 1.0:
-                    H_fq_n.mul_(1.0 / max(cos_fq, 0.85))
-            Delta = H_fq_n - H_full
-            del H_fq_n
+                    Delta.mul_(1.0 / max(cos_fq, 0.85))
+            Delta.sub_(H_full)
         else:
             Delta = None
+            self.H_fq = torch.empty(0, device=self.device, dtype=torch.float32)
 
         if self.n_a >= 32 and self.n_b >= 32:
-            inv_sqrt = H_diag.clamp_min(1e-12).rsqrt()
-            diff = (self.H_a * (1.0 / float(self.n_a))) - (self.H_b * (1.0 / float(self.n_b)))
-            diff.mul_(inv_sqrt[:, None]).mul_(inv_sqrt[None, :])
-            off_var2 = 0.25 * max(0.0, float((diff * diff).sum().item() - (diff.diagonal() ** 2).sum().item()))
-            del diff
-
-            off_tot2 = 0.0
-            for r0 in range(0, self.d_in, 1024):
-                r1 = min(self.d_in, r0 + 1024)
-                blk = H_full[r0:r1] * inv_sqrt[r0:r1, None] * inv_sqrt[None, :]
-                off_tot2 += float((blk * blk).sum().item())
-            diag_hat = H_diag * (inv_sqrt * inv_sqrt)
-            off_tot2 = max(0.0, off_tot2 - float((diag_hat * diag_hat).sum().item()))
-
-            alpha = max(0.0, min(1.0, off_var2 / max(off_tot2, 1e-12)))
             H_full.mul_(1.0 - alpha)
             H_full.diagonal().copy_(H_diag)
-            damp = min_damp * float(H_diag.mean().clamp_min(1e-8).item())
-            H_full.diagonal().add_(damp)
-        else:
-            alpha = 0.0
-            damp = fallback_damp * float(H_diag.mean().clamp_min(1e-8).item())
-            H_full.diagonal().add_(damp)
+        H_full.diagonal().add_(damp)
 
         H_diag_reg = H_full.diagonal().clamp_min(1e-12).clone()
         if Delta is not None:
             d_diag = Delta.diagonal().clone()
             Delta.mul_(1.0 - alpha)
             Delta.diagonal().copy_(d_diag)
-            H_eff = H_full + gptaq_beta * Delta
-            del Delta, d_diag
+            del d_diag
+            Delta.mul_(gptaq_beta).add_(H_full)
+            H_eff = Delta
         else:
             H_eff = H_full
         return H_full, H_diag_reg, H_eff, alpha
