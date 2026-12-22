@@ -1943,8 +1943,8 @@ def run_stage2_tier(
                     backup_cpu["output.weight"] = lm_wrap.raw_cpu.clone()
                     r_lm_new = lm_wrap.raw_cpu.clone()
                     nf_lm = 0
-                    for r0 in range(0, r_lm_new.shape[0], 32768):
-                        r1 = min(r0 + 32768, r_lm_new.shape[0])
+                    for r0 in range(0, r_lm_new.shape[0], 8192):
+                        r1 = min(r0 + 8192, r_lm_new.shape[0])
                         rc = r_lm_new[r0:r1].to(dev)
                         ga_c = g_lm_folds[0][r0:r1].to(dev)
                         gb_c = g_lm_folds[1][r0:r1].to(dev)
