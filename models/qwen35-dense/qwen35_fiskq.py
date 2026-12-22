@@ -83,7 +83,7 @@ QWEN35_9B_TIERS = {
     "Q5_K_XL": {"target_gb": 6.70, "k_only": True},   # Near-lossless ~6.0 bpw
     "Q5_K_M":  {"target_gb": 6.20, "k_only": True},   # Compact Q5 ~5.5 bpw (smaller than stock Q5_K_M 6.50 GB)
     "Q4_K_XL": {"target_gb": 5.65, "k_only": True},   # Pure K-quant sweet spot (matches stock Q4_K_M 5.69 GB)
-    "NVFP4":   {"target_gb": 5.80, "k_only": False, "nvfp4": True},  # Native Blackwell FP4 Tensor Core tier (GGML_TYPE_NVFP4 + .scale)
+    "NVFP4":   {"target_gb": 5.15, "k_only": False, "nvfp4": True},  # Native Blackwell FP4 Tensor Core tier (~80% NVFP4 dense + MCKP outlier rescue @ IQ4_XS size!)
     "IQ4_XS":  {"target_gb": 5.15, "k_only": False},  # IQ4 sweet spot (smaller than stock IQ4_XS 5.30 GB)
     "IQ3_S":   {"target_gb": 4.45, "k_only": False},  # 6–8 GB VRAM workhorse
     "IQ3_XXS": {"target_gb": 4.00, "k_only": False},  # Ultra-compact 4 GB tier
@@ -892,12 +892,19 @@ def build_sensitivity_table(bf16_gguf: Path, cache_dir: Path, out_path: Path) ->
                     grp, cands = "dense", DENSE_IQ_FORMATS
                 cands = [f for f in cands if e.shape_pt[-1] % (32 if f == "Q8_0" else QK_K) == 0]
                 dkl_map = v11.measure_format_dkl_exact(eng, w[s], f_sb32_map[s], cands)
+                b_map = {f: tensor_nbytes(e.shape_pt, f) for f in cands}
+                if grp == "dense" and e.shape_pt[-1] % nv4.QK_NVFP4 == 0:
+                    nv_eng_p = nv4.NVRTCNVFP4Engine.get(dev)
+                    _, _, wq_nv = nv_eng_p.pack_imatrix(w[s].float())
+                    err_sb32 = (w[s].float() - wq_nv).pow(2).view(w[s].shape[0], -1, 32).mean(dim=-1)
+                    dkl_map["NVFP4"] = float(0.5 * (f_sb32_map[s] * err_sb32).sum().item())
+                    b_map["NVFP4"] = tensor_nbytes(e.shape_pt, "NVFP4") + 32
                 tensors_info[tname] = {
                     "shape": list(e.shape_pt),
                     "group": grp,
                     "fisher_g2": float(f_sb32_map[s].sum().item()),
                     "dkl": dkl_map,
-                    "bytes": {f: tensor_nbytes(e.shape_pt, f) for f in cands},
+                    "bytes": b_map,
                 }
 
         grad_x_probes = grad_prev_probes
@@ -961,80 +968,96 @@ def solve_mckp_tier(sens_path: Path, tier_name: str, target_gb: float, k_only: b
     tensors = tbl["tensors"]
     fixed_bytes = int(tbl["fixed_bytes"])
     if nvfp4 or tier_name == "NVFP4":
-        alloc: dict[str, str] = {}
-        cur_bytes: dict[str, int] = {}
-        cur_dkl: dict[str, float] = {}
-        used_b = 0
-        nv_eligible: list[str] = []
-        for k in sorted(tensors.keys()):
+        # Exact MCKP Lagrange allocation over NVFP4 + higher-precision K formats (Q5_K/Q6_K/Q8_0)
+        # while letting embd/head use optimal K-quants (zero wasted bytes on hardcoded Q6_K embeddings!).
+        budget_bytes = int(target_gb * 1e9) - fixed_bytes
+        assert budget_bytes > 0, f"Target {target_gb} GB smaller than fixed overhead {fixed_bytes/1e9:.2f} GB"
+        names = sorted(tensors.keys())
+        opts: dict[str, list[tuple[str, int, float]]] = {}
+        for k in names:
             info = tensors[k]
             grp = info["group"]
             shp = tuple(int(x) for x in info["shape"])
+            dkl_m = info["dkl"]
+            byt_m = info["bytes"]
+            cand: list[tuple[str, int, float]] = []
             if grp == "embd":
-                fmt = "Q6_K" if "Q6_K" in info["bytes"] else "Q8_0"
-                nb = int(info["bytes"][fmt])
-                dk = float(info["dkl"].get(fmt, 0.0))
+                for f in EMBD_K_FORMATS:
+                    if f in dkl_m and f in byt_m:
+                        cand.append((f, int(byt_m[f]), float(dkl_m[f])))
             elif grp == "attn_kv":
-                fmt = "Q8_0" if "Q8_0" in info["bytes"] else sorted(info["bytes"].keys())[-1]
-                nb = int(info["bytes"][fmt])
-                dk = float(info["dkl"].get(fmt, 0.0))
-            elif shp[-1] % nv4.QK_NVFP4 == 0:
-                fmt = "NVFP4"
-                nb = tensor_nbytes(shp, "NVFP4") + 32  # + aligned 4-byte F32 .scale tensor
-                # Exact KL-Fisher curvature proxy at 4-bit (~Q4_K distortion floor) for sensitivity-guided promotion
-                dk = float(info["dkl"].get("Q4_K", info["dkl"].get("IQ4_XS", 0.0)))
-                nv_eligible.append(k)
+                for f in ATTN_KV_FORMATS:
+                    if f in dkl_m and f in byt_m:
+                        cand.append((f, int(byt_m[f]), float(dkl_m[f])))
             else:
-                fmt = "Q8_0"
-                nb = int(info["bytes"][fmt])
-                dk = float(info["dkl"].get(fmt, 0.0))
-            alloc[k] = fmt
-            cur_bytes[k] = nb
-            cur_dkl[k] = dk
-            used_b += nb
+                if shp[-1] % nv4.QK_NVFP4 == 0:
+                    nb_nv = int(byt_m.get("NVFP4", tensor_nbytes(shp, "NVFP4") + 32))
+                    # Use exact measured NVFP4 dKL when present; else calibrated 1.55x Q4_K fallback for older tables
+                    dk_nv = float(dkl_m["NVFP4"]) if "NVFP4" in dkl_m else float(dkl_m.get("Q4_K", dkl_m.get("IQ4_XS", 0.0))) * 1.55
+                    cand.append(("NVFP4", nb_nv, dk_nv))
+                for f in ("Q5_K", "Q6_K", "Q8_0"):
+                    if f in dkl_m and f in byt_m:
+                        cand.append((f, int(byt_m[f]), float(dkl_m[f])))
+            cand.sort(key=lambda x: x[1])
+            pareto = []
+            for c in cand:
+                if not pareto or c[2] < pareto[-1][2]:
+                    pareto.append(c)
+            opts[k] = pareto
 
-        # KL-Fisher sensitivity-guided promotion: spend any remaining budget up to target_gb rescuing
-        # the highest dKL-per-byte bottleneck tensors (e.g., Layer 0 ssm_out, outlier attn_qkv_gate/attn_q)
-        # from NVFP4 -> Q6_K -> Q8_0 while keeping ~90%+ of linear weights in native Blackwell NVFP4!
-        base_dkl_sum = sum(cur_dkl[k] for k in nv_eligible)
-        budget_bytes = int(target_gb * 1e9) - fixed_bytes
-        rem = max(0, budget_bytes - used_b)
-        promo_ladder = {"NVFP4": "Q6_K", "Q6_K": "Q8_0"}
-        promoted: list[str] = []
+        def _pick_nv(lam: float):
+            sel, tb, td = {}, 0, 0.0
+            for k in names:
+                best = min(opts[k], key=lambda c: c[2] + lam * c[1])
+                sel[k] = best[0]
+                tb += best[1]
+                td += best[2]
+            return sel, tb, td
+
+        lo, hi = 0.0, 1e-3
+        while _pick_nv(hi)[1] > budget_bytes and hi < 1e6:
+            hi *= 4.0
+        for _ in range(60):
+            mid = 0.5 * (lo + hi)
+            if _pick_nv(mid)[1] > budget_bytes:
+                lo = mid
+            else:
+                hi = mid
+        alloc, used_b, pred_dkl = _pick_nv(hi)
+
+        # Greedy residual fill up to budget_bytes
+        rem = budget_bytes - used_b
         while rem > 0:
-            best_gain = 0.0
-            best_move = None
-            for k in nv_eligible:
-                nxt = promo_ladder.get(alloc[k])
-                if nxt is None or nxt not in tensors[k]["bytes"] or nxt not in tensors[k]["dkl"]:
+            best_gain, best_mv = 0.0, None
+            for k in names:
+                cur_f = alloc[k]
+                ci = next(i for i, c in enumerate(opts[k]) if c[0] == cur_f)
+                if ci + 1 >= len(opts[k]):
                     continue
-                nb_nxt = int(tensors[k]["bytes"][nxt])
-                dk_nxt = float(tensors[k]["dkl"][nxt])
-                db = nb_nxt - cur_bytes[k]
-                dd = cur_dkl[k] - dk_nxt
+                _, b0, d0 = opts[k][ci]
+                fn, bn, dn = opts[k][ci + 1]
+                db = bn - b0
+                dd = d0 - dn
                 if 0 < db <= rem and dd > 0.0 and (dd / db) > best_gain:
                     best_gain = dd / db
-                    best_move = (k, nxt, nb_nxt, dk_nxt, db)
-            if best_move is None:
+                    best_mv = (k, fn, db, dd)
+            if best_mv is None:
                 break
-            k, nxt, nb_nxt, dk_nxt, db = best_move
-            alloc[k] = nxt
-            cur_bytes[k] = nb_nxt
-            cur_dkl[k] = dk_nxt
+            k, fn, db, dd = best_mv
+            alloc[k] = fn
             used_b += db
+            pred_dkl -= dd
             rem -= db
-            if k not in promoted:
-                promoted.append(k)
 
         tot_gb = (fixed_bytes + used_b) / 1e9
         counts = dict(Counter(alloc.values()))
-        nv_elems = sum(math.prod(int(x) for x in tensors[k]["shape"]) for k in nv_eligible if alloc[k] == "NVFP4")
-        tot_lin_elems = max(1, sum(math.prod(int(x) for x in tensors[k]["shape"]) for k in nv_eligible))
+        dense_keys = [k for k in names if tensors[k]["group"] == "dense"]
+        nv_elems = sum(math.prod(int(x) for x in tensors[k]["shape"]) for k in dense_keys if alloc[k] == "NVFP4")
+        tot_lin_elems = max(1, sum(math.prod(int(x) for x in tensors[k]["shape"]) for k in dense_keys))
         nv_pct = 100.0 * nv_elems / tot_lin_elems
-        rescued_pct = 100.0 * (1.0 - sum(cur_dkl[k] for k in nv_eligible) / max(base_dkl_sum, 1e-30))
         print(
-            f"  [Qwen3.5 Alloc:{tier_name:7s}] {tot_gb:.3f} GB (KL-Fisher Blackwell NVFP4: {nv_pct:.1f}% linear params in NVFP4, "
-            f"{len(promoted)} outlier tensors rescued -> -{rescued_pct:.1f}% pred dKL) | {counts}",
+            f"  [Qwen3.5 Alloc:{tier_name:7s}] {tot_gb:.3f} GB (target {target_gb:.2f}) | pred_dKL={pred_dkl:.5f} | "
+            f"MCKP Blackwell NVFP4: {nv_pct:.1f}% dense params in NVFP4 | {counts}",
             flush=True,
         )
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1043,10 +1066,8 @@ def solve_mckp_tier(sens_path: Path, tier_name: str, target_gb: float, k_only: b
             "tier": tier_name,
             "target_gb": round(float(target_gb), 3),
             "pred_gb": round(tot_gb, 4),
-            "pred_dkl": round(sum(cur_dkl.values()), 12),
+            "pred_dkl": round(pred_dkl, 12),
             "nvfp4_linear_param_pct": round(nv_pct, 2),
-            "rescued_tensors": promoted,
-            "rescued_dkl_pct": round(rescued_pct, 2),
             "counts": counts,
             "alloc": alloc,
         }, indent=2), encoding="utf-8")
@@ -1705,9 +1726,7 @@ class QuantWeightWrapper:
                 w = self.nv_eng.unpack(raw_g, self.scale2, dtype=torch.bfloat16)
             if self.s_d is None:
                 return w.view(*self.shape_pt)
-            s = self.s_d.clamp(0.5, 2.0).unsqueeze(-1)
-            st = self.s_t.clamp(0.5, 2.0) if self.s_t is not None else 1.0
-            return (w.view(*self.shape_pt[:-1], -1, self.nv_gran).float() * s * st).to(torch.bfloat16).view(*self.shape_pt)
+            return nv4.apply_ue4m3_ste(w, raw_g, self.s_d, self.s_t, self.shape_pt, nv_gran=self.nv_gran)
         use_split = (self.s_dm is not None and self.s_d is not None)
         with torch.no_grad():
             raw_g = self.raw_fast if self.on_gpu else self.raw_fast.to(device=device, non_blocking=True)

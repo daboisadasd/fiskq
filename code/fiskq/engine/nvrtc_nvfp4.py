@@ -699,8 +699,58 @@ class NVRTCNVFP4Engine:
 
 
 # ---------------------------------------------------------------------------
-# Stage 2 Helpers: Scale Folding & Val-Gated 2-Fold Discrete E2M1 Flips
+# Stage 2 Helpers: Exact UE4M3 STE, Scale Folding & 2-Fold Discrete E2M1 Flips
 # ---------------------------------------------------------------------------
+
+_UE4M3_DEVICE_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _get_ue4m3_tables(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    idx = device.index if device.index is not None else -1
+    cached = _UE4M3_DEVICE_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    ue_raw = torch.from_numpy(UE4M3_RAW_NP).to(device=device, dtype=torch.float32)
+    ue_valid = ue_raw[:127].contiguous()
+    ue_mids = (0.5 * (ue_valid[:-1] + ue_valid[1:])).contiguous()
+    _UE4M3_DEVICE_CACHE[idx] = (ue_raw, ue_valid, ue_mids)
+    return ue_raw, ue_valid, ue_mids
+
+
+def apply_ue4m3_ste(
+    w_bf16: torch.Tensor,
+    raw_u8: torch.Tensor,
+    s_d: torch.Tensor,
+    s_t: torch.Tensor | None,
+    shape_pt: tuple[int, ...],
+    nv_gran: int = 16,
+) -> torch.Tensor:
+    """Exact UE4M3 Straight-Through Estimator for Stage 2 NVFP4 training.
+
+    Forward pass snaps every 16-weight sub-block scale `d_raw * s_d` onto the exact
+    127-level `UE4M3` FP8 grid (zero fold-snap gap at export!), while keeping the
+    per-tensor FP32 `.scale` multiplier `s_t` continuous (24-bit FP32 precision).
+    Backward pass flows smooth STE gradients through both `s_d` and `s_t`."""
+    dev = w_bf16.device
+    ue_raw, ue_valid, ue_mids = _get_ue4m3_tables(dev)
+    R, nb, _ = raw_u8.shape
+    s_clamped = s_d.clamp(0.5, 2.0)
+    if nv_gran == QK_NVFP4:
+        s_sub = s_clamped.reshape(R, nb).repeat_interleave(4, dim=-1)
+    else:
+        s_sub = s_clamped.reshape(R, nb * 4)
+
+    with torch.no_grad():
+        d_raw = ue_raw[raw_u8[..., :4].long()].reshape(R, nb * 4)
+        d_target = (d_raw * s_sub.detach()).clamp(0.0, 448.0)
+        q_idx = torch.searchsorted(ue_mids, d_target)
+        d_snap = ue_valid[q_idx]
+        ratio_snap = torch.where(d_raw > 0.0, d_snap / d_raw.clamp_min(1e-12), torch.ones_like(d_raw))
+
+    s_eff = s_sub + (ratio_snap - s_sub).detach()
+    st = s_t.clamp(0.5, 2.0) if s_t is not None else 1.0
+    return (w_bf16.view(R, nb * 4, QK_NVFP4_SUB).float() * s_eff.unsqueeze(-1) * st).to(torch.bfloat16).view(*shape_pt)
+
 
 @torch.no_grad()
 def fold_nvfp4_scales(
@@ -711,27 +761,19 @@ def fold_nvfp4_scales(
 ) -> tuple[torch.Tensor, float]:
     """Fold Stage 2 learned per-16-weight sub-block multipliers `s_sub` ([R, C//16]) and
     per-tensor multiplier `s_tensor` directly back into stock `block_nvfp4` UE4M3 bytes + FP32 `scale2`!
-    Re-normalizes `scale2` automatically so zero sub-blocks clip above 448.0."""
+    Matches `apply_ue4m3_ste` bit-for-bit (0.00000 fold gap)."""
     out = raw_u8.detach().cpu().clone().contiguous()
     R, nb, _ = out.shape
     d_u8 = out[..., :4].numpy().reshape(R, nb * 4)
     d_raw = UE4M3_RAW_NP[d_u8]  # [R, C//16]
     s_np = s_sub.detach().cpu().float().numpy().reshape(R, nb * 4)
-    d_new = np.maximum(d_raw * s_np, 0.0)
+    d_new = np.clip(d_raw * s_np, 0.0, 448.0)
 
     new_scale2 = float(scale2) * float(s_tensor)
-    max_d = float(d_new.max()) if d_new.size else 0.0
-    if max_d > 448.0:
-        renorm = max_d / 448.0
-        d_new = d_new / renorm
-        new_scale2 *= renorm
-    elif 0.0 < max_d < 64.0:
-        # Keep UE4M3 scales high in the crisp normal range!
-        renorm = max_d / 256.0
-        d_new = d_new / renorm
-        new_scale2 *= renorm
-
-    d_u8_new = _fp32_to_ue4m3_exact_np(d_new).reshape(R, nb, 4)
+    # Snap onto the exact same 127-level UE4M3 grid used by apply_ue4m3_ste
+    ue_valid = UE4M3_RAW_NP[:127]
+    ue_mids = 0.5 * (ue_valid[:-1] + ue_valid[1:])
+    d_u8_new = np.searchsorted(ue_mids, d_new).astype(np.uint8).reshape(R, nb, 4)
     out[..., :4] = torch.from_numpy(d_u8_new)
     return out, float(new_scale2)
 

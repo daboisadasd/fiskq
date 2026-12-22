@@ -1430,9 +1430,7 @@ class QuantWeightWrapper:
                 w = self.nv_eng.unpack(raw_g, self.scale2, dtype=torch.bfloat16)
             if self.s_d is None:
                 return w.view(*self.shape_pt)
-            s = self.s_d.clamp(0.5, 2.0).unsqueeze(-1)
-            st = self.s_t.clamp(0.5, 2.0) if self.s_t is not None else 1.0
-            return (w.view(*self.shape_pt[:-1], -1, self.nv_gran).float() * s * st).to(torch.bfloat16).view(*self.shape_pt)
+            return nv4.apply_ue4m3_ste(w, raw_g, self.s_d, self.s_t, self.shape_pt, nv_gran=self.nv_gran)
         use_split = (self.s_dm is not None and self.s_d is not None)
         with torch.no_grad():
             raw_g = self.raw_fast if self.on_gpu else self.raw_fast.to(device=device, non_blocking=True)
@@ -1838,7 +1836,7 @@ def run_stage2_tier(
             backup_cpu: dict[str, torch.Tensor] = {}
             tot_flips = 0
             cf_bs = 2
-            blk_step = 6
+            blk_step = 3 if vram_gb < 16.0 else 6
             for blk0 in range(0, gg.n_layers, blk_step):
                 blk1 = min(blk0 + blk_step, gg.n_layers)
                 w_params: dict[str, nn.Parameter] = {}
