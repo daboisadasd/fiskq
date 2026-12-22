@@ -12,11 +12,14 @@ Click any model for its full **Pareto curves, KL/reasoning benchmarks, tier brea
 
 | Model | Architecture | Model README & Benchmarks | Pre-Built GGUFs (HF) | Headline Verified Results |
 |---|---|---|---|---|
-| **Qwen4-35B-A3B** | MoE + Gated DeltaNet + PLE + Vision | [`models/qwen4-35b-a3b`](./models/qwen4-35b-a3b/README.md) | [`0xref/Qwen4-35B-A3B-FiskQ-GGUF`](https://huggingface.co/0xref/Qwen4-35B-A3B-FiskQ-GGUF) | `15.15 GB IQ3_XXS`: **`0.0766` 6-dom KL** (`-16.6%` vs ISTA, `-35.3%` LongCtx vs Unsloth), **`94.44%` AIME25**, **`87.88%` GPQA**, **`74.29%` LCB v6** |
-| **Muse-Glimmer-1.5-30B** | 30B Dense SWA/GQA + Vision (`202k` vocab) | [`models/muse-glimmer-1.5-30b`](./models/muse-glimmer-1.5-30b/README.md) | [`0xref/Muse-Glimmer-1.5-30B-FiskQ-GGUF`](https://huggingface.co/0xref/Muse-Glimmer-1.5-30B-FiskQ-GGUF) | `20.79 GB Q5_K_XL`: **`0.00720` KL** (`97.29%` Code+Math); `15.70 GB Q4_K` (16 GB VRAM): **`96.67%` AIME26 (`29/30`)** |
-| **Nemotron-Labs-Cascade-3-30B-A3B** | Mamba-2 + MoE + NoPE (`QK=32`) | [`models/nemotron-cascade-3-30b-a3b`](./models/nemotron-cascade-3-30b-a3b/README.md) | [`0xref/Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-GGUF`](https://huggingface.co/0xref/Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-GGUF) | `24.41 GB Q5_0_XL`: **`0.01994` KL** (`97.86%` Chat Top-1); `18.53 GB IQ4_NL`: **`0.04024` KL** (`96.60%` Chat Top-1) |
-| **NemoChonk-Nano-95B-A7B-Preview** | Wide-Res + Householder Delta-Product + DSA + 512-Exp Latent MoE | [`models/nemochonk-nano-95b-a7b`](./models/nemochonk-nano-95b-a7b/README.md) | [`0xref/NemoChonk-Nano-95B-A7B-Preview-FiskQ-GGUF`](https://huggingface.co/0xref/NemoChonk-Nano-95B-A7B-Preview-FiskQ-GGUF) | `48.11 GB Q4_K_XL` (V11++): **`0.01333` KL** (`97.02%` Code+Math, `96.60%` Chat Top-1); lower v1 tiers down to `29.63 GB IQ2_S` (rebuilds pending) |
-| **MiniCPM5-15B-A2.5B** | Compact Sparse MoE | [`models/minicpm5-15b-a2.5b`](./models/minicpm5-15b-a2.5b/README.md) | [`0xref/MiniCPM5-15B-A2.5B-FiskQ-GGUF`](https://huggingface.co/0xref/MiniCPM5-15B-A2.5B-FiskQ-GGUF) | `9.12 GB Q4_K` (12 GB VRAM): **`0.02218` KL**, **`96.67%` AIME25 (`29/30`)** at **`177.3 tok/s`** on RTX 3080 Ti |
+| **Qwen4-35B-A3B** | MoE + Gated DeltaNet + PLE + Vision | [`models/qwen4-35b-a3b`](./models/qwen4-35b-a3b/README.md) | [`0xref/Qwen4-35B-A3B-FiskQ-GGUF`](https://huggingface.co/0xref/Qwen4-35B-A3B-FiskQ-GGUF) | **V13 (100% blind):** `15.15 GB IQ3_XXS` **`0.0681`** KL (`-25.9%` vs ISTA, beats Unsloth curve); `16.60 GB IQ3_S` **`0.0533`** (beats Unsloth `16.72 GB`); `18.80 GB IQ4_XS` **`0.0394`** |
+| **Swift-Qwen4-35B-A3B** | MoE + Gated DeltaNet + PLE + Vision | [`models/qwen4-35b-a3b`](./models/qwen4-35b-a3b/README.md) | [`0xref/Swift-Qwen4-35B-A3B-FiskQ-GGUF`](https://huggingface.co/0xref/Swift-Qwen4-35B-A3B-FiskQ-GGUF) | `18.80 GB IQ4_XS`: **`0.04196`** 6-dom KL (`96.18%` Code Top-1, `95.18%` Chat Top-1) |
+| **NemoChonk-Nano-95B-A7B-Preview** | Wide-Res + Householder Delta-Product + DSA + 512-Exp Latent MoE | [`models/nemochonk-nano-95b-a7b`](./models/nemochonk-nano-95b-a7b/README.md) | [`0xref/NemoChonk-Nano-95B-A7B-Preview-FiskQ-GGUF`](https://huggingface.co/0xref/NemoChonk-Nano-95B-A7B-Preview-FiskQ-GGUF) | **5 live tiers strictly below Unsloth Dynamic 3.1:** `48.11 GB Q4_K_XL` **`0.01333`**, `39.05 GB Q3_K` **`0.05002`** (`9.97` PPL), down to `29.63 GB IQ2_S` **`0.12081`** (fits 1× 32 GB GPU) |
+| **dust-research-v1-9b** | Qwen3.5-9B Dense + Vision + Native NVFP4 | [`models/qwen35-dense`](./models/qwen35-dense/README.md) | [`0xref/dust-research-v1-9b-FiskQ-GGUF`](https://huggingface.co/0xref/dust-research-v1-9b-FiskQ-GGUF) | **8 live tiers:** `5.65 GB Q4_K_XL` **`0.00616`** KL (near-lossless!), `5.80 GB NVFP4` **`0.01314`** (Blackwell FP4), `4.00 GB IQ3_XXS` **`0.03839`** |
+| **Muse-Glimmer-1.5-30B** | 30B Dense SWA/GQA + Vision (`202k` vocab) | [`models/muse-glimmer-1.5-30b`](./models/muse-glimmer-1.5-30b/README.md) | [`0xref/Muse-Glimmer-1.5-30B-FiskQ-GGUF`](https://huggingface.co/0xref/Muse-Glimmer-1.5-30B-FiskQ-GGUF) | `20.79 GB Q5_K_XL`: **`0.00720`** KL (`97.29%` Code+Math); `15.70 GB Q4_K` (16 GB VRAM): **`96.67%` AIME25 (`29/30`)** |
+| **Nemotron-Labs-Cascade-3-30B-A3B** | Mamba-2 + MoE + NoPE (`QK=32`) | [`models/nemotron-cascade-3-30b-a3b`](./models/nemotron-cascade-3-30b-a3b/README.md) | [`0xref/Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-GGUF`](https://huggingface.co/0xref/Nemotron-Labs-Cascade-3-30B-A3B-FiskQ-GGUF) | `24.41 GB Q5_0_XL`: **`0.01675`** 5-dom KL (`97.86%` Chat Top-1); `21.82 GB Q5_0`: **`0.02029`** KL |
+| **MiniCPM5-15B-A2.5B** | Compact Sparse MoE | [`models/minicpm5-15b-a2.5b`](./models/minicpm5-15b-a2.5b/README.md) | [`0xref/MiniCPM5-15B-A2.5B-FiskQ-GGUF`](https://huggingface.co/0xref/MiniCPM5-15B-A2.5B-FiskQ-GGUF) | `9.12 GB Q4_K` (12 GB VRAM): **`0.02218`** KL, **`96.67%` AIME25 (`29/30`)** at **`177.3 tok/s`** on RTX 3080 Ti |
+| **Nanbeige4.3-3B** *(Looped)* | 22-Layer × 2-Loop Transformer (`num_loops=2`) | [`models/nanbeige-loop`](./models/nanbeige-loop/nanbeige_fiskq.py) | *(staging)* | `2.45 GB IQ4_XS`: **`0.08181`** 5-dom KL (`-29.0%` vs official `2.79 GB` QAD+RL-QAT `Q4_K_M`!) |
 
 ---
 
@@ -58,11 +61,12 @@ How runtime scales with your hardware *(consumer GPUs like RTX 3080 Ti / 3090 / 
 ```text
 ├── code/                  # Shared FiskQ V11+ core engine, NVRTC CUDA kernels, tests & CLI
 │   ├── fiskq/             # v11_upgrades.py, hf_factory.py, multi_gpu.py, engine/ (SM120/SM80 NVRTC + NVFP4 + grouped_moe)
-│   ├── tests/             # verify_parity.py (8-check CI gate) & test_v11_upgrades.py (12 bit-exact tests)
+│   ├── tests/             # verify_parity.py (9-check CI + zero-eval-leak gate) & test_v11_upgrades.py
 │   └── quantize.py        # Reference single-GPU Qwen4 pipeline
 ├── models/                # Per-architecture adapters, turnkey Colab sweeps & model READMEs
 │   ├── qwen4-35b-a3b/
 │   ├── qwen35-dense/      # Qwen3.5 dense + vision (incl. Dust-9B & native Blackwell NVFP4)
+│   ├── nanbeige-loop/     # Looped & standard Llama-style transformers (Nanbeige4.3-3B, num_loops=2)
 │   ├── muse-glimmer-1.5-30b/
 │   ├── nemotron-cascade-3-30b-a3b/
 │   ├── nemochonk-nano-95b-a7b/
