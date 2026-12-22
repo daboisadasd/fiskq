@@ -1942,7 +1942,7 @@ def run_stage2_tier(
         d_vram = torch.cuda.get_device_properties(d).total_memory
         d_gb = d_vram / (1024 ** 3)
         if d == head_dev:
-            res_gb = (11.5 if has_nvfp4 else 8.5) if d_gb < 20.0 else (10.0 if (has_nvfp4 and d_gb < 40.0) else (8.0 if d_gb < 40.0 else 16.0))
+            res_gb = (13.5 if has_nvfp4 else 8.5) if d_gb < 20.0 else (10.0 if (has_nvfp4 and d_gb < 40.0) else (8.0 if d_gb < 40.0 else 16.0))
         else:
             res_gb = (5.5 if has_nvfp4 else 4.5) if d_gb < 20.0 else (6.0 if d_gb < 40.0 else 10.0)
         gpu_raw_budget[d_idx] = max(0, d_vram - int(res_gb * (1024 ** 3)))
@@ -2291,6 +2291,12 @@ def run_stage2_tier(
                         wrap.s_d = None
                         wrap.s_dm = None
 
+    del opt, ema_scales, ema_norms, ema_ssm
+    gc.collect()
+    for d in devs:
+        with torch.cuda.device(d):
+            torch.cuda.empty_cache()
+
     # Dev-Gated 2-Fold Consensus Sub-Block (sc, m) Refinement + Discrete Integer Code Flips (trunk + lm_head)!
     # Strictly gated on internal disjoint dev_gate (NEVER loads reported val/WikiText-2 cache!).
     if code_flips:
@@ -2337,8 +2343,8 @@ def run_stage2_tier(
             else:
                 backup_cpu: dict[str, torch.Tensor] = {}
                 tot_flips = 0
-                blk_step = 4 if min_gb < 20.0 else 8
-                cf_bs = 2 if min_gb < 20.0 else 4
+                blk_step = 2 if min_gb < 20.0 else 8
+                cf_bs = 1 if min_gb < 20.0 else 4
                 for blk0 in range(0, gg.n_layers, blk_step):
                     blk1 = min(blk0 + blk_step, gg.n_layers)
                     w_params: dict[str, nn.Parameter] = {}
@@ -2508,7 +2514,7 @@ def run_stage2_tier(
 
     os.replace(tmp_out, out_gguf)
     gg.close()
-    del layers_meta, lm_wrap, scale_params, norm_params, opt
+    del layers_meta, lm_wrap, scale_params, norm_params
     gc.collect()
     torch.cuda.empty_cache()
     print(f"[Qwen3.5 S2] COMPLETE: {out_gguf.name} ({out_gguf.stat().st_size/1e9:.3f} GB) in {(time.time()-t0)/60:.2f} min!", flush=True)

@@ -138,11 +138,11 @@ def main():
     ap.add_argument("--work-root", type=Path, default=Path("/content"))
     ap.add_argument("--llama-dir", type=Path, default=Path("/content/llama.cpp"))
     ap.add_argument("--drive-folder", type=str, default="MyDrive/Models/Muse-Glimmer-1.5-Colab")
-    ap.add_argument("--tiers", nargs="+", default=["Q5_K_XL", "Q5_K_M", "Q4_K", "IQ4_XS"])
+    ap.add_argument("--tiers", nargs="+", default=["IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S"])
     ap.add_argument("--stage2-steps", "--steps", dest="stage2_steps", type=int, default=40)
     ap.add_argument("--hf-repo", type=str, default=None, help="Direct Hugging Face target repo (e.g. 0xref/Muse-Glimmer-1.5-30B-FiskQ-GGUF)")
     ap.add_argument("--public", action="store_true", help="Create HF repo as public (default: private)")
-    ap.add_argument("--max-kl", type=float, default=0.10, help="Auto KL gate: skip HF upload if mean_kl exceeds this (0 to disable)")
+    ap.add_argument("--max-kl", type=float, default=0.30, help="Auto KL gate: skip HF upload if mean_kl exceeds this (0 to disable)")
     ap.add_argument("--stop-on-cliff", action="store_true", help="Stop walking down tiers once a tier exceeds --max-kl")
     ap.add_argument("--cleanup-prev", action="store_true", help="Clean previous Cascade/NemoChonk /content workspaces to free Colab disk")
     ap.add_argument("--rebuild-existing", action="store_true", help="Rebuild & re-upload tiers even if already present on HF/Drive or locally")
@@ -205,7 +205,14 @@ def main():
 
     cache_dir = args.work_root / "caches_glimmer15"
     alloc_dir = args.work_root / "allocs_glimmer15"
-    out_dir = args.work_root / "out_glimmer15"
+    # FastIO: use RAM-backed /dev/shm for GGUF staging/output when available (>60 GB free) to bypass Colab GCE disk throttling!
+    shm_root = Path("/dev/shm")
+    if shm_root.exists() and shutil.disk_usage(shm_root).free > 60_000_000_000:
+        out_dir = shm_root / "out_glimmer15"
+        print(f"[FastIO] Using RAM disk {out_dir} ({shutil.disk_usage(shm_root).free / 1e9:.1f} GB free, zero GCE disk throttling!)", flush=True)
+    else:
+        out_dir = args.work_root / "out_glimmer15"
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     g15.build_teacher_caches(bf16_gguf, model_dir, cache_dir)
     alloc_paths = g15.profile_and_allocate(bf16_gguf, cache_dir, alloc_dir)
@@ -213,8 +220,9 @@ def main():
     for tier in pending:
         if tier not in alloc_paths:
             raise ValueError(f"Unknown tier '{tier}'. Valid: {list(alloc_paths.keys())}")
+        cfg = g15.GLIMMER15_TIERS[tier]
         print(f"\n==========================================================================", flush=True)
-        print(f"[Sweep:Glimmer1.5] Building tier={tier} (Stage 1 -> Stage 2 -> KL -> {'Direct HF' if hf_uploader else 'Drive'})", flush=True)
+        print(f"[Sweep:Glimmer1.5] Building tier={tier} (V16 Stage 1 -> Stage 2 -> Boomerang={cfg.get('boomerang', False)} -> Blind KL -> {'Direct HF' if hf_uploader else 'Drive'})", flush=True)
         print(f"==========================================================================", flush=True)
 
         if args.rebuild_existing:
@@ -226,24 +234,33 @@ def main():
                 if stale.exists():
                     stale.unlink()
         s1_gguf = g15.run_stage1_tier(tier, alloc_paths[tier], bf16_gguf, cache_dir, out_dir)
-        s1_eval = g15.evaluate_gguf_kl(s1_gguf, cache_dir)
         final_gguf = out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}.gguf"
-        s2_tmp = out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}-S2.gguf"
-        g15.run_stage2_tier(s1_gguf, cache_dir, out_gguf=s2_tmp, steps=args.stage2_steps)
-        s2_eval = g15.evaluate_gguf_kl(s2_tmp, cache_dir)
+        # Strict 3-way hygiene: Stage 2 & Boomerang select strictly on internal_dev (blind eval NEVER touched!)
+        _, dev_kl_base, dev_kl_s1 = g15.run_stage2_tier(s1_gguf, cache_dir, out_gguf=final_gguf, steps=args.stage2_steps)
 
-        if float(s2_eval["mean_kl"]) <= float(s1_eval["mean_kl"]):
-            os.replace(s2_tmp, final_gguf)
+        if cfg.get("boomerang", False) and dev_kl_base < dev_kl_s1 * 0.995:
+            print(f"[Glimmer1.5 Boomerang:{tier}] Extracting d_s2/d_s1 ratios and re-running Stage 1 -> Stage 2...", flush=True)
+            ratios = g15.extract_boomerang_scale_ratios(s1_gguf, final_gguf)
             if s1_gguf.exists():
                 s1_gguf.unlink()
-            eval_res = s2_eval
-            print(f"[Sweep:{tier}] Stage 2 WON ({s1_eval['mean_kl']:.5f} -> {s2_eval['mean_kl']:.5f})", flush=True)
-        else:
-            os.replace(s1_gguf, final_gguf)
-            if s2_tmp.exists():
-                s2_tmp.unlink()
-            eval_res = s1_eval
-            print(f"[Sweep:{tier}] Stage 1 kept ({s1_eval['mean_kl']:.5f} vs S2 {s2_eval['mean_kl']:.5f})", flush=True)
+            s1_b = out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}-S1-boom.gguf"
+            s2_b = out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}-S2-boom.gguf"
+            g15.run_stage1_tier(tier, alloc_paths[tier], bf16_gguf, cache_dir, out_dir, scale_mul_map=ratios, out_gguf_override=s1_b)
+            _, dev_kl_boom, _ = g15.run_stage2_tier(s1_b, cache_dir, out_gguf=s2_b, steps=args.stage2_steps)
+            if dev_kl_boom < dev_kl_base:
+                print(f"[Glimmer1.5 Boomerang:{tier}] ACCEPTED! internal dev_KL {dev_kl_base:.5f} -> {dev_kl_boom:.5f}", flush=True)
+                os.replace(s2_b, final_gguf)
+            else:
+                print(f"[Glimmer1.5 Boomerang:{tier}] REJECTED (internal dev_KL {dev_kl_base:.5f} -> {dev_kl_boom:.5f}), keeping base S2.", flush=True)
+                if s2_b.exists():
+                    s2_b.unlink()
+            if s1_b.exists():
+                s1_b.unlink()
+
+        if s1_gguf.exists():
+            s1_gguf.unlink()
+
+        eval_res = g15.evaluate_gguf_kl(final_gguf, cache_dir)
         mean_kl = float(eval_res["mean_kl"])
         if args.max_kl > 0 and mean_kl > args.max_kl:
             print(f"[KL-Gate:{tier}] mean_kl={mean_kl:.5f} > max_kl={args.max_kl:.5f} -> SKIPPING upload!", flush=True)

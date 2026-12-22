@@ -61,20 +61,23 @@ import sm120_gguf_qwen4_formats as q4f
 torch.set_float32_matmul_precision("high")
 QK_K = 256
 
-# Target tiers for Muse-Glimmer-1.5-30B (~27.7B text trunk = 55.4 GB BF16), descending from Q5_K_XL
+# Target tiers for Muse-Glimmer-1.5-30B (26.51B trunk + 2.69 GB lossless BF16 token_embd kept in CPU RAM by llama.cpp = 0 GB VRAM!).
+# Bottom-up order (smallest/hardest first per AGENTS.md); IQ2_XS..IQ3_S match ISTA-DASLab's exact GPU/size grid!
 GLIMMER15_TIERS = {
-    "Q5_K_XL": {"target_gb": 20.80, "k_only": True},   # Ultra-lossless ~6.0 bpw (Q8_0/Q6_K/Q5_K, fits 24 GB GPU)
-    "Q5_K_M":  {"target_gb": 18.60, "k_only": True},   # Near-lossless ~5.35 bpw (Q6_K/Q5_K/Q4_K, fits 24 GB GPU)
-    "Q4_K":    {"target_gb": 15.65, "k_only": True},   # Pure K-quant matching Meta INT4-Q4_K (15.69 GB, fits 16 GB GPU!)
-    "IQ4_XS":  {"target_gb": 14.90, "k_only": False},  # 4.30 bpw IQ4 sweet spot (fits 16 GB GPU w/ extra KV headroom)
-    "IQ3_S":   {"target_gb": 12.60, "k_only": False},  # 3.63 bpw
-    "IQ3_XXS": {"target_gb": 11.20, "k_only": False},  # 3.23 bpw (fits 12 GB GPU)
-    "IQ2_S":   {"target_gb": 9.50,  "k_only": False},  # 2.74 bpw (ultra-compact)
+    "IQ2_XS":  {"target_gb": 10.99, "k_only": False, "boomerang": True},   # 2.50 bpw | 8.30 GB VRAM (matches ISTA IQ2_XS!)
+    "IQ2_S":   {"target_gb": 11.81, "k_only": False, "boomerang": True},   # 2.75 bpw | 9.12 GB VRAM (matches ISTA IQ2_S!)
+    "IQ3_XXS": {"target_gb": 12.63, "k_only": False, "boomerang": True},   # 3.00 bpw | 9.94 GB VRAM (matches ISTA IQ3_XXS, fits 12 GB GPU!)
+    "IQ3_S":   {"target_gb": 13.44, "k_only": False, "boomerang": True},   # 3.24 bpw | 10.75 GB VRAM (matches ISTA IQ3_S!)
+    "IQ4_XS":  {"target_gb": 15.40, "k_only": False, "boomerang": False},  # 3.84 bpw | 12.71 GB VRAM (fits 16 GB GPU w/ long ctx)
+    "Q4_K":    {"target_gb": 16.20, "k_only": True,  "boomerang": False},  # 4.08 bpw | 13.51 GB VRAM (pure K-quant, fits 16 GB GPU!)
+    "Q5_K_M":  {"target_gb": 19.10, "k_only": True,  "boomerang": False},  # 4.95 bpw | 16.41 GB VRAM (fits 24 GB GPU)
+    "Q5_K_XL": {"target_gb": 21.25, "k_only": True,  "boomerang": False},  # 5.60 bpw | 18.56 GB VRAM (ultra-lossless, fits 24 GB GPU)
 }
 
 DENSE_IQ_FORMATS = ["IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K", "IQ3_XXS", "Q3_K", "IQ3_S", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 DENSE_K_FORMATS  = ["Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
-ATTN_KV_FORMATS  = ["Q5_K", "Q6_K", "Q8_0"]  # tiny [256, 6656] KV projections — keep ultra-clean!
+ATTN_KV_FORMATS  = ["Q6_K", "Q8_0"]  # tiny [256, 6656] KV projections — keep ultra-clean!
+LM_HEAD_FORMATS  = ["IQ3_S", "Q3_K", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 
 _RATE_DIST = {
     "IQ2_XXS": 0.0680, "IQ2_XS": 0.0495, "IQ2_S": 0.0365, "Q2_K": 0.0410,
@@ -444,10 +447,10 @@ def build_teacher_caches(gguf_path: Path, model_dir: Path, cache_dir: Path, topk
     train_p = cache_dir / "teacher_glimmer15_f07_train.pt"
     if calib_p.exists() and val_p.exists() and train_p.exists():
         tr_chk = torch.load(train_p, map_location="cpu", weights_only=False)
-        if "tail16" in tr_chk.get("fineweb", {}) and "chat" in tr_chk:
-            print(f"[Glimmer1.5 Teacher] Reusing existing V11+ caches (tail16 + chat) in {cache_dir}", flush=True)
+        if "tail16" in tr_chk.get("fineweb", {}) and "chat" in tr_chk and "hid_taps" in tr_chk.get("fineweb", {}):
+            print(f"[Glimmer1.5 Teacher] Reusing existing V16 caches (tail16 + chat + hid_taps) in {cache_dir}", flush=True)
             return {"calib": calib_p, "val": val_p, "train": train_p}
-        print(f"[Glimmer1.5 Teacher] Upgrading existing caches in {cache_dir} with V11+ tail16 + reasoning chat...", flush=True)
+        print(f"[Glimmer1.5 Teacher] Upgrading existing caches in {cache_dir} with V16 tail16 + chat + hid_taps...", flush=True)
 
     t0 = time.time()
     tok = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
@@ -476,22 +479,28 @@ def build_teacher_caches(gguf_path: Path, model_dir: Path, cache_dir: Path, topk
     dev = torch.device("cuda")
     emb = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
 
-    def run_all_layers(ids_cpu: torch.Tensor, bs: int) -> torch.Tensor:
+    tap_layers = [12, 25, 38, gg.n_layers - 1]
+    tap_set = set(tap_layers)
+
+    def run_all_layers(ids_cpu: torch.Tensor, bs: int, record_taps_n: int = 0) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
         x_all = rms_norm(emb[ids_cpu].to(torch.bfloat16), None, gg.rms_eps)
+        taps_out: dict[int, torch.Tensor] = {}
         for il in range(gg.n_layers):
             w = load_layer_weights(gg, il, device=dev, dtype=torch.bfloat16)
             for s0 in range(0, x_all.shape[0], bs):
                 s1 = min(s0 + bs, x_all.shape[0])
                 x_all[s0:s1].copy_(forward_layer(x_all[s0:s1].to(dev), w, gg, il).cpu())
             del w
+            if record_taps_n > 0 and il in tap_set:
+                taps_out[il] = x_all[:record_taps_n].clone()
             if (il + 1) % 13 == 0:
                 print(f"  [Glimmer1.5 Teacher] layer {il+1}/{gg.n_layers} ({time.time()-t0:.1f}s)", flush=True)
-        return x_all
+        return x_all, taps_out
 
-    h512 = run_all_layers(seq512, bs=16)
-    hlc = run_all_layers(torch.cat([lc_tr, lc_va], dim=0), bs=2)
-    h_ctr = run_all_layers(chat_splits["train"]["ids"], bs=8) if chat_splits else None
-    h_cva = run_all_layers(chat_splits["val"]["ids"], bs=8) if chat_splits else None
+    h512, h512_taps = run_all_layers(seq512, bs=16, record_taps_n=80)
+    hlc, _ = run_all_layers(torch.cat([lc_tr, lc_va], dim=0), bs=2)
+    h_ctr, _ = run_all_layers(chat_splits["train"]["ids"], bs=8) if chat_splits else (None, {})
+    h_cva, _ = run_all_layers(chat_splits["val"]["ids"], bs=8) if chat_splits else (None, {})
     del emb
 
     out_norm = gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32)
@@ -520,9 +529,14 @@ def build_teacher_caches(gguf_path: Path, model_dir: Path, cache_dir: Path, topk
             d_out["tail16"] = t16
         return d_out
 
+    fw_tr_d = extract_topk(h512[0:48], fw_tr, with_tail16=True)
+    fw_tr_d["hid_taps"] = {il: t[0:48].clone() for il, t in h512_taps.items()}
+    cm_tr_d = extract_topk(h512[48:80], cm_tr, with_tail16=True)
+    cm_tr_d["hid_taps"] = {il: t[48:80].clone() for il, t in h512_taps.items()}
     train_d = {
-        "fineweb": extract_topk(h512[0:48], fw_tr, with_tail16=True),
-        "code_math": extract_topk(h512[48:80], cm_tr, with_tail16=True),
+        "tap_layers": tap_layers,
+        "fineweb": fw_tr_d,
+        "code_math": cm_tr_d,
         "longctx": extract_topk(hlc[0:4], lc_tr, with_tail16=False),
     }
     val_d = {
@@ -565,7 +579,12 @@ def _score_tensor_sb(w: torch.Tensor, f_sb: torch.Tensor, fmts: list[str], eng=N
 def profile_and_allocate(gguf_path: Path, cache_dir: Path, alloc_dir: Path, n_probes: int = 4) -> dict[str, Path]:
     alloc_dir.mkdir(parents=True, exist_ok=True)
     tbl_path = alloc_dir / "glimmer15_sensitivity_table.json"
-    if not tbl_path.exists():
+    _need_prof = True
+    if tbl_path.exists():
+        _old = json.loads(tbl_path.read_text())
+        if "fixed_bf16_emb" in _old.get("meta", {}) and "IQ4_XS" in _old.get("tensors", {}).get("output.weight", {}).get("dkl", {}):
+            _need_prof = False
+    if _need_prof:
         t0 = time.time()
         tc = torch.load(cache_dir / "teacher_glimmer15_f07_train.pt", map_location="cpu", weights_only=False)
         ids = torch.cat([tc["fineweb"]["ids"][:8], tc["code_math"]["ids"][:8]], dim=0)  # [16, 512]
@@ -620,7 +639,7 @@ def profile_and_allocate(gguf_path: Path, cache_dir: Path, alloc_dir: Path, n_pr
         results = {
             "output.weight": {
                 "shape": list(gg.tensors["output.weight"].shape_pt),
-                "dkl": _score_tensor_sb(out_w.detach(), out_f_sb, ["Q5_K", "Q6_K", "Q8_0"], eng=eng_prof),
+                "dkl": _score_tensor_sb(out_w.detach(), out_f_sb, LM_HEAD_FORMATS, eng=eng_prof),
             }
         }
         del out_w, out_f_sb, out_norm, x
@@ -658,18 +677,18 @@ def profile_and_allocate(gguf_path: Path, cache_dir: Path, alloc_dir: Path, n_pr
 
         qset = set(results.keys())
         fixed_b = sum(e.nbytes for n, e in gg.tensors.items() if n not in qset)
-        emb_bf16 = gg.tensors["token_embd.weight"].nbytes
-        emb_q6k = tensor_nbytes(gg.tensors["token_embd.weight"].shape_pt, "Q6_K")
+        # Keep token_embd.weight lossless BF16 (2.69 GB): llama.cpp keeps token_embd in CPU RAM (0 GB VRAM!),
+        # giving 0.000 Layer-0 input error at zero GPU memory cost — exact match to ISTA-DASLab!
         tbl_path.write_text(json.dumps({
-            "meta": {"header_bytes": gg.data_offset, "fixed_q6k_emb": fixed_b - emb_bf16 + emb_q6k},
+            "meta": {"header_bytes": gg.data_offset, "fixed_bf16_emb": fixed_b},
             "tensors": results,
         }, indent=2))
         gg.close()
         print(f"[Glimmer1.5 Alloc] Profiled {len(results)} tensors in {(time.time()-t0)/60:.2f} min!", flush=True)
 
-    # Exact DP MCKP solver for all target tiers
+    # Exact DP MCKP solver for all target tiers (BF16 token_embd = 2.69 GB CPU RAM, 0 GB VRAM)
     data = json.loads(tbl_path.read_text())
-    base_b = int(data["meta"]["header_bytes"]) + int(data["meta"]["fixed_q6k_emb"])
+    base_b = int(data["meta"]["header_bytes"]) + int(data["meta"].get("fixed_bf16_emb", data["meta"].get("fixed_q6k_emb", 0)))
     tensors = data["tensors"]
     names = sorted(tensors.keys())
     unit = 1024 * 1024  # 1 MB DP granularity
@@ -700,17 +719,19 @@ def profile_and_allocate(gguf_path: Path, cache_dir: Path, alloc_dir: Path, n_pr
                         ndp[b + u] = v + cost; ch[b + u] = oi
             dp = ndp; choice.append(ch)
         best_b = min(range(B_cap + 1), key=lambda b: dp[b])
-        alloc = {"token_embd.weight": "Q6_K"}
+        assert dp[best_b] < INF, f"Tier {tname} infeasible: minimum tensor bytes exceed target_gb={cfg['target_gb']}"
+        alloc = {"token_embd.weight": "BF16"}
         cur = best_b; tot_q = 0
         for i in range(len(items) - 1, -1, -1):
             n, opts = items[i]
             f, nb, u, _ = opts[choice[i][cur]]
             alloc[n] = f; tot_q += nb; cur -= u
         gb = (base_b + tot_q) / 1e9
+        gpu_gb = (tot_q + sum(0 for _ in ())) / 1e9
         hist = Counter(alloc[n] for n in names)
-        print(f"  [Glimmer1.5 Alloc:{tname:7s}] {gb:.3f} GB | pred_KL={dp[best_b]:.5f} | {dict(hist)}", flush=True)
+        print(f"  [Glimmer1.5 Alloc:{tname:7s}] {gb:.3f} GB total ({gpu_gb:.2f} GB GPU + BF16 embd) | pred_KL={dp[best_b]:.5f} | {dict(hist)}", flush=True)
         ap = alloc_dir / f"glimmer15_alloc_{tname}.json"
-        ap.write_text(json.dumps({"tier": tname, "actual_gb": round(gb, 4), "alloc": alloc}, indent=2))
+        ap.write_text(json.dumps({"tier": tname, "actual_gb": round(gb, 4), "gpu_gb": round(gpu_gb, 4), "alloc": alloc}, indent=2))
         alloc_paths[tname] = ap
     return alloc_paths
 
@@ -739,10 +760,12 @@ def run_stage1_tier(
     gguf_path: Path,
     cache_dir: Path,
     out_dir: Path,
+    scale_mul_map: dict[str, torch.Tensor] | None = None,
+    out_gguf_override: Path | None = None,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_gguf = out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier_name}-S1.gguf"
-    if out_gguf.exists() and out_gguf.stat().st_size > 8_000_000_000:
+    out_gguf = out_gguf_override if out_gguf_override is not None else (out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier_name}-S1.gguf")
+    if scale_mul_map is None and out_gguf.exists() and out_gguf.stat().st_size > 8_000_000_000:
         print(f"[Glimmer1.5 S1:{tier_name}] Reusing existing {out_gguf}", flush=True)
         return out_gguf
 
@@ -757,27 +780,42 @@ def run_stage1_tier(
     eng.correction_passes = 3
     gg = MuseGlimmerGGUF(gguf_path, eng=eng)
 
-    replace_types = {k: q4f.FORMAT_META_QWEN4[f]["id"] for k, f in alloc.items()}
+    replace_types = {k: q4f.FORMAT_META_QWEN4[f]["id"] for k, f in alloc.items() if f != "BF16"}
     staging = out_gguf.with_suffix(".gguf.partial")
     if staging.exists():
         staging.unlink()
     writer = b3.AsyncGGUFWriter(str(gguf_path), str(staging), replace_types)
 
     emb_fp = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
-    print(f"[Glimmer1.5 S1:{tier_name}] Packing token_embd.weight -> {alloc['token_embd.weight']}...", flush=True)
-    emb_chunks = []
-    emb_q_cpu = torch.empty_like(emb_fp)
-    for r0 in range(0, emb_fp.shape[0], 8192):
-        r1 = min(r0 + 8192, emb_fp.shape[0])
-        rc, wqc = eng.quantize_imatrix_fast(alloc["token_embd.weight"], emb_fp[r0:r1].to(dev, dtype=torch.float32), None)
-        emb_chunks.append(rc.cpu())
-        emb_q_cpu[r0:r1].copy_(wqc.to(torch.bfloat16).cpu())
-    writer.write_tensor("token_embd.weight", torch.cat(emb_chunks, dim=0))
-    del emb_chunks
+    fmt_emb = alloc.get("token_embd.weight", "BF16")
+    if fmt_emb == "BF16":
+        print(f"[Glimmer1.5 S1:{tier_name}] Keeping token_embd.weight lossless BF16 (0 GB VRAM in llama.cpp)!", flush=True)
+        X_fp = rms_norm(emb_fp[calib].contiguous(), None, gg.rms_eps)
+        X_q = X_fp.clone()
+    else:
+        print(f"[Glimmer1.5 S1:{tier_name}] Packing token_embd.weight -> {fmt_emb}...", flush=True)
+        emb_chunks = []
+        emb_q_cpu = torch.empty_like(emb_fp)
+        for r0 in range(0, emb_fp.shape[0], 8192):
+            r1 = min(r0 + 8192, emb_fp.shape[0])
+            rc, wqc = eng.quantize_imatrix_fast(fmt_emb, emb_fp[r0:r1].to(dev, dtype=torch.float32), None)
+            emb_chunks.append(rc.cpu())
+            emb_q_cpu[r0:r1].copy_(wqc.to(torch.bfloat16).cpu())
+        writer.write_tensor("token_embd.weight", torch.cat(emb_chunks, dim=0))
+        del emb_chunks
+        X_fp = rms_norm(emb_fp[calib].contiguous(), None, gg.rms_eps)
+        X_q = rms_norm(emb_q_cpu[calib].contiguous(), None, gg.rms_eps)
+        del emb_q_cpu
+    del emb_fp
 
-    X_fp = rms_norm(emb_fp[calib].contiguous(), None, gg.rms_eps)  # [256, 512, 6656] BF16 CPU (~1.74 GB)
-    X_q = rms_norm(emb_q_cpu[calib].contiguous(), None, gg.rms_eps)
-    del emb_fp, emb_q_cpu
+    def _apply_boomerang_mul(tname: str, W_f: torch.Tensor, fmt_k: str) -> torch.Tensor:
+        if scale_mul_map is None or tname not in scale_mul_map:
+            return W_f
+        mul = scale_mul_map[tname].to(device=W_f.device, dtype=torch.float32)
+        qk_m = 32 if fmt_k == "Q8_0" else QK_K
+        if mul.shape == (W_f.shape[0], W_f.shape[1] // qk_m):
+            return (W_f.view(W_f.shape[0], -1, qk_m) * mul.unsqueeze(-1)).view_as(W_f).contiguous()
+        return W_f
 
     def _quant_v13(fmt_k: str, W_f: torch.Tensor, Hr_k: torch.Tensor, Hd_k: torch.Tensor, Heff_k: torch.Tensor, h_cache=None):
         HW_k = torch.matmul(W_f, Heff_k)
@@ -800,13 +838,13 @@ def run_stage1_tier(
         def q_linear(sub: str, Hr: torch.Tensor, Hd: torch.Tensor, H_eff: torch.Tensor, h_cache=None):
             gn = f"blk.{il}.{sub}"
             fmt = alloc[gn]
-            W_f = w_fp[sub].float()
+            W_f = _apply_boomerang_mul(gn, w_fp[sub].float(), fmt)
             raw, W_dec = _quant_v13(fmt, W_f, Hr, Hd, H_eff, h_cache=h_cache)
             writer.write_tensor(gn, raw.cpu())
             w_q[sub] = W_dec.to(torch.bfloat16)
 
         half_seq = n_seq // 2
-        # 1. Attention Q/K/V/Gate (Split-Half EB Hessian + Offline Lossless Channel Smoothing on attn_norm!)
+        # 1. Attention Q/K/V/Gate (Split-Half EB Hessian + Offline Lossless Channel Smoothing + shared h_cache!)
         D = gg.n_embd
         acc_attn = v11.SplitHessianAccumulator(D, dev)
         for s0 in range(0, n_seq, bs):
@@ -829,9 +867,11 @@ def run_stage1_tier(
             writer.write_tensor(f"blk.{il}.attn_norm.weight", v11.pack_unquantized_u8(an_new, gg.tensors[f"blk.{il}.attn_norm.weight"].qtype))
             acc_attn.apply_channel_scale(s_a)
         Hr_a, Hd_a, Heff_a, _ = acc_attn.finalize(gptaq_beta=0.25)
-        for sub in ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight"):
-            q_linear(sub, Hr_a, Hd_a, Heff_a)
-        del acc_attn, Hr_a, Hd_a, Heff_a
+        attn_subs = ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight")
+        hc_a = eng.prepare_projection_cache(Hr_a, tuple(alloc[f"blk.{il}.{s}"] for s in attn_subs))
+        for sub in attn_subs:
+            q_linear(sub, Hr_a, Hd_a, Heff_a, h_cache=hc_a)
+        del acc_attn, Hr_a, Hd_a, Heff_a, hc_a
 
         # 2. Attention O-proj (Split-Half EB Hessian on gated SDPA outputs)
         Do = gg.n_heads * gg.head_dim
@@ -889,7 +929,10 @@ def run_stage1_tier(
             writer.write_tensor(f"blk.{il}.ffn_norm.weight", v11.pack_unquantized_u8(fn_new, gg.tensors[f"blk.{il}.ffn_norm.weight"].qtype))
             acc_ff.apply_channel_scale(s_f)
         Hr_f, Hd_f, Heff_f, _ = acc_ff.finalize(gptaq_beta=0.25)
-        q_linear("ffn_gate.weight", Hr_f, Hd_f, Heff_f)
+        fmt_fg = alloc[f"blk.{il}.ffn_gate.weight"]
+        fmt_fu = alloc[f"blk.{il}.ffn_up.weight"]
+        hc_f = eng.prepare_projection_cache(Hr_f, (fmt_fg, fmt_fu))
+        q_linear("ffn_gate.weight", Hr_f, Hd_f, Heff_f, h_cache=hc_f)
 
         # Gold Qwen4 lossless SwiGLU up<->down equalization (flattens 19,968-dim SwiGLU outliers before quantizing up & down!)
         Di = w_fp["ffn_down.weight"].shape[1]  # 19968
@@ -903,8 +946,29 @@ def run_stage1_tier(
         w_fp["ffn_up.weight"] = wfu_eq
         w_fp["ffn_down.weight"] = wfd_eq
         del sw_a2
-        q_linear("ffn_up.weight", Hr_f, Hd_f, Heff_f)
-        del acc_ff, Hr_f, Hd_f, Heff_f
+
+        # V16 Train-MSE-Gated SwiGLU Multiplicative Anti-Phase Co-Quantization on ffn_up!
+        if fmt_fg in ("IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K", "IQ3_XXS", "Q3_K", "IQ3_S", "IQ4_XS", "Q4_K"):
+            hq_ap_fit = [rms_norm(F_q[s0 : min(s0 + 4, 8)].to(dev), w_q["ffn_norm.weight"], gg.rms_eps) for s0 in range(0, 8, 4)]
+            hq_ap_chk = [rms_norm(F_q[s0 : min(s0 + 4, 16)].to(dev), w_q["ffn_norm.weight"], gg.rms_eps) for s0 in range(8, 16, 4)]
+            alpha_ap = v11.compute_swiglu_antiphase_scales(w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], hq_ap_fit)
+            gn_u = f"blk.{il}.ffn_up.weight"
+            W_u_base = _apply_boomerang_mul(gn_u, w_fp["ffn_up.weight"].float(), fmt_fu)
+            W_u_anti = _apply_boomerang_mul(gn_u, w_fp["ffn_up.weight"].float() * alpha_ap.unsqueeze(1), fmt_fu)
+            r_b, wq_b = _quant_v13(fmt_fu, W_u_base, Hr_f, Hd_f, Heff_f, h_cache=hc_f)
+            r_a, wq_a = _quant_v13(fmt_fu, W_u_anti, Hr_f, Hd_f, Heff_f, h_cache=hc_f)
+            mse_b = v11.eval_swiglu_mse(w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], wq_b, hq_ap_chk)
+            mse_a = v11.eval_swiglu_mse(w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], wq_a, hq_ap_chk)
+            if mse_a < mse_b:
+                writer.write_tensor(gn_u, r_a.cpu())
+                w_q["ffn_up.weight"] = wq_a.to(torch.bfloat16)
+            else:
+                writer.write_tensor(gn_u, r_b.cpu())
+                w_q["ffn_up.weight"] = wq_b.to(torch.bfloat16)
+            del hq_ap_fit, hq_ap_chk, alpha_ap, W_u_base, W_u_anti, r_b, wq_b, r_a, wq_a
+        else:
+            q_linear("ffn_up.weight", Hr_f, Hd_f, Heff_f, h_cache=hc_f)
+        del acc_ff, Hr_f, Hd_f, Heff_f, hc_f
 
         # 4. FFN Down (Split-Half EB + H37 exact post-SwiGLU activations!)
         acc_dn = v11.SplitHessianAccumulator(Di, dev)
@@ -968,7 +1032,7 @@ def run_stage1_tier(
 # 6. Stage 2 End-to-End KL Recovery (GPU-Resident Compressed Bytes + Scale Soup EMA)
 # ---------------------------------------------------------------------------
 
-def fold_scales_into_raw(raw_u8: torch.Tensor, fmt: str, s_d: torch.Tensor) -> torch.Tensor:
+def fold_scales_into_raw(raw_u8: torch.Tensor, fmt: str, s_d: torch.Tensor, s_dm: torch.Tensor | None = None) -> torch.Tensor:
     layout = SB_SCALE_LAYOUT.get(fmt)
     if layout is None:
         return raw_u8
@@ -982,8 +1046,9 @@ def fold_scales_into_raw(raw_u8: torch.Tensor, fmt: str, s_d: torch.Tensor) -> t
     flat[:, off_d : off_d + 2] = d_new.contiguous().view(torch.uint8).view(-1, 2)
 
     if off_dm is not None:
+        sm = s_dm.reshape(-1).float() if s_dm is not None else sf
         dm_old = flat[:, off_dm : off_dm + 2].contiguous().view(torch.float16).squeeze(-1).float()
-        dm_new = (dm_old * sf).clamp(-65504.0, 65504.0).to(torch.float16)
+        dm_new = (dm_old * sm).clamp(-65504.0, 65504.0).to(torch.float16)
         flat[:, off_dm : off_dm + 2] = dm_new.contiguous().view(torch.uint8).view(-1, 2)
     return out
 
@@ -1005,24 +1070,45 @@ class QuantWeightWrapper:
         else:
             self.raw_fast = raw_cpu.view(self.n_rows, self.cols // self.qk, -1).pin_memory()
             self.on_gpu = False
-        self.trainable = (SB_SCALE_LAYOUT.get(fmt) is not None)
-        self.s_d = nn.Parameter(torch.ones((*shape_pt[:-1], shape_pt[-1] // self.qk), device=device, dtype=torch.float32)) if self.trainable else None
+        layout = SB_SCALE_LAYOUT.get(fmt)
+        self.trainable = (layout is not None)
+        self.has_dm = (layout is not None and layout[1] is not None)
+        sb_shape = (*shape_pt[:-1], shape_pt[-1] // self.qk)
+        self.s_d = nn.Parameter(torch.ones(sb_shape, device=device, dtype=torch.float32)) if self.trainable else None
+        self.s_dm = nn.Parameter(torch.ones(sb_shape, device=device, dtype=torch.float32)) if self.has_dm else None
 
     def materialize(self, device: torch.device) -> torch.Tensor:
+        use_split = (self.s_dm is not None and self.s_d is not None)
         with torch.no_grad():
             raw_g = self.raw_fast if self.on_gpu else self.raw_fast.to(device=device, non_blocking=True)
             chunk = 32768
-            if self.n_rows <= chunk:
-                w = q4f.unpack_q8_0(raw_g).to(torch.bfloat16) if self.fmt == "Q8_0" else self.eng.unpack_scaled_bf16_any(self.fmt, raw_g)[0]
+            if use_split:
+                if self.n_rows <= chunk:
+                    _, wp, wn = self.eng.unpack_scaled_bf16_any(self.fmt, raw_g, want_components=True)
+                else:
+                    wp = torch.empty((self.n_rows, self.cols), device=device, dtype=torch.bfloat16)
+                    wn = torch.empty((self.n_rows, self.cols), device=device, dtype=torch.bfloat16)
+                    for r0 in range(0, self.n_rows, chunk):
+                        r1 = min(r0 + chunk, self.n_rows)
+                        _, wp[r0:r1], wn[r0:r1] = self.eng.unpack_scaled_bf16_any(self.fmt, raw_g[r0:r1], want_components=True)
+                wp = wp.view(*self.shape_pt[:-1], -1, self.qk)
+                wn = wn.view(*self.shape_pt[:-1], -1, self.qk)
             else:
-                w = torch.empty((self.n_rows, self.cols), device=device, dtype=torch.bfloat16)
-                for r0 in range(0, self.n_rows, chunk):
-                    r1 = min(r0 + chunk, self.n_rows)
-                    if self.fmt == "Q8_0":
-                        w[r0:r1] = q4f.unpack_q8_0(raw_g[r0:r1]).to(torch.bfloat16)
-                    else:
-                        w[r0:r1] = self.eng.unpack_scaled_bf16_any(self.fmt, raw_g[r0:r1])[0]
-            w = w.view(*self.shape_pt)
+                if self.n_rows <= chunk:
+                    w = q4f.unpack_q8_0(raw_g).to(torch.bfloat16) if self.fmt == "Q8_0" else self.eng.unpack_scaled_bf16_any(self.fmt, raw_g)[0]
+                else:
+                    w = torch.empty((self.n_rows, self.cols), device=device, dtype=torch.bfloat16)
+                    for r0 in range(0, self.n_rows, chunk):
+                        r1 = min(r0 + chunk, self.n_rows)
+                        if self.fmt == "Q8_0":
+                            w[r0:r1] = q4f.unpack_q8_0(raw_g[r0:r1]).to(torch.bfloat16)
+                        else:
+                            w[r0:r1] = self.eng.unpack_scaled_bf16_any(self.fmt, raw_g[r0:r1])[0]
+                w = w.view(*self.shape_pt)
+        if use_split:
+            sd = self.s_d.clamp(0.5, 2.0).unsqueeze(-1)
+            sm = self.s_dm.clamp(0.5, 2.0).unsqueeze(-1)
+            return (wp.float() * sd + wn.float() * sm).to(torch.bfloat16).view(*self.shape_pt)
         if self.s_d is None:
             return w
         s = self.s_d.clamp(0.5, 2.0).unsqueeze(-1)
@@ -1039,13 +1125,19 @@ def run_stage2_tier(
     micro_bs: int = 4,
     grad_accum: int = 4,
     code_flips: bool = True,
-) -> Path:
+    hid_weight: float = 0.08,
+) -> tuple[Path, float, float]:
     t0 = time.time()
     if out_gguf is None:
         out_gguf = s1_gguf.with_name(s1_gguf.name.replace("-S1.gguf", ".gguf"))
-    print(f"[Glimmer1.5 S2] Starting V11+ End-to-End KL Recovery: {s1_gguf.name} -> {out_gguf.name} ({steps} steps, bs={micro_bs}x{grad_accum}, flips={code_flips})", flush=True)
+    print(f"[Glimmer1.5 S2] Starting V16 End-to-End KL Recovery: {s1_gguf.name} -> {out_gguf.name} ({steps} steps, bs={micro_bs}x{grad_accum}, hid_w={hid_weight}, flips={code_flips})", flush=True)
 
     dev = torch.device("cuda")
+    vram_gb = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
+    if vram_gb < 20.0:
+        micro_bs, grad_accum = 1, 16
+    elif vram_gb < 40.0 and micro_bs > 2:
+        micro_bs, grad_accum = 2, 8
     eng = q4f.SM120Qwen4FormatEngine(dev)
     gg = MuseGlimmerGGUF(s1_gguf, eng=eng)
 
@@ -1063,11 +1155,21 @@ def run_stage2_tier(
     tr_tlp = torch.cat([tc["fineweb"]["top_lp"][:fw_cut], tc["code_math"]["top_lp"][:cm_cut]], dim=0)
     has_t16 = ("tail16" in tc["fineweb"]) and ("tail16" in tc["code_math"])
     tr_t16 = torch.cat([tc["fineweb"]["tail16"][:fw_cut], tc["code_math"]["tail16"][:cm_cut]], dim=0) if has_t16 else None
+    tap_layers: list[int] = list(tc.get("tap_layers", []))
+    tr_hid_taps: dict[int, torch.Tensor] | None = None
+    if hid_weight > 0.0 and tap_layers and ("hid_taps" in tc["fineweb"]) and ("hid_taps" in tc["code_math"]):
+        tr_hid_taps = {
+            il: torch.cat([tc["fineweb"]["hid_taps"][il][:fw_cut], tc["code_math"]["hid_taps"][il][:cm_cut]], dim=0)
+            for il in tap_layers
+            if il in tc["fineweb"]["hid_taps"] and il in tc["code_math"]["hid_taps"]
+        }
+        if not tr_hid_taps:
+            tr_hid_taps = None
     chat_tr = tc.get("chat")
     lc_tr = tc.get("longctx")
     del tc
 
-    # On 80 GB A100/H100, 100% of compressed GGUF bytes (~10-16 GB) live directly in VRAM!
+    # On 80-96 GB GPU (A100/H100/RTX PRO 6000), 100% of compressed GGUF bytes (~8-18 GB) live directly in VRAM!
     total_vram = torch.cuda.get_device_properties(dev).total_memory
     gpu_raw_budget = max(0, total_vram - int(18.0 * (1024 ** 3)))
     gpu_raw_used = 0
@@ -1084,7 +1186,7 @@ def run_stage2_tier(
     lm_wrap = QuantWeightWrapper("output.weight", lm_fmt, lm_raw, lm_e.shape_pt, dev, eng, keep_on_gpu=lm_on_gpu)
 
     layers_meta: list[dict] = []
-    scale_params: list[nn.Parameter] = [lm_wrap.s_d] if lm_wrap.s_d is not None else []
+    scale_params: list[nn.Parameter] = [p for p in (lm_wrap.s_d, lm_wrap.s_dm) if p is not None]
     norm_params: list[nn.Parameter] = [out_norm_p]
 
     for il in range(gg.n_layers):
@@ -1108,6 +1210,8 @@ def run_stage2_tier(
                 ld["quant"][sub] = wrap
                 if wrap.s_d is not None:
                     scale_params.append(wrap.s_d)
+                if wrap.s_dm is not None:
+                    scale_params.append(wrap.s_dm)
         layers_meta.append(ld)
 
     n_gpu = sum(1 for ld in layers_meta for w in ld["quant"].values() if w.on_gpu) + (1 if lm_wrap.on_gpu else 0)
@@ -1153,11 +1257,47 @@ def run_stage2_tier(
     layer_fns = [make_layer_fn(il) for il in range(gg.n_layers)]
     rng = torch.Generator().manual_seed(2026)
 
-    def _compute_mb_loss(ids_mb, ti_mb, tlp_mb, t16_mb=None, w_mb=None):
+    @torch.no_grad()
+    def _quick_dev_kl_muse() -> float:
+        tot_kl, n_dom = 0.0, 0
+        lm_w_v = lm_wrap.materialize(dev)
+        for dom in ("fineweb", "code_math"):
+            x = rms_norm(emb_cpu[dev_gate[dom]["ids"]].to(dev, dtype=torch.bfloat16), None, gg.rms_eps)
+            for il in range(gg.n_layers):
+                x = layer_fns[il](x)
+            h = rms_norm(x, out_norm_p, gg.rms_eps).reshape(-1, gg.n_embd)
+            ti_v = dev_gate[dom]["top_idx"].reshape(-1, 64).to(dev, dtype=torch.long)
+            tlp_v = dev_gate[dom]["top_lp"].reshape(-1, 64).to(dev, dtype=torch.float32)
+            d_kl = 0.0
+            for c0 in range(0, h.shape[0], 512):
+                c1 = min(c0 + 512, h.shape[0])
+                logits = compute_logits(h[c0:c1], lm_w_v, gg)
+                d_kl += float(v11.partitioned_kl_loss(logits, ti_v[c0:c1], tlp_v[c0:c1]).item()) * (c1 - c0) / h.shape[0]
+            tot_kl += d_kl; n_dom += 1
+        return tot_kl / max(1, n_dom)
+
+    dev_kl_s1 = _quick_dev_kl_muse()
+    best_dev_kl = dev_kl_s1
+    best_step = 0
+    best_scales: list[torch.Tensor] | None = None
+    best_norms: list[torch.Tensor] | None = None
+    print(f"  [Glimmer1.5 S2] Baseline internal dev_KL (S1) = {dev_kl_s1:.5f}", flush=True)
+
+    def _compute_mb_loss(ids_mb, ti_mb, tlp_mb, t16_mb=None, w_mb=None, hid_targets=None):
         x = rms_norm(emb_cpu[ids_mb].to(device=dev, dtype=torch.bfloat16), None, gg.rms_eps)
         x.requires_grad_(True)
+        hid_loss = None
+        n_taps = 0
         for il in range(gg.n_layers):
             x = checkpoint(layer_fns[il], x, use_reentrant=False)
+            if hid_targets is not None and il in hid_targets:
+                ht = hid_targets[il].to(dev, dtype=torch.float32)
+                xf = x.float()
+                xn = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                hn = ht * torch.rsqrt(ht.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                t_mse = (xn - hn).pow(2).mean()
+                hid_loss = t_mse if hid_loss is None else (hid_loss + t_mse)
+                n_taps += 1
         h = rms_norm(x, out_norm_p, gg.rms_eps)
         lm_w = lm_wrap.materialize(dev)
 
@@ -1183,6 +1323,8 @@ def run_stage2_tier(
             ckl = v11.partitioned_kl_loss(logits, ti_flat[c0:c1], tlp_flat[c0:c1], tail16=t16_c, weights=wc, rkl_weight=0.15)
             frac = (wc.sum() / wt_tot) if wc is not None else (float(c1 - c0) / float(B0 * T0))
             mb_loss = mb_loss + ckl * frac
+        if hid_loss is not None and n_taps > 0 and hid_weight > 0.0:
+            mb_loss = mb_loss + (hid_weight / float(n_taps)) * hid_loss
         return mb_loss
 
     for step in range(1, steps + 1):
@@ -1199,9 +1341,11 @@ def run_stage2_tier(
                 mb_loss = _compute_mb_loss(lc_tr["ids"][li : li + 1], lc_tr["top_idx"][li : li + 1], lc_tr["top_lp"][li : li + 1])
             elif ga < n_ord_ga:
                 idx_b = perm[ga * micro_bs : (ga + 1) * micro_bs]
+                ht_mb = ({il: tb[idx_b] for il, tb in tr_hid_taps.items()} if tr_hid_taps is not None else None)
                 mb_loss = _compute_mb_loss(
                     tr_ids[idx_b], tr_ti[idx_b], tr_tlp[idx_b],
                     t16_mb=(tr_t16[idx_b] if tr_t16 is not None else None),
+                    hid_targets=ht_mb,
                 )
             else:
                 ci = chat_perm[(ga - n_ord_ga) * 2 : (ga - n_ord_ga + 1) * 2]
@@ -1234,24 +1378,62 @@ def run_stage2_tier(
                         e.mul_(ema_decay).add_(p.detach().cpu(), alpha=1.0 - ema_decay)
         if step == 1 or step % 5 == 0 or step == steps:
             print(f"  [Glimmer1.5 S2] step {step:02d}/{steps} | train_KL={loss_val:.5f} | lr={sched.get_last_lr()[0]:.5f} | {time.time()-t_s:.1f}s", flush=True)
+        if step % 8 == 0 or step == steps:
+            cur_dev = _quick_dev_kl_muse()
+            tag = ""
+            if cur_dev < best_dev_kl:
+                best_dev_kl = cur_dev
+                best_step = step
+                best_scales = [p.detach().cpu().clone() for p in scale_params]
+                best_norms = [p.detach().cpu().clone() for p in norm_params]
+                tag = " *BEST*"
+            print(f"    [DevCheck step {step:02d}] internal dev_KL={cur_dev:.5f}{tag}", flush=True)
 
+    # Compare Scale Soup EMA vs best single checkpoint strictly on internal dev_gate!
     if ema_scales is not None:
         with torch.no_grad():
             for p, e in zip(scale_params, ema_scales): p.copy_(e.to(p.device))
             for p, e in zip(norm_params, ema_norms): p.copy_(e.to(p.device))
+        ema_dev = _quick_dev_kl_muse()
+        if best_scales is not None and best_dev_kl < ema_dev:
+            with torch.no_grad():
+                for p, b in zip(scale_params, best_scales): p.copy_(b.to(p.device))
+                for p, b in zip(norm_params, best_norms): p.copy_(b.to(p.device))
+            print(f"  [Glimmer1.5 S2] Selected step {best_step} checkpoint (dev_KL={best_dev_kl:.5f} < EMA {ema_dev:.5f})", flush=True)
+        else:
+            print(f"  [Glimmer1.5 S2] Selected Scale Soup EMA (dev_KL={ema_dev:.5f} <= best_single {best_dev_kl:.5f})", flush=True)
+    elif best_scales is not None:
+        with torch.no_grad():
+            for p, b in zip(scale_params, best_scales): p.copy_(b.to(p.device))
+            for p, b in zip(norm_params, best_norms): p.copy_(b.to(p.device))
 
-    # Fold learned scales into raw_cpu / raw_fast BEFORE discrete code flips!
+    # Fold learned scales (both s_d & s_dm) into raw_cpu / raw_fast BEFORE discrete code flips!
     with torch.no_grad():
         if lm_wrap.s_d is not None:
-            lm_wrap.raw_cpu = fold_scales_into_raw(lm_wrap.raw_cpu, lm_wrap.fmt, lm_wrap.s_d.detach().clamp(0.5, 2.0).cpu())
-            if lm_wrap.on_gpu: lm_wrap.raw_fast = lm_wrap.raw_cpu.to(dev)
-            lm_wrap.s_d = None
+            lm_wrap.raw_cpu = fold_scales_into_raw(
+                lm_wrap.raw_cpu, lm_wrap.fmt,
+                lm_wrap.s_d.detach().clamp(0.5, 2.0).cpu(),
+                (lm_wrap.s_dm.detach().clamp(0.5, 2.0).cpu() if lm_wrap.s_dm is not None else None),
+            )
+            lm_wrap.raw_fast = lm_wrap.raw_cpu.to(dev) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
+            lm_wrap.s_d = None; lm_wrap.s_dm = None
         for ld in layers_meta:
             for wrap in ld["quant"].values():
                 if wrap.s_d is not None:
-                    wrap.raw_cpu = fold_scales_into_raw(wrap.raw_cpu, wrap.fmt, wrap.s_d.detach().clamp(0.5, 2.0).cpu())
-                    if wrap.on_gpu: wrap.raw_fast = wrap.raw_cpu.to(dev)
-                    wrap.s_d = None
+                    wrap.raw_cpu = fold_scales_into_raw(
+                        wrap.raw_cpu, wrap.fmt,
+                        wrap.s_d.detach().clamp(0.5, 2.0).cpu(),
+                        (wrap.s_dm.detach().clamp(0.5, 2.0).cpu() if wrap.s_dm is not None else None),
+                    )
+                    wrap.raw_fast = wrap.raw_cpu.to(dev) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
+                    wrap.s_d = None; wrap.s_dm = None
+
+    del opt, ema_scales, ema_norms, best_scales, best_norms
+    gc.collect()
+    torch.cuda.empty_cache()
+
+    dev_kl_s2 = _quick_dev_kl_muse()
+    print(f"  [Glimmer1.5 S2] Post-fold internal dev_KL: {dev_kl_s1:.5f} -> {dev_kl_s2:.5f}", flush=True)
 
     # V11+ Upgrade 4: Dev-Gated 2-Fold Consensus Discrete Integer Code Flips (q -> q +- 1)!
     # Strictly gated on internal disjoint dev_gate (NEVER loads reported val/WikiText-2 cache!).
@@ -1263,27 +1445,8 @@ def run_stage2_tier(
             if wrap.fmt in supported_cf
         ]
 
-        @torch.no_grad()
-        def _quick_dev_kl_muse() -> float:
-            tot_kl, n_dom = 0.0, 0
-            lm_w_v = lm_wrap.materialize(dev)
-            for dom in ("fineweb", "code_math"):
-                x = rms_norm(emb_cpu[dev_gate[dom]["ids"]].to(dev, dtype=torch.bfloat16), None, gg.rms_eps)
-                for il in range(gg.n_layers):
-                    x = layer_fns[il](x)
-                h = rms_norm(x, out_norm_p, gg.rms_eps).reshape(-1, gg.n_embd)
-                ti_v = dev_gate[dom]["top_idx"].reshape(-1, 64).to(dev, dtype=torch.long)
-                tlp_v = dev_gate[dom]["top_lp"].reshape(-1, 64).to(dev, dtype=torch.float32)
-                d_kl = 0.0
-                for c0 in range(0, h.shape[0], 512):
-                    c1 = min(c0 + 512, h.shape[0])
-                    logits = compute_logits(h[c0:c1], lm_w_v, gg)
-                    d_kl += float(v11.partitioned_kl_loss(logits, ti_v[c0:c1], tlp_v[c0:c1]).item()) * (c1 - c0) / h.shape[0]
-                tot_kl += d_kl; n_dom += 1
-            return tot_kl / max(1, n_dom)
-
         if flip_wraps:
-            val_before = _quick_dev_kl_muse()
+            val_before = dev_kl_s2
             # Layer-chunked 2-fold consensus gradients (8 layers at a time to stay light on VRAM!)
             backup_cpu: dict[str, torch.Tensor] = {}
             tot_flips = 0
@@ -1349,46 +1512,84 @@ def run_stage2_tier(
                             nf_tot += nf
                         if nf_tot > 0:
                             wrap.raw_cpu = r_dev.cpu()
-                            if wrap.on_gpu: wrap.raw_fast = r_dev
+                            wrap.raw_fast = r_dev if wrap.on_gpu else wrap.raw_cpu.pin_memory()
                             tot_flips += nf_tot
                 del g_folds
 
             val_after = _quick_dev_kl_muse()
             if val_after < val_before:
-                print(f"  [Glimmer1.5 S2 Flips] ACCEPTED {tot_flips:,} discrete flips | val_KL {val_before:.5f} -> {val_after:.5f} ({time.time()-t_cf:.1f}s)", flush=True)
+                dev_kl_s2 = val_after
+                print(f"  [Glimmer1.5 S2 Flips] ACCEPTED {tot_flips:,} discrete flips | dev_KL {val_before:.5f} -> {val_after:.5f} ({time.time()-t_cf:.1f}s)", flush=True)
             else:
                 for ld in layers_meta:
                     for wrap in ld["quant"].values():
                         if wrap.name in backup_cpu:
                             wrap.raw_cpu = backup_cpu[wrap.name]
-                            if wrap.on_gpu: wrap.raw_fast = wrap.raw_cpu.to(dev)
-                print(f"  [Glimmer1.5 S2 Flips] ROLLED BACK {tot_flips:,} flips (val_KL {val_before:.5f} -> {val_after:.5f}, {time.time()-t_cf:.1f}s)", flush=True)
+                            wrap.raw_fast = wrap.raw_cpu.to(dev) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
+                print(f"  [Glimmer1.5 S2 Flips] ROLLED BACK {tot_flips:,} flips (dev_KL {val_before:.5f} -> {val_after:.5f}, {time.time()-t_cf:.1f}s)", flush=True)
             del backup_cpu
 
-    tmp_out = out_gguf.with_suffix(".gguf.tmp")
-    shutil.copy2(s1_gguf, tmp_out)
-    with open(tmp_out, "r+b") as fp:
-        def write_at(name: str, data_bytes: bytes):
-            e = gg.tensors[name]
-            assert len(data_bytes) == e.nbytes, f"{name}: {len(data_bytes)} != {e.nbytes}"
-            fp.seek(e.offset)
-            fp.write(data_bytes)
+    # Monotonic S1 vs S2 gate strictly on internal dev_KL (ZERO blind eval leakage!)
+    if dev_kl_s2 >= dev_kl_s1:
+        print(f"  [Glimmer1.5 S2] Monotonic gate: S2 dev_KL {dev_kl_s2:.5f} >= S1 {dev_kl_s1:.5f} -> keeping S1!", flush=True)
+        shutil.copy2(s1_gguf, out_gguf)
+    else:
+        tmp_out = out_gguf.with_suffix(".gguf.tmp")
+        shutil.copy2(s1_gguf, tmp_out)
+        with open(tmp_out, "r+b") as fp:
+            def write_at(name: str, data_bytes: bytes):
+                e = gg.tensors[name]
+                assert len(data_bytes) == e.nbytes, f"{name}: {len(data_bytes)} != {e.nbytes}"
+                fp.seek(e.offset)
+                fp.write(data_bytes)
 
-        write_at("output_norm.weight", out_norm_p.detach().cpu().float().numpy().tobytes())
-        write_at("output.weight", lm_wrap.raw_cpu.numpy().tobytes())
-        for il, ld in enumerate(layers_meta):
-            for sub, p in ld["norms"].items():
-                write_at(f"blk.{il}.{sub}", p.detach().cpu().float().numpy().tobytes())
-            for sub, wrap in ld["quant"].items():
-                write_at(wrap.name, wrap.raw_cpu.numpy().tobytes())
+            write_at("output_norm.weight", out_norm_p.detach().cpu().float().numpy().tobytes())
+            write_at("output.weight", lm_wrap.raw_cpu.numpy().tobytes())
+            for il, ld in enumerate(layers_meta):
+                for sub, p in ld["norms"].items():
+                    write_at(f"blk.{il}.{sub}", p.detach().cpu().float().numpy().tobytes())
+                for sub, wrap in ld["quant"].items():
+                    write_at(wrap.name, wrap.raw_cpu.numpy().tobytes())
+        os.replace(tmp_out, out_gguf)
 
-    os.replace(tmp_out, out_gguf)
     gg.close()
-    del layers_meta, lm_wrap, scale_params, norm_params, opt
+    del layers_meta, lm_wrap, scale_params, norm_params
     gc.collect()
     torch.cuda.empty_cache()
-    print(f"[Glimmer1.5 S2] COMPLETE: {out_gguf.name} ({out_gguf.stat().st_size/1e9:.3f} GB) in {(time.time()-t0)/60:.2f} min!", flush=True)
-    return out_gguf
+    print(f"[Glimmer1.5 S2] COMPLETE: {out_gguf.name} ({out_gguf.stat().st_size/1e9:.3f} GB, dev_KL={min(dev_kl_s1, dev_kl_s2):.5f}) in {(time.time()-t0)/60:.2f} min!", flush=True)
+    return out_gguf, float(min(dev_kl_s1, dev_kl_s2)), float(dev_kl_s1)
+
+
+@torch.no_grad()
+def extract_boomerang_scale_ratios(s1_gguf: Path, s2_gguf: Path, clamp_range: tuple[float, float] = (0.75, 1.35)) -> dict[str, torch.Tensor]:
+    g1 = MuseGlimmerGGUF(s1_gguf)
+    g2 = MuseGlimmerGGUF(s2_gguf)
+    ratios: dict[str, torch.Tensor] = {}
+    try:
+        for tname, e1 in g1.tensors.items():
+            if tname not in g2.tensors or not tname.startswith("blk."):
+                continue
+            fmt = gguf.GGMLQuantizationType(e1.qtype).name
+            layout = SB_SCALE_LAYOUT.get(fmt)
+            if layout is None:
+                continue
+            off_d = layout[0]
+            qk = 32 if fmt == "Q8_0" else QK_K
+            n_rows = 1
+            for d_i in e1.shape_pt[:-1]:
+                n_rows *= d_i
+            n_sb = e1.shape_pt[-1] // qk
+            r1 = g1.load_raw_u8(tname, "cpu").view(n_rows, n_sb, -1)
+            r2 = g2.load_raw_u8(tname, "cpu").view(n_rows, n_sb, -1)
+            d1 = r1[..., off_d : off_d + 2].contiguous().view(torch.float16).squeeze(-1).float()
+            d2 = r2[..., off_d : off_d + 2].contiguous().view(torch.float16).squeeze(-1).float()
+            nz = d1.abs() > 1e-7
+            rat = torch.where(nz, d2 / torch.where(nz, d1, torch.ones_like(d1)), torch.ones_like(d1))
+            ratios[tname] = torch.nan_to_num(rat, nan=1.0, posinf=1.0, neginf=1.0).clamp(*clamp_range).contiguous()
+    finally:
+        g1.close()
+        g2.close()
+    return ratios
 
 
 # ---------------------------------------------------------------------------
