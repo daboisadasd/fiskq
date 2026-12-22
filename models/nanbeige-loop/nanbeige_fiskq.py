@@ -1798,7 +1798,7 @@ def run_stage2_tier(
                 lm_wrap.s_d.detach().clamp(0.5, 2.0).cpu(),
                 (lm_wrap.s_dm.detach().clamp(0.5, 2.0).cpu() if lm_wrap.s_dm is not None else None),
             )
-            lm_wrap.raw_fast = lm_wrap.raw_cpu.to(dev)
+            lm_wrap.raw_fast = lm_wrap.raw_cpu.to(dev) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
             lm_wrap.s_d = None
             lm_wrap.s_dm = None
         for ld in layers_meta:
@@ -1957,7 +1957,7 @@ def run_stage2_tier(
                         r_lm_new[r0:r1].copy_(rc.cpu())
                     if nf_lm > 0:
                         lm_wrap.raw_cpu = r_lm_new
-                        lm_wrap.raw_fast = r_lm_new.to(dev)
+                        lm_wrap.raw_fast = r_lm_new.to(dev) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
                         tot_flips += nf_lm
                 del g_lm_folds
 
@@ -1968,7 +1968,7 @@ def run_stage2_tier(
             else:
                 if "output.weight" in backup_cpu:
                     lm_wrap.raw_cpu = backup_cpu["output.weight"]
-                    lm_wrap.raw_fast = lm_wrap.raw_cpu.to(dev)
+                    lm_wrap.raw_fast = lm_wrap.raw_cpu.to(dev) if lm_wrap.on_gpu else lm_wrap.raw_cpu.pin_memory()
                 for ld in layers_meta:
                     for wrap in ld["quant"].values():
                         if wrap.name in backup_cpu:
