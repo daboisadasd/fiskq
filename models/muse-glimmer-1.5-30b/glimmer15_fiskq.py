@@ -497,10 +497,11 @@ def build_teacher_caches(gguf_path: Path, model_dir: Path, cache_dir: Path, topk
                 print(f"  [Glimmer1.5 Teacher] layer {il+1}/{gg.n_layers} ({time.time()-t0:.1f}s)", flush=True)
         return x_all, taps_out
 
-    h512, h512_taps = run_all_layers(seq512, bs=16, record_taps_n=80)
-    hlc, _ = run_all_layers(torch.cat([lc_tr, lc_va], dim=0), bs=2)
-    h_ctr, _ = run_all_layers(chat_splits["train"]["ids"], bs=8) if chat_splits else (None, {})
-    h_cva, _ = run_all_layers(chat_splits["val"]["ids"], bs=8) if chat_splits else (None, {})
+    vram_gb_tc = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
+    h512, h512_taps = run_all_layers(seq512, bs=(8 if vram_gb_tc < 20.0 else 16), record_taps_n=80)
+    hlc, _ = run_all_layers(torch.cat([lc_tr, lc_va], dim=0), bs=(1 if vram_gb_tc < 20.0 else 2))
+    h_ctr, _ = run_all_layers(chat_splits["train"]["ids"], bs=(4 if vram_gb_tc < 20.0 else 8)) if chat_splits else (None, {})
+    h_cva, _ = run_all_layers(chat_splits["val"]["ids"], bs=(4 if vram_gb_tc < 20.0 else 8)) if chat_splits else (None, {})
     del emb
 
     out_norm = gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32)
@@ -829,7 +830,8 @@ def run_stage1_tier(
             r_k, wq_k, _ = v9.refit_superblock_d_inplace(fmt_k, r_k, wq_k, Hr_k, HW_k, ridge=1e-2)
         return r_k, wq_k
 
-    bs = 16
+    vram_gb_s1 = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
+    bs = 4 if vram_gb_s1 < 20.0 else 16
     for il in range(gg.n_layers):
         t_l = time.time()
         w_fp = load_layer_weights(gg, il, device=dev, dtype=torch.bfloat16)
@@ -980,8 +982,10 @@ def run_stage1_tier(
             sq = (F.silu(F.linear(hq, w_q["ffn_gate.weight"])) * F.linear(hq, w_q["ffn_up.weight"])).reshape(-1, Di)
             acc_dn.update(sq, sf, is_second_half=((s0 // bs) % 2 == 1))
         Hr_d, Hd_d, Heff_d, _ = acc_dn.finalize(gptaq_beta=0.25)
+        del acc_dn
+        torch.cuda.empty_cache()
         q_linear("ffn_down.weight", Hr_d, Hd_d, Heff_d)
-        del acc_dn, Hr_d, Hd_d, Heff_d
+        del Hr_d, Hd_d, Heff_d
 
         # Advance full layer output X_fp & X_q
         for s0 in range(0, n_seq, bs):
@@ -1008,16 +1012,18 @@ def run_stage1_tier(
         hq_l = rms_norm(X_q[s0:s1].to(dev), out_norm, gg.rms_eps).reshape(-1, gg.n_embd)
         acc_lm.update(hq_l, hf_l, is_second_half=((s0 // bs) % 2 == 1))
     Hr_lm, Hd_lm, Heff_lm, _ = acc_lm.finalize(gptaq_beta=0.25)
+    del acc_lm
     lm_fp = gg.load_tensor("output.weight", device="cpu", dtype=torch.bfloat16)
     fmt_lm = alloc["output.weight"]
     lm_chunks = []
     hc_lm = eng.prepare_projection_cache(Hr_lm, (fmt_lm,))
-    for r0 in range(0, lm_fp.shape[0], 16384):
-        r1 = min(r0 + 16384, lm_fp.shape[0])
+    lm_rc = 8192 if vram_gb_s1 < 20.0 else 16384
+    for r0 in range(0, lm_fp.shape[0], lm_rc):
+        r1 = min(r0 + lm_rc, lm_fp.shape[0])
         W_c = lm_fp[r0:r1].to(dev, dtype=torch.float32)
         rc, _ = _quant_v13(fmt_lm, W_c, Hr_lm, Hd_lm, Heff_lm, h_cache=hc_lm)
         lm_chunks.append(rc.cpu())
-    del acc_lm, Hr_lm, Hd_lm, Heff_lm
+    del Hr_lm, Hd_lm, Heff_lm, hc_lm
     writer.write_tensor("output.weight", torch.cat(lm_chunks, dim=0))
     writer.close()
     os.replace(staging, out_gguf)
@@ -1261,18 +1267,22 @@ def run_stage2_tier(
     def _quick_dev_kl_muse() -> float:
         tot_kl, n_dom = 0.0, 0
         lm_w_v = lm_wrap.materialize(dev)
+        bs_v = 2 if vram_gb < 20.0 else 8
         for dom in ("fineweb", "code_math"):
-            x = rms_norm(emb_cpu[dev_gate[dom]["ids"]].to(dev, dtype=torch.bfloat16), None, gg.rms_eps)
-            for il in range(gg.n_layers):
-                x = layer_fns[il](x)
-            h = rms_norm(x, out_norm_p, gg.rms_eps).reshape(-1, gg.n_embd)
-            ti_v = dev_gate[dom]["top_idx"].reshape(-1, 64).to(dev, dtype=torch.long)
-            tlp_v = dev_gate[dom]["top_lp"].reshape(-1, 64).to(dev, dtype=torch.float32)
+            ids_v = dev_gate[dom]["ids"]
             d_kl = 0.0
-            for c0 in range(0, h.shape[0], 512):
-                c1 = min(c0 + 512, h.shape[0])
-                logits = compute_logits(h[c0:c1], lm_w_v, gg)
-                d_kl += float(v11.partitioned_kl_loss(logits, ti_v[c0:c1], tlp_v[c0:c1]).item()) * (c1 - c0) / h.shape[0]
+            for s0 in range(0, ids_v.shape[0], bs_v):
+                s1 = min(s0 + bs_v, ids_v.shape[0])
+                x = rms_norm(emb_cpu[ids_v[s0:s1]].to(dev, dtype=torch.bfloat16), None, gg.rms_eps)
+                for il in range(gg.n_layers):
+                    x = layer_fns[il](x)
+                h = rms_norm(x, out_norm_p, gg.rms_eps).reshape(-1, gg.n_embd)
+                ti_v = dev_gate[dom]["top_idx"][s0:s1].reshape(-1, 64).to(dev, dtype=torch.long)
+                tlp_v = dev_gate[dom]["top_lp"][s0:s1].reshape(-1, 64).to(dev, dtype=torch.float32)
+                for c0 in range(0, h.shape[0], 256):
+                    c1 = min(c0 + 256, h.shape[0])
+                    logits = compute_logits(h[c0:c1], lm_w_v, gg)
+                    d_kl += float(v11.partitioned_kl_loss(logits, ti_v[c0:c1], tlp_v[c0:c1]).item()) * (c1 - c0) / (ids_v.shape[0] * ids_v.shape[1])
             tot_kl += d_kl; n_dom += 1
         return tot_kl / max(1, n_dom)
 
@@ -1310,7 +1320,7 @@ def run_stage2_tier(
         wt_tot = wt_flat.sum().clamp_min(1e-6) if wt_flat is not None else float(B0 * T0)
 
         mb_loss = torch.zeros((), device=dev, dtype=torch.float32)
-        tok_chunk = 512
+        tok_chunk = 256 if vram_gb < 20.0 else 512
         for c0 in range(0, B0 * T0, tok_chunk):
             c1 = min(c0 + tok_chunk, B0 * T0)
             wc = wt_flat[c0:c1] if wt_flat is not None else None
@@ -1348,7 +1358,8 @@ def run_stage2_tier(
                     hid_targets=ht_mb,
                 )
             else:
-                ci = chat_perm[(ga - n_ord_ga) * 2 : (ga - n_ord_ga + 1) * 2]
+                chat_bs = 1 if vram_gb < 20.0 else 2
+                ci = chat_perm[(ga - n_ord_ga) * chat_bs : (ga - n_ord_ga + 1) * chat_bs]
                 t_len = min(chat_tr["ids"].shape[1], max(64, ((max(int(chat_tr["lens"][int(j)]) for j in ci) + 63) // 64) * 64))
                 mb_loss = _compute_mb_loss(
                     chat_tr["ids"][ci, :t_len], chat_tr["top_idx"][ci, :t_len], chat_tr["top_lp"][ci, :t_len],
@@ -1447,11 +1458,13 @@ def run_stage2_tier(
 
         if flip_wraps:
             val_before = dev_kl_s2
-            # Layer-chunked 2-fold consensus gradients (8 layers at a time to stay light on VRAM!)
+            # Layer-chunked 2-fold consensus gradients (adaptive chunk for 16 GB WDDM safety!)
             backup_cpu: dict[str, torch.Tensor] = {}
             tot_flips = 0
-            for blk0 in range(0, gg.n_layers, 8):
-                blk1 = min(blk0 + 8, gg.n_layers)
+            blk_step = 2 if vram_gb < 20.0 else 8
+            cf_bs = 1 if vram_gb < 20.0 else 4
+            for blk0 in range(0, gg.n_layers, blk_step):
+                blk1 = min(blk0 + blk_step, gg.n_layers)
                 w_params: dict[str, nn.Parameter] = {}
                 for il in range(blk0, blk1):
                     for sub, wrap in layers_meta[il]["quant"].items():
@@ -1473,8 +1486,9 @@ def run_stage2_tier(
                 g_folds = []
                 for fsl in (slice(0, 12), slice(12, 24)):
                     for p in w_params.values(): p.grad = None
-                    for s0 in range(fsl.start, fsl.stop, 4):
-                        s1 = min(s0 + 4, fsl.stop)
+                    n_cf_chunks = float(math.ceil((fsl.stop - fsl.start) / cf_bs))
+                    for s0 in range(fsl.start, fsl.stop, cf_bs):
+                        s1 = min(s0 + cf_bs, fsl.stop)
                         x = rms_norm(emb_cpu[tr_ids[s0:s1]].to(dev, dtype=torch.bfloat16), None, gg.rms_eps).requires_grad_(True)
                         for il in range(gg.n_layers):
                             x = checkpoint(cf_fns[il], x, use_reentrant=False)
@@ -1483,13 +1497,14 @@ def run_stage2_tier(
                         ti_f = tr_ti[s0:s1].reshape(-1, 64).to(dev, dtype=torch.long)
                         tlp_f = tr_tlp[s0:s1].reshape(-1, 64).to(dev, dtype=torch.float32)
                         mb = torch.zeros((), device=dev, dtype=torch.float32)
-                        for c0 in range(0, h.shape[0], 512):
-                            c1 = min(c0 + 512, h.shape[0])
+                        cf_tc = 256 if vram_gb < 20.0 else 512
+                        for c0 in range(0, h.shape[0], cf_tc):
+                            c1 = min(c0 + cf_tc, h.shape[0])
                             logits = F.linear(h[c0:c1], lm_w_c).float() * gg.logit_scale
                             if gg.softcap and gg.softcap > 0.0:
                                 logits = gg.softcap * torch.tanh(logits / gg.softcap)
                             mb = mb + v11.partitioned_kl_loss(logits, ti_f[c0:c1], tlp_f[c0:c1]) * (c1 - c0) / h.shape[0]
-                        (mb / 3.0).backward()
+                        (mb / n_cf_chunks).backward()
                     g_folds.append({k: (p.grad.detach().clone() if p.grad is not None else None) for k, p in w_params.items()})
                 del w_params, cf_fns
                 torch.cuda.empty_cache()
@@ -1615,7 +1630,8 @@ def evaluate_gguf_kl(gguf_path: Path, cache_dir: Path) -> dict[str, Any]:
             del w
         return x
 
-    hs = {k: run_dom(val_d[k]["ids"], 16 if k != "longctx" else 2) for k in ("fineweb", "wikitext2", "code_math", "longctx")}
+    vram_gb_ev = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
+    hs = {k: run_dom(val_d[k]["ids"], (1 if k == "longctx" else 8) if vram_gb_ev < 20.0 else (2 if k == "longctx" else 16)) for k in ("fineweb", "wikitext2", "code_math", "longctx")}
     out_norm = gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32)
     lm_w = gg.load_tensor("output.weight", device=dev, dtype=torch.bfloat16)
 
