@@ -146,6 +146,7 @@ def main():
     ap.add_argument("--stop-on-cliff", action="store_true", help="Stop walking down tiers once a tier exceeds --max-kl")
     ap.add_argument("--cleanup-prev", action="store_true", help="Clean previous Cascade/NemoChonk /content workspaces to free Colab disk")
     ap.add_argument("--rebuild-existing", action="store_true", help="Rebuild & re-upload tiers even if already present on HF/Drive or locally")
+    ap.add_argument("--reuse-s1", action="store_true", help="With --rebuild-existing, reuse any already-finished local *-S1.gguf instead of deleting it")
     ap.add_argument("--keep-local", action="store_true", help="Do not delete local finished GGUF after upload")
     args = ap.parse_args()
 
@@ -226,11 +227,13 @@ def main():
         print(f"==========================================================================", flush=True)
 
         if args.rebuild_existing:
-            for stale in (
-                out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}-S1.gguf",
+            stale_files = [
                 out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}-S2.gguf",
                 out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}.gguf",
-            ):
+            ]
+            if not args.reuse_s1:
+                stale_files.insert(0, out_dir / f"Muse-Glimmer-1.5-30B-FiskQ-{tier}-S1.gguf")
+            for stale in stale_files:
                 if stale.exists():
                     stale.unlink()
         s1_gguf = g15.run_stage1_tier(tier, alloc_paths[tier], bf16_gguf, cache_dir, out_dir)
