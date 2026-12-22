@@ -818,8 +818,10 @@ def run_stage1_tier(
             return (W_f.view(W_f.shape[0], -1, qk_m) * mul.unsqueeze(-1)).view_as(W_f).contiguous()
         return W_f
 
-    def _quant_v13(fmt_k: str, W_f: torch.Tensor, Hr_k: torch.Tensor, Hd_k: torch.Tensor, Heff_k: torch.Tensor, h_cache=None):
+    def _quant_v13(fmt_k: str, W_f: torch.Tensor, Hr_k: torch.Tensor, Hd_k: torch.Tensor, Heff_k: torch.Tensor, h_cache=None, hw_shift: torch.Tensor | None = None):
         HW_k = torch.matmul(W_f, Heff_k)
+        if hw_shift is not None:
+            HW_k = HW_k + hw_shift
         if fmt_k in ("Q5_K", "Q6_K"):
             r_k, wq_k = v9.qronos_refine_projection(eng, fmt_k, W_f, Hr_k, Hd_k, HW_k, h_cache=h_cache, refine_passes=2)
         elif fmt_k in v9.QRONOS_IQ_FORMATS:
@@ -832,16 +834,17 @@ def run_stage1_tier(
 
     vram_gb_s1 = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
     bs = 4 if vram_gb_s1 < 20.0 else 16
+    print(f"[Glimmer1.5 S1:{tier_name}] V17 Sigma-Delta Residual Noise Shaping active (beta=0.25, split-half EB consensus, post-norm Jacobian, bs={bs})", flush=True)
     for il in range(gg.n_layers):
         t_l = time.time()
         w_fp = load_layer_weights(gg, il, device=dev, dtype=torch.bfloat16)
         w_q = {k: v for k, v in w_fp.items() if k not in QUANT_SFX}
 
-        def q_linear(sub: str, Hr: torch.Tensor, Hd: torch.Tensor, H_eff: torch.Tensor, h_cache=None):
+        def q_linear(sub: str, Hr: torch.Tensor, Hd: torch.Tensor, H_eff: torch.Tensor, h_cache=None, hw_shift: torch.Tensor | None = None):
             gn = f"blk.{il}.{sub}"
             fmt = alloc[gn]
             W_f = _apply_boomerang_mul(gn, w_fp[sub].float(), fmt)
-            raw, W_dec = _quant_v13(fmt, W_f, Hr, Hd, H_eff, h_cache=h_cache)
+            raw, W_dec = _quant_v13(fmt, W_f, Hr, Hd, H_eff, h_cache=h_cache, hw_shift=hw_shift)
             writer.write_tensor(gn, raw.cpu())
             w_q[sub] = W_dec.to(torch.bfloat16)
 
@@ -875,9 +878,10 @@ def run_stage1_tier(
             q_linear(sub, Hr_a, Hd_a, Heff_a, h_cache=hc_a)
         del acc_attn, Hr_a, Hd_a, Heff_a, hc_a
 
-        # 2. Attention O-proj (Split-Half EB Hessian on gated SDPA outputs)
+        # 2. Attention O-proj (Split-Half EB Hessian + V17 Sigma-Delta Depth Residual Noise Shaping!)
         Do = gg.n_heads * gg.head_dim
         acc_o = v11.SplitHessianAccumulator(Do, dev)
+        sd_o = v11.SigmaDeltaAccumulator(D, Do, dev)
         rep = gg.n_heads // gg.n_kv_heads
         cos, sin = get_rope_cos_sin(seq_len, gg.head_dim, gg.rope_theta, dev) if gg.is_swa[il] else (None, None)
 
@@ -897,12 +901,23 @@ def run_stage1_tier(
 
         for s0 in range(0, n_seq, bs):
             s1 = min(s0 + bs, n_seq)
-            af = _attn_pre_o(X_fp[s0:s1].to(dev), w_fp).reshape(-1, Do)
-            aq = _attn_pre_o(X_q[s0:s1].to(dev), w_q).reshape(-1, Do)
-            acc_o.update(aq, af, is_second_half=((s0 // bs) % 2 == 1))
+            xf_in = X_fp[s0:s1].to(dev)
+            xq_in = X_q[s0:s1].to(dev)
+            af = _attn_pre_o(xf_in, w_fp).reshape(-1, Do)
+            aq = _attn_pre_o(xq_in, w_q).reshape(-1, Do)
+            is_sec = ((s0 // bs) % 2 == 1)
+            acc_o.update(aq, af, is_second_half=is_sec)
+            pre_u_o = F.linear(af.to(xf_in.dtype), w_fp["attn_output.weight"])
+            sd_o.update(
+                xq_in - xf_in, aq, is_second_half=is_sec,
+                post_norm_w=w_fp["post_attention_norm.weight"], pre_postnorm_fp=pre_u_o, post_norm_eps=gg.post_norm_eps,
+            )
         Hr_o, Hd_o, Heff_o, _ = acc_o.finalize(gptaq_beta=0.25)
-        q_linear("attn_output.weight", Hr_o, Hd_o, Heff_o)
-        del acc_o, Hr_o, Hd_o, Heff_o
+        del acc_o
+        sd_o_shift = sd_o.hw_shift(beta=0.25)
+        del sd_o
+        q_linear("attn_output.weight", Hr_o, Hd_o, Heff_o, hw_shift=sd_o_shift)
+        del Hr_o, Hd_o, Heff_o, sd_o_shift
 
         # Advance through attention residual + post-norm -> FFN inputs
         F_fp = torch.empty_like(X_fp)
@@ -972,20 +987,31 @@ def run_stage1_tier(
             q_linear("ffn_up.weight", Hr_f, Hd_f, Heff_f, h_cache=hc_f)
         del acc_ff, Hr_f, Hd_f, Heff_f, hc_f
 
-        # 4. FFN Down (Split-Half EB + H37 exact post-SwiGLU activations!)
+        # 4. FFN Down (Split-Half EB + H37 exact post-SwiGLU activations + V17 Sigma-Delta Noise Shaping!)
         acc_dn = v11.SplitHessianAccumulator(Di, dev)
+        sd_dn = v11.SigmaDeltaAccumulator(D, Di, dev)
         for s0 in range(0, n_seq, bs):
             s1 = min(s0 + bs, n_seq)
-            hf = rms_norm(F_fp[s0:s1].to(dev), w_fp["ffn_norm.weight"], gg.rms_eps)
-            hq = rms_norm(F_q[s0:s1].to(dev), w_q["ffn_norm.weight"], gg.rms_eps)
+            ff_in = F_fp[s0:s1].to(dev)
+            fq_in = F_q[s0:s1].to(dev)
+            hf = rms_norm(ff_in, w_fp["ffn_norm.weight"], gg.rms_eps)
+            hq = rms_norm(fq_in, w_q["ffn_norm.weight"], gg.rms_eps)
             sf = (F.silu(F.linear(hf, w_fp["ffn_gate.weight"])) * F.linear(hf, w_fp["ffn_up.weight"])).reshape(-1, Di)
             sq = (F.silu(F.linear(hq, w_q["ffn_gate.weight"])) * F.linear(hq, w_q["ffn_up.weight"])).reshape(-1, Di)
-            acc_dn.update(sq, sf, is_second_half=((s0 // bs) % 2 == 1))
+            is_sec = ((s0 // bs) % 2 == 1)
+            acc_dn.update(sq, sf, is_second_half=is_sec)
+            pre_u_d = F.linear(sf.to(ff_in.dtype), w_fp["ffn_down.weight"])
+            sd_dn.update(
+                fq_in - ff_in, sq, is_second_half=is_sec,
+                post_norm_w=w_fp["post_ffw_norm.weight"], pre_postnorm_fp=pre_u_d, post_norm_eps=gg.post_norm_eps,
+            )
         Hr_d, Hd_d, Heff_d, _ = acc_dn.finalize(gptaq_beta=0.25)
         del acc_dn
+        sd_d_shift = sd_dn.hw_shift(beta=0.25)
+        del sd_dn
         torch.cuda.empty_cache()
-        q_linear("ffn_down.weight", Hr_d, Hd_d, Heff_d)
-        del Hr_d, Hd_d, Heff_d
+        q_linear("ffn_down.weight", Hr_d, Hd_d, Heff_d, hw_shift=sd_d_shift)
+        del Hr_d, Hd_d, Heff_d, sd_d_shift
 
         # Advance full layer output X_fp & X_q
         for s0 in range(0, n_seq, bs):

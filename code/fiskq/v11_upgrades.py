@@ -1364,3 +1364,112 @@ def select_softmax_nullspace_shift(
     if kl_shift < kl_plain * 0.995:
         return W_shift, True, rel_pct
     return W_f32, False, rel_pct
+
+
+# ===========================================================================
+# 8. V17 Depth-Wise Sigma-Delta Residual Noise Shaping (Breaker #1)
+#    & Exact GL(head_dim) V <-> O Head-Space Hadamard Rotation (Breaker #3C)
+# ===========================================================================
+class SigmaDeltaAccumulator:
+    """
+    V17 Depth-Wise Sigma-Delta Residual Noise Shaping (100% stock GGUF, 0 extra bytes/ops).
+
+    Accumulates split-half cross-covariance E[e_res * z_q^T] between the incoming
+    residual-stream error `e_res = x_q - x_fp` and the quantized inputs `z_q` to a
+    residual-writing projection (`attn_output` or `ffn_down`). Uses split-half
+    Empirical-Bayes consensus (`sign agreement * geom_mean * cos_ab`) so ONLY
+    systematic residual drift (never calibration noise) is cancelled via the exact
+    normal-equation target shift `HW_target = W_fp @ Heff + hw_shift(beta)`.
+
+    Supports both standard Pre-Norm residuals (`x' = x + W z`) and Post-Norm residuals
+    (`x' = x + RMSNorm(W z, w_post)`, e.g. Muse-Glimmer-1.5) via bounded inverse-RMSNorm Jacobian.
+    """
+
+    def __init__(self, d_out: int, d_in: int, device: torch.device):
+        self.d_out = int(d_out)
+        self.d_in = int(d_in)
+        self.device = device
+        self.c_a = torch.zeros((self.d_out, self.d_in), device=device, dtype=torch.float32)
+        self.c_b = torch.zeros((self.d_out, self.d_in), device=device, dtype=torch.float32)
+        self.n_a = 0
+        self.n_b = 0
+
+    @torch.no_grad()
+    def update(
+        self,
+        e_res: torch.Tensor,
+        z_q: torch.Tensor,
+        is_second_half: bool,
+        *,
+        post_norm_w: torch.Tensor | None = None,
+        pre_postnorm_fp: torch.Tensor | None = None,
+        post_norm_eps: float = 1e-8,
+    ) -> None:
+        e = e_res.reshape(-1, self.d_out).to(device=self.device, dtype=torch.float32)
+        z = z_q.reshape(-1, self.d_in).to(device=self.device, dtype=torch.float32)
+        if post_norm_w is not None and pre_postnorm_fp is not None:
+            u = pre_postnorm_fp.reshape(-1, self.d_out).to(device=self.device, dtype=torch.float32)
+            r = u.pow(2).mean(dim=-1, keepdim=True).add(post_norm_eps).sqrt()
+            w = post_norm_w.to(device=self.device, dtype=torch.float32).view(1, -1)
+            w_floor = float(w.abs().median().clamp_min(1e-3).item()) * 0.25
+            w_safe = torch.where(w >= 0.0, w.clamp_min(w_floor), w.clamp_max(-w_floor))
+            e = (e * (r / w_safe)).clamp(-2.0 * r, 2.0 * r)
+        prod = e.T @ z
+        if is_second_half:
+            self.c_b.add_(prod)
+            self.n_b += int(e.shape[0])
+        else:
+            self.c_a.add_(prod)
+            self.n_a += int(e.shape[0])
+
+    @torch.no_grad()
+    def hw_shift(self, beta: float = 0.25) -> torch.Tensor | None:
+        if beta <= 0.0 or self.n_a == 0 or self.n_b == 0:
+            return None
+        ca = self.c_a / float(self.n_a)
+        cb = self.c_b / float(self.n_b)
+        na = ca.norm()
+        nb = cb.norm()
+        if float(na.item()) < 1e-12 or float(nb.item()) < 1e-12:
+            return None
+        cos_ab = float(((ca * cb).sum() / (na * nb).clamp_min(1e-12)).clamp(0.0, 1.0).item())
+        if cos_ab <= 0.0:
+            return None
+        same = (ca.sign() == cb.sign()).float()
+        c_eff = same * ca.sign() * (ca.abs() * cb.abs()).sqrt() * cos_ab
+        return (-float(beta)) * c_eff
+
+
+@torch.no_grad()
+def normalized_hadamard(n: int, device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    """Exact orthogonal Walsh-Hadamard matrix H_n (H_n @ H_n = I_n) for power-of-2 n."""
+    assert n > 0 and (n & (n - 1)) == 0, f"Hadamard size must be power of 2, got {n}"
+    H = torch.ones((1, 1), device=device, dtype=dtype)
+    while H.shape[0] < n:
+        H = torch.cat([torch.cat([H, H], dim=1), torch.cat([H, -H], dim=1)], dim=0)
+    return H / math.sqrt(float(n))
+
+
+@torch.no_grad()
+def apply_vo_hadamard(
+    w_v: torch.Tensor,
+    w_o: torch.Tensor,
+    n_head: int,
+    n_head_kv: int,
+    head_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Exact GL(head_dim) V <-> O Head-Space Hadamard Gauge Rotation (Breaker #3C).
+    For standard GQA attention WITHOUT an elementwise per-dim output gate between V and O:
+      W_V_h' = H_d @ W_V_h,  W_O_h' = W_O_h @ H_d  (since H_d^T = H_d and H_d^2 = I_d).
+    Exact mathematical invariance (0 extra bytes, 0 runtime ops, 100% stock llama.cpp GGUF).
+    """
+    if head_dim <= 0 or (head_dim & (head_dim - 1)) != 0:
+        return w_v, w_o
+    H = normalized_hadamard(head_dim, w_v.device, dtype=torch.float32)
+    wv_f = w_v.float().view(n_head_kv, head_dim, -1)
+    wo_f = w_o.float().view(w_o.shape[0], n_head, head_dim)
+    wv_new = torch.einsum("ij,hjk->hik", H, wv_f).reshape_as(w_v).to(w_v.dtype).contiguous()
+    wo_new = torch.einsum("ohj,jk->ohk", wo_f, H).reshape_as(w_o).to(w_o.dtype).contiguous()
+    return wv_new, wo_new
+
