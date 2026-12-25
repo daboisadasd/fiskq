@@ -26,7 +26,8 @@ for p in (str(BASE_DIR), str(CODE_DIR), str(LLAMA_DIR / "gguf-py")):
     if Path(p).exists() and p not in sys.path:
         sys.path.insert(0, p)
 
-DEFAULT_TIERS = ["Q5_0_XL", "Q5_0", "Q4_NL", "Q4_S", "MXFP4_M"]
+# Build bottom-up (smallest/hardest compression tier first -> largest last per FiskQ policy)
+DEFAULT_TIERS = ["MXFP4_M", "MXFP4", "IQ4_NL", "Q5_0", "Q5_0_XL"]
 DRIVE_FOLDER_PATH = "Models/Nemotron-Cascade-3-30B-A3B-Colab"
 HF_REPO = "nvidia/Nemotron-Labs-Cascade-3-30B-A3B"
 
@@ -218,7 +219,7 @@ def main():
         print("[Sweep] --rebuild-existing active: rebuilding requested tiers from scratch!", flush=True)
 
     pending = [t for t in args.tiers if t not in done_tiers]
-    print(f"[Sweep] Pending tiers (descending): {pending}", flush=True)
+    print(f"[Sweep] Pending tiers (bottom-up): {pending}", flush=True)
     if not pending:
         print("[Sweep] All requested Cascade-3 tiers already uploaded!", flush=True)
         return
@@ -316,7 +317,7 @@ def main():
             if not args.keep_local and final_local.exists():
                 final_local.unlink()
             if args.stop_on_cliff:
-                print(f"[KL-Gate:{t}] --stop-on-cliff active -> stopping descending sweep!", flush=True)
+                print(f"[KL-Gate:{t}] --stop-on-cliff active -> stopping sweep!", flush=True)
                 break
             continue
 

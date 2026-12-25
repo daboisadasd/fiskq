@@ -61,12 +61,15 @@ from qk32_engine import (
 torch.set_float32_matmul_precision("high")
 
 # Target tiers for Nemotron-Labs-Cascade-3-30B-A3B (31.58B params, ~63.2 GB BF16)
+# Includes both canonical HF release names (IQ4_NL, MXFP4) and legacy aliases (Q4_NL, Q4_S).
 CASCADE3_TIERS = {
-    "Q5_0_XL": {"target_gb": 24.50, "allow_mxfp4": False, "desc": "Max-fidelity 6.2 bpw (Q8_0 Mamba/Attn/Embd/LM + hot MoE, Q5_0 MoE)"},
-    "Q5_0":    {"target_gb": 21.90, "allow_mxfp4": False, "desc": "Ultra-lossless 5.55 bpw (Q5_0 MoE + Q8_0 Mamba/Attn/Embd/LM, fits 24 GB)"},
-    "Q4_NL":   {"target_gb": 18.60, "allow_mxfp4": False, "desc": "Near-lossless 4.71 bpw (IQ4_NL MoE + Q8_0 Embd/LM/hot Mamba/Attn)"},
-    "Q4_S":    {"target_gb": 17.20, "allow_mxfp4": True,  "desc": "Compact 4.35 bpw (MXFP4 + IQ4_NL Fisher MoE + Q5_0/Q8_0 Mamba/Attn)"},
     "MXFP4_M": {"target_gb": 15.60, "allow_mxfp4": True,  "desc": "16 GB GPU fit 3.95 bpw (MXFP4 MoE + Q5_0/Q8_0 Mamba/Attn/Embd)"},
+    "MXFP4":   {"target_gb": 17.20, "allow_mxfp4": True,  "desc": "Compact 4.35 bpw (MXFP4 + IQ4_NL Fisher MoE + Q5_0/Q8_0 Mamba/Attn)"},
+    "Q4_S":    {"target_gb": 17.20, "allow_mxfp4": True,  "desc": "Alias of MXFP4: compact 4.35 bpw (MXFP4 + IQ4_NL Fisher MoE + Q5_0/Q8_0 Mamba/Attn)"},
+    "IQ4_NL":  {"target_gb": 18.60, "allow_mxfp4": False, "desc": "Near-lossless 4.71 bpw (IQ4_NL MoE + Q8_0 Embd/LM/hot Mamba/Attn)"},
+    "Q4_NL":   {"target_gb": 18.60, "allow_mxfp4": False, "desc": "Alias of IQ4_NL: near-lossless 4.71 bpw (IQ4_NL MoE + Q8_0 Embd/LM/hot Mamba/Attn)"},
+    "Q5_0":    {"target_gb": 21.90, "allow_mxfp4": False, "desc": "Ultra-lossless 5.55 bpw (Q5_0 MoE + Q8_0 Mamba/Attn/Embd/LM, fits 24 GB)"},
+    "Q5_0_XL": {"target_gb": 24.50, "allow_mxfp4": False, "desc": "Max-fidelity 6.2 bpw (Q8_0 Mamba/Attn/Embd/LM + hot MoE, Q5_0 MoE)"},
 }
 
 # Approximate normalized distortion rates per format (refined empirically per tensor by exact Fisher * ||W - W_q||^2)
@@ -472,9 +475,10 @@ def build_teacher_caches(bf16_gguf: Path, model_dir: Path, cache_dir: Path) -> N
     cal_p = cache_dir / "calib_cascade3_512x512.pt"
     if val_p.exists() and tr_p.exists() and cal_p.exists():
         tr_chk = torch.load(tr_p, map_location="cpu", weights_only=False)
-        if "tail16" in tr_chk.get("fineweb", {}) and "chat" in tr_chk and "longctx" in tr_chk:
+        n_fw_cached = int(tr_chk.get("fineweb", {}).get("ids", torch.empty(0)).shape[0])
+        if "tail16" in tr_chk.get("fineweb", {}) and "chat" in tr_chk and "longctx" in tr_chk and n_fw_cached >= 160:
             if tr_chk["longctx"].get("lc_val_skip") == 3000:
-                print(f"[Cascade3 Teacher] Reusing existing V11+ caches (tail16 + chat + longctx@3000) in {cache_dir}", flush=True)
+                print(f"[Cascade3 Teacher] Reusing existing V18 caches (256 unique S2 seqs + tail16 + chat + longctx@3000) in {cache_dir}", flush=True)
                 return
             # Fast in-place patch: only re-run the 12 4K longctx sequences to align lc_val with v1 skip_docs=3000!
             print(f"[Cascade3 Teacher] Fast-patching longctx cache to exact v1 skip_docs=3000 (~40s)...", flush=True)
@@ -525,8 +529,11 @@ def build_teacher_caches(bf16_gguf: Path, model_dir: Path, cache_dir: Path) -> N
 
     fw_it = iter(load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True))
     fw_cal, s1 = _stream_chunks(fw_it, tok, lambda r: r["text"], 512, 256, skip_docs=0)
-    fw_tr, s2 = _stream_chunks(fw_it, tok, lambda r: r["text"], 512, 48, skip_docs=0)
+    fw_tr1, s2 = _stream_chunks(fw_it, tok, lambda r: r["text"], 512, 48, skip_docs=0)
     fw_val, _ = _stream_chunks(fw_it, tok, lambda r: r["text"], 512, 16, skip_docs=200)
+    # V18: +112 extra disjoint FineWeb train seqs AFTER val (total 160 FW train, exact blind fw_val preserved!)
+    fw_tr2, _ = _stream_chunks(fw_it, tok, lambda r: r["text"], 512, 112, skip_docs=200)
+    fw_tr = torch.cat([fw_tr1, fw_tr2], dim=0)
 
     cm_it = iter(load_dataset("open-r1/OpenR1-Math-220k", split="train", streaming=True))
     def cm_fn(r):
@@ -534,8 +541,11 @@ def build_teacher_caches(bf16_gguf: Path, model_dir: Path, cache_dir: Path) -> N
         s = r.get("solution") or r.get("answer") or ""
         return f"Problem:\n{p}\n\nSolution:\n{s}"
     cm_cal, _ = _stream_chunks(cm_it, tok, cm_fn, 512, 256, skip_docs=0)
-    cm_tr, _ = _stream_chunks(cm_it, tok, cm_fn, 512, 32, skip_docs=0)
+    cm_tr1, _ = _stream_chunks(cm_it, tok, cm_fn, 512, 32, skip_docs=0)
     cm_val, _ = _stream_chunks(cm_it, tok, cm_fn, 512, 16, skip_docs=100)
+    # V18: +64 extra disjoint Math train seqs AFTER val (total 96 -> 256 unique S2 train seqs, exact cm_val preserved!)
+    cm_tr2, _ = _stream_chunks(cm_it, tok, cm_fn, 512, 64, skip_docs=100)
+    cm_tr = torch.cat([cm_tr1, cm_tr2], dim=0)
 
     wt2_ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
     wt2_txt = "\n\n".join(r["text"] for r in wt2_ds if r["text"].strip())
@@ -559,7 +569,7 @@ def build_teacher_caches(bf16_gguf: Path, model_dir: Path, cache_dir: Path) -> N
     gg = Cascade3GGUF(bf16_gguf)
     emb = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
 
-    all_512 = torch.cat([fw_tr, cm_tr, fw_val, wt2_val, cm_val], dim=0)  # [128, 512]
+    all_512 = torch.cat([fw_tr, cm_tr, fw_val, wt2_val, cm_val], dim=0)  # [304, 512]
     h_512 = emb[all_512].contiguous()
     h_lc = emb[torch.cat([lc_tr, lc_val], dim=0)].contiguous()  # [12, 4096]
     h_ctr = emb[chat_splits["train"]["ids"]].contiguous() if chat_splits else None
@@ -607,22 +617,24 @@ def build_teacher_caches(bf16_gguf: Path, model_dir: Path, cache_dir: Path) -> N
                         t16[b, t0_i:t1_i] = tb.to(torch.float16).cpu()
         return ti, tlp, t16
 
+    n_fw_tr, n_cm_tr = int(fw_tr.shape[0]), int(cm_tr.shape[0])
+    n_tr_512 = n_fw_tr + n_cm_tr  # 256
     ti_512, tlp_512, t16_512 = extract_top64(h_512, with_tail16=True)
     ti_lc, tlp_lc, _ = extract_top64(h_lc, with_tail16=False)
     val_dict = {
-        "fineweb":   {"ids": fw_val,  "top_idx": ti_512[80:96],  "top_lp": tlp_512[80:96]},
-        "wikitext2": {"ids": wt2_val, "top_idx": ti_512[96:112], "top_lp": tlp_512[96:112]},
-        "code_math": {"ids": cm_val,  "top_idx": ti_512[112:128],"top_lp": tlp_512[112:128]},
+        "fineweb":   {"ids": fw_val,  "top_idx": ti_512[n_tr_512 : n_tr_512 + 16],      "top_lp": tlp_512[n_tr_512 : n_tr_512 + 16]},
+        "wikitext2": {"ids": wt2_val, "top_idx": ti_512[n_tr_512 + 16 : n_tr_512 + 32], "top_lp": tlp_512[n_tr_512 + 16 : n_tr_512 + 32]},
+        "code_math": {"ids": cm_val,  "top_idx": ti_512[n_tr_512 + 32 : n_tr_512 + 48], "top_lp": tlp_512[n_tr_512 + 32 : n_tr_512 + 48]},
         "longctx":   {"ids": lc_val,  "top_idx": ti_lc[4:12],    "top_lp": tlp_lc[4:12]},
     }
     tr_dict = {
-        "fineweb":   {"ids": fw_tr, "top_idx": ti_512[0:48],  "top_lp": tlp_512[0:48]},
-        "code_math": {"ids": cm_tr, "top_idx": ti_512[48:80], "top_lp": tlp_512[48:80]},
+        "fineweb":   {"ids": fw_tr, "top_idx": ti_512[0:n_fw_tr],        "top_lp": tlp_512[0:n_fw_tr]},
+        "code_math": {"ids": cm_tr, "top_idx": ti_512[n_fw_tr:n_tr_512], "top_lp": tlp_512[n_fw_tr:n_tr_512]},
         "longctx":   {"ids": lc_tr, "top_idx": ti_lc[0:4],    "top_lp": tlp_lc[0:4], "lc_val_skip": 3000},
     }
     if t16_512 is not None:
-        tr_dict["fineweb"]["tail16"] = t16_512[0:48]
-        tr_dict["code_math"]["tail16"] = t16_512[48:80]
+        tr_dict["fineweb"]["tail16"] = t16_512[0:n_fw_tr]
+        tr_dict["code_math"]["tail16"] = t16_512[n_fw_tr:n_tr_512]
     if h_ctr is not None and chat_splits is not None:
         ti_ctr, tlp_ctr, t16_ctr = extract_top64(h_ctr, with_tail16=True)
         ti_cva, tlp_cva, _ = extract_top64(h_cva, with_tail16=False)
@@ -1140,8 +1152,13 @@ def run_stage1_tier(tier_name: str, alloc_path: Path, bf16_gguf: Path, cache_dir
                     aq = F.relu(F.linear(xq_e, wuq)).pow(2).float()
                     af = F.relu(F.linear(xf_e, wu_eq)).pow(2).float()
                     aq_w = aq * p_e.sqrt()[:, None]
-                    Hd = _reg_h(torch.matmul(aq_w.T, aq_w))
+                    Hd_raw = torch.matmul(aq_w.T, aq_w)
+                    d_add = 0.01 * Hd_raw.diag().clamp(min=0.0).mean().clamp(min=1e-8)
+                    Hd = Hd_raw.clone()
+                    Hd.diagonal().add_(d_add)
                     Hdfq = torch.matmul((af * p_e[:, None]).T, aq)
+                    # Add identical diagonal floor to Hdfq so Hdfq - Hd == 0 when aq == af (zero spurious Wiener shrinkage!)
+                    Hdfq.diagonal().add_(d_add)
                     rd, wdq = quantize_hessian_cdvp_qk32(fmt_d, wd_eq, Hd, Hdfq, gptaq_beta=0.25)
                 else:
                     rd, wdq = quantize_imatrix_qk32(fmt_d, wd_eq, torch.ones((inter,), device=dev), n_iter=3)
@@ -1517,11 +1534,20 @@ def run_stage2(
             return fn
 
         cf_fns = [_make_cf_layer(il) for il in range(gg.n_layers)]
+        # Balanced 50/50 FineWeb + Code+Math 2-fold consensus indices (8 FW + 8 CM per fold)
+        fw_n = fw_cut
+        cm_n = cm_cut
+        n_half = min(8, fw_n // 2, cm_n // 2)
+        fold_indices = (
+            torch.cat([torch.arange(0, n_half), torch.arange(fw_n, fw_n + n_half)]),
+            torch.cat([torch.arange(n_half, 2 * n_half), torch.arange(fw_n + n_half, fw_n + 2 * n_half)]),
+        )
         grads_folds = []
-        for fold_slice in (slice(0, 16), slice(16, 32)):
+        for f_sel in fold_indices:
             for p in w_params.values():
                 p.grad = None
-            f_ids = all_ids[fold_slice]; f_ti = all_ti[fold_slice]; f_tlp = all_tlp[fold_slice]
+            f_ids = all_ids[f_sel]; f_ti = all_ti[f_sel]; f_tlp = all_tlp[f_sel]
+            n_mb = max(1, (f_ids.shape[0] + 3) // 4)
             for s0 in range(0, f_ids.shape[0], 4):
                 s1 = min(s0 + 4, f_ids.shape[0])
                 x = emb_cpu[f_ids[s0:s1]].to(dev, dtype=torch.bfloat16).requires_grad_(True)
@@ -1536,7 +1562,7 @@ def run_stage2(
                 for c0 in range(0, h.shape[0], 512):
                     c1 = min(c0 + 512, h.shape[0])
                     mb = mb + v11.partitioned_kl_loss(F.linear(h[c0:c1], lm_w0), ti_f[c0:c1], tlp_f[c0:c1]) * (c1 - c0) / h.shape[0]
-                (mb / 4.0).backward()
+                (mb / float(n_mb)).backward()
             grads_folds.append({tn: (p.grad.detach().clone() if p.grad is not None else None) for tn, p in w_params.items()})
         del w_params, cf_fns
         torch.cuda.empty_cache()
@@ -1599,9 +1625,10 @@ def run_stage2(
 
                 ef_fns = [_make_ef_layer(il) for il in range(gg.n_layers)]
                 g_ef = []
-                for fold_slice in (slice(0, 16), slice(16, 32)):
+                for f_sel in fold_indices:
                     w_exp_p.grad = None
-                    f_ids = all_ids[fold_slice]; f_ti = all_ti[fold_slice]; f_tlp = all_tlp[fold_slice]
+                    f_ids = all_ids[f_sel]; f_ti = all_ti[f_sel]; f_tlp = all_tlp[f_sel]
+                    n_mb = max(1, (f_ids.shape[0] + 3) // 4)
                     for s0 in range(0, f_ids.shape[0], 4):
                         s1 = min(s0 + 4, f_ids.shape[0])
                         x = emb_cpu[f_ids[s0:s1]].to(dev, dtype=torch.bfloat16).requires_grad_(True)
@@ -1616,7 +1643,7 @@ def run_stage2(
                         for c0 in range(0, h.shape[0], 512):
                             c1 = min(c0 + 512, h.shape[0])
                             mb = mb + v11.partitioned_kl_loss(F.linear(h[c0:c1], lm_w0), ti_f[c0:c1], tlp_f[c0:c1]) * (c1 - c0) / h.shape[0]
-                        (mb / 4.0).backward()
+                        (mb / float(n_mb)).backward()
                     g_ef.append(w_exp_p.grad.detach().clone() if w_exp_p.grad is not None else None)
                 del w_exp_p, ef_fns
                 if g_ef[0] is not None and g_ef[1] is not None:

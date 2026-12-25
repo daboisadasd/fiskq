@@ -223,34 +223,37 @@ def build_all_teacher_caches(
     val_path = cache_dir / "teacher_nemochonk_f07_val.pt"
     train_path = cache_dir / "teacher_nemochonk_f07_train.pt"
     if calib_path.exists() and val_path.exists() and train_path.exists():
-        print(f"[Teacher] Reusing existing NemoChonk caches in {cache_dir}")
-        return {"calib": calib_path, "val": val_path, "train": train_path}
+        tr_chk = torch.load(train_path, map_location="cpu", weights_only=False)
+        if int(tr_chk.get("fineweb", {}).get("ids", torch.empty(0)).shape[0]) >= 160:
+            print(f"[Teacher] Reusing existing V18 NemoChonk caches (256 unique S2 seqs) in {cache_dir}")
+            return {"calib": calib_path, "val": val_path, "train": train_path}
+        print(f"[Teacher] Upgrading NemoChonk caches in {cache_dir} to V18 (256 unique S2 seqs)...")
 
     t_start = time.time()
     tok = NemoChonkTokenizer(model_dir / "tekken.json")
     print("[Teacher] Streaming leak-free public corpora (F03 zero cross-doc joins)...")
 
-    # 1. FineWeb-Edu: 256 calib + 48 S2 train + 16 held-out val (disjoint docs!)
+    # 1. FineWeb-Edu: 256 calib + 160 S2 train (V18 256-seq teacher cache!) + 16 held-out val (exact val rows preserved!)
     fw_ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
-    fw_all, _ = _stream_doc_chunks(fw_ds, tok, lambda r: r.get("text", ""), seq_len=512, n_seqs=256 + 48 + 16)
+    fw_all, _ = _stream_doc_chunks(fw_ds, tok, lambda r: r.get("text", ""), seq_len=512, n_seqs=256 + 48 + 16 + 112)
     fw_calib = fw_all[:256]
-    fw_s2_train = fw_all[256:304]
+    fw_s2_train = torch.cat([fw_all[256:304], fw_all[320:432]], dim=0)  # 160 unique disjoint FW train seqs
     fw_val = fw_all[304:320]
 
     # 2. WikiText-2 held-out val (16 x 512)
     wt2_val = _build_wikitext2_val(tok, seq_len=512, n_seqs=16)
 
-    # 3. Code + Math: 256 calib (128 code + 128 math) + 32 S2 train + 16 held-out val (100% pure Parquet!)
+    # 3. Code + Math: 256 calib (128 code + 128 math) + 96 S2 train (48+48) + 16 held-out val (exact val rows preserved!)
     code_ds = load_dataset("codeparrot/codeparrot-clean-valid", split="train", streaming=True)
-    code_all, _ = _stream_doc_chunks(code_ds, tok, lambda r: r.get("content", ""), seq_len=512, n_seqs=128 + 16 + 8)
+    code_all, _ = _stream_doc_chunks(code_ds, tok, lambda r: r.get("content", ""), seq_len=512, n_seqs=128 + 16 + 8 + 32)
     math_ds = load_dataset("HuggingFaceTB/finemath", "finemath-4plus", split="train", streaming=True)
     math_all, _ = _stream_doc_chunks(
         math_ds, tok,
         lambda r: r.get("text", ""),
-        seq_len=512, n_seqs=128 + 16 + 8, skip_docs=100,
+        seq_len=512, n_seqs=128 + 16 + 8 + 32, skip_docs=100,
     )
     cm_calib = torch.cat([code_all[:128], math_all[:128]], dim=0)
-    cm_s2_train = torch.cat([code_all[128:144], math_all[128:144]], dim=0)
+    cm_s2_train = torch.cat([code_all[128:144], code_all[152:184], math_all[128:144], math_all[152:184]], dim=0)  # 96 unique seqs
     cm_val = torch.cat([code_all[144:152], math_all[144:152]], dim=0)
 
     # 4. Long-Context 4096 (exercises exact DSA Lightning Indexer top-2048!): 8 S2 train + 8 val
@@ -373,11 +376,13 @@ def build_all_teacher_caches(
     b_end = check_boundary(idx_cva, lp_cva, chat_va_end, tok.eos_token_id)
     print(f"[Teacher] Chat val boundary support: [/THINK](35)={b_close} | </s>(2)={b_end}")
 
+    n_fw_tr, n_cm_tr = int(fw_s2_train.shape[0]), int(cm_s2_train.shape[0])
+    n_tr_512 = n_fw_tr + n_cm_tr  # 256
     val_payload = {
         "meta": {"model": str(gguf_path), "topk": topk, "think_close_id": tok.think_close_id, "eos_id": tok.eos_token_id},
-        "fineweb": {"ids": fw_val, "top_idx": idx_512[80:96], "top_lp": lp_512[80:96]},
-        "wikitext2": {"ids": wt2_val, "top_idx": idx_512[96:112], "top_lp": lp_512[96:112]},
-        "code_math": {"ids": cm_val, "top_idx": idx_512[112:128], "top_lp": lp_512[112:128]},
+        "fineweb": {"ids": fw_val, "top_idx": idx_512[n_tr_512 : n_tr_512 + 16], "top_lp": lp_512[n_tr_512 : n_tr_512 + 16]},
+        "wikitext2": {"ids": wt2_val, "top_idx": idx_512[n_tr_512 + 16 : n_tr_512 + 32], "top_lp": lp_512[n_tr_512 + 16 : n_tr_512 + 32]},
+        "code_math": {"ids": cm_val, "top_idx": idx_512[n_tr_512 + 32 : n_tr_512 + 48], "top_lp": lp_512[n_tr_512 + 32 : n_tr_512 + 48]},
         "longctx": {"ids": lc_val, "top_idx": idx_lc[8:16], "top_lp": lp_lc[8:16]},
         "chat": {
             "ids": chat_va_ids, "mask": chat_va_mask, "lens": chat_va_lens,
@@ -389,8 +394,8 @@ def build_all_teacher_caches(
 
     train_payload = {
         "meta": {"model": str(gguf_path), "topk": topk, "think_close_id": tok.think_close_id, "eos_id": tok.eos_token_id},
-        "fineweb": {"ids": fw_s2_train, "h_pre_lm": h_512[0:48], "top_idx": idx_512[0:48], "top_lp": lp_512[0:48]},
-        "code_math": {"ids": cm_s2_train, "h_pre_lm": h_512[48:80], "top_idx": idx_512[48:80], "top_lp": lp_512[48:80]},
+        "fineweb": {"ids": fw_s2_train, "h_pre_lm": h_512[0:n_fw_tr], "top_idx": idx_512[0:n_fw_tr], "top_lp": lp_512[0:n_fw_tr]},
+        "code_math": {"ids": cm_s2_train, "h_pre_lm": h_512[n_fw_tr:n_tr_512], "top_idx": idx_512[n_fw_tr:n_tr_512], "top_lp": lp_512[n_fw_tr:n_tr_512]},
         "longctx": {"ids": lc_s2_train, "h_pre_lm": h_lc[0:8], "top_idx": idx_lc[0:8], "top_lp": lp_lc[0:8]},
         "chat": {
             "ids": chat_tr_ids, "mask": chat_tr_mask, "lens": chat_tr_lens,
@@ -399,8 +404,8 @@ def build_all_teacher_caches(
         },
     }
     if t16_512 is not None:
-        train_payload["fineweb"]["tail16"] = t16_512[0:48]
-        train_payload["code_math"]["tail16"] = t16_512[48:80]
+        train_payload["fineweb"]["tail16"] = t16_512[0:n_fw_tr]
+        train_payload["code_math"]["tail16"] = t16_512[n_fw_tr:n_tr_512]
     if t16_ctr is not None:
         train_payload["chat"]["tail16"] = t16_ctr
     torch.save(train_payload, train_path)

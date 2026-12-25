@@ -636,18 +636,22 @@ def build_teacher_caches(bf16_gguf: Path, hf_dir: Path, cache_dir: Path) -> None
 
     if tr_p.exists() and va_p.exists() and cal_p.exists():
         tr_chk = torch.load(tr_p, map_location="cpu", weights_only=False)
-        if "tail16" in tr_chk.get("fineweb", {}) and "chat" in tr_chk:
-            print(f"[Qwen3.5 Teacher] Reusing existing V11+ caches (tail16 + chat) in {cache_dir}", flush=True)
+        n_fw_cached = int(tr_chk.get("fineweb", {}).get("ids", torch.empty(0)).shape[0])
+        if "tail16" in tr_chk.get("fineweb", {}) and "chat" in tr_chk and n_fw_cached >= 160:
+            print(f"[Qwen3.5 Teacher] Reusing existing V18 caches (256 unique S2 seqs + tail16 + chat) in {cache_dir}", flush=True)
             return
 
     t0 = time.time()
     tok = AutoTokenizer.from_pretrained(str(hf_dir), trust_remote_code=True)
-    print("[Qwen3.5 Teacher] Streaming leak-free Parquet corpora (FineWeb, WikiText-2, Code+Math, Diverse, Chat)...", flush=True)
+    print("[Qwen3.5 Teacher] Streaming leak-free Parquet corpora (V18 256-seq S2 teacher cache)...", flush=True)
 
     fw_it = iter(load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True))
     fw_cal, d_fw1 = _stream_chunks(fw_it, tok, lambda r: r["text"], 512, 224)
-    fw_tr, d_fw2 = _stream_chunks(fw_it, tok, lambda r: r["text"], 512, 64, skip_docs=250)
+    fw_tr1, d_fw2 = _stream_chunks(fw_it, tok, lambda r: r["text"], 512, 64, skip_docs=250)
     fw_va, _ = _stream_chunks(fw_it, tok, lambda r: r["text"], 512, 16, skip_docs=250)
+    # Extra 96 disjoint FineWeb train seqs AFTER val (total 160 unique FW train seqs, exact blind fw_va preserved!)
+    fw_tr2, _ = _stream_chunks(fw_it, tok, lambda r: r["text"], 512, 96, skip_docs=250)
+    fw_tr = torch.cat([fw_tr1, fw_tr2], dim=0)
 
     wt_ds = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
     wt_txt = "\n\n".join([x for x in wt_ds["text"] if len(x.strip()) > 30])
@@ -656,8 +660,11 @@ def build_teacher_caches(bf16_gguf: Path, hf_dir: Path, cache_dir: Path) -> None
 
     cm_it = iter(load_dataset("nickrosh/Evol-Instruct-Code-80k-v1", split="train", streaming=True))
     cm_cal, _ = _stream_chunks(cm_it, tok, lambda r: f"{r['instruction']}\n{r['output']}", 512, 192)
-    cm_tr, _ = _stream_chunks(cm_it, tok, lambda r: f"{r['instruction']}\n{r['output']}", 512, 64, skip_docs=250)
+    cm_tr1, _ = _stream_chunks(cm_it, tok, lambda r: f"{r['instruction']}\n{r['output']}", 512, 64, skip_docs=250)
     cm_va, _ = _stream_chunks(cm_it, tok, lambda r: f"{r['instruction']}\n{r['output']}", 512, 16, skip_docs=250)
+    # Extra 32 disjoint Code+Math train seqs AFTER val (total 96 -> 160+96=256 unique S2 seqs, exact cm_va preserved!)
+    cm_tr2, _ = _stream_chunks(cm_it, tok, lambda r: f"{r['instruction']}\n{r['output']}", 512, 32, skip_docs=250)
+    cm_tr = torch.cat([cm_tr1, cm_tr2], dim=0)
 
     lc_it = iter(load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True))
     lc_tr, _ = _stream_chunks(lc_it, tok, lambda r: r["text"], 4096, 8, skip_docs=3000)
@@ -1181,6 +1188,8 @@ def run_stage1_tier(
     devices: list[torch.device] | None = None,
     scale_mul_map: dict[str, torch.Tensor] | None = None,
     out_gguf_override: Path | None = None,
+    brecq_window: int = 2,
+    brecq_steps: int = 20,
 ) -> Path:
     t0 = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1246,6 +1255,18 @@ def run_stage1_tier(
             r, wq, _ = v9.refit_superblock_d_inplace(fmt, r, wq, Hr, HW_t, ridge=1e-2)
         return r, wq
 
+    # V18 BRECQ-S1 state (enabled for all stock GGML formats; skipped on NVFP4 since NVFP4 uses custom FP8 block scales)
+    eff_brecq_win = 0 if has_nvfp4 else int(brecq_window)
+    if eff_brecq_win >= 2 and vram_gb < 11.5:
+        eff_brecq_win = 1
+    brecq_fit_n = min(32, max(8, n_seq - 16))
+    brecq_chk_n = min(16, max(4, n_seq - brecq_fit_n))
+    brecq_mb = 2 if vram_gb < 20.0 else 8
+    cur_layer_raw_cpu: dict[str, torch.Tensor] = {}
+    cur_layer_fmt_map: dict[str, str] = {}
+    prev_brecq: dict[str, Any] | None = None
+    brecq_wins = 0
+
     def _quant_write(tname: str, fmt: str, W_f: torch.Tensor, Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor, h_cache=None, hw_shift: torch.Tensor | None = None) -> torch.Tensor:
         W_eff = _apply_boomerang_mul(tname, W_f, fmt)
         if fmt == "NVFP4":
@@ -1258,7 +1279,12 @@ def run_stage1_tier(
             writer.write_f32_scalar(nv4.scale_name_for(tname), s2)
             return wq
         r, wq = _quant_one_tensor(eng, fmt, W_eff, Hr, Hd, Heff, h_cache=h_cache, hw_shift=hw_shift)
-        writer.write_tensor(tname, r.cpu())
+        r_cpu = r.cpu()
+        writer.write_tensor(tname, r_cpu)
+        if eff_brecq_win >= 1 and tname.startswith("blk."):
+            sub = ".".join(tname.split(".")[2:])
+            cur_layer_raw_cpu[sub] = r_cpu
+            cur_layer_fmt_map[sub] = fmt
         return wq
 
     def _quant_proj_group(il_g: int, projs: list[str], w_fp_map: dict[str, torch.Tensor], w_q_map: dict[str, torch.Tensor], Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor) -> None:
@@ -1295,6 +1321,9 @@ def run_stage1_tier(
 
         for s_k, tname_k, fmt_k, r_cpu, s2_val, wq_cpu in mgpu.parallel_device_map(devs, _worker, items):
             writer.write_tensor(tname_k, r_cpu)
+            if eff_brecq_win >= 1 and tname_k.startswith("blk."):
+                cur_layer_raw_cpu[s_k] = r_cpu
+                cur_layer_fmt_map[s_k] = fmt_k
             if s2_val is not None:
                 writer.write_f32_scalar(nv4.scale_name_for(tname_k), s2_val)
             w_q_map[s_k] = wq_cpu.to(dev)
@@ -1326,6 +1355,10 @@ def run_stage1_tier(
 
     for il in range(gg.n_layers):
         t_l = time.time()
+        cur_layer_raw_cpu = {}
+        cur_layer_fmt_map = {}
+        x_q_in_full = X_q.clone() if eff_brecq_win >= 2 else None
+        x_q_in_sub = X_q[: brecq_fit_n + brecq_chk_n].clone() if eff_brecq_win >= 1 else None
         w_fp_cpu = next_layer_fut.result()
         if il + 1 < gg.n_layers:
             next_layer_fut = prefetch_pool.submit(load_layer_weights, gg, il + 1, torch.device("cpu"), torch.bfloat16)
@@ -1494,11 +1527,16 @@ def run_stage1_tier(
                 mse_b = v11.eval_swiglu_mse(w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], wq_b, hq_chk)
                 mse_a = v11.eval_swiglu_mse(w_fp["ffn_gate.weight"], w_q["ffn_gate.weight"], w_fp["ffn_up.weight"], wq_a, hq_chk)
                 if mse_a < mse_b:
-                    writer.write_tensor(tname_u, r_a.cpu())
+                    r_u_c = r_a.cpu()
+                    writer.write_tensor(tname_u, r_u_c)
                     w_q["ffn_up.weight"] = wq_a.to(torch.bfloat16)
                 else:
-                    writer.write_tensor(tname_u, r_b.cpu())
+                    r_u_c = r_b.cpu()
+                    writer.write_tensor(tname_u, r_u_c)
                     w_q["ffn_up.weight"] = wq_b.to(torch.bfloat16)
+                if eff_brecq_win >= 1:
+                    cur_layer_raw_cpu["ffn_up.weight"] = r_u_c
+                    cur_layer_fmt_map["ffn_up.weight"] = fmt_fu
             del hq_ap_all, hq_fit, hq_chk, alpha_ap, W_u_base, W_u_anti
         else:
             _quant_proj_group(il, ["ffn_up.weight"], w_fp, w_q, Hr_f1, Hd_f1, Heff_f1)
@@ -1528,19 +1566,116 @@ def run_stage1_tier(
         w_q["ffn_down.weight"] = wdq.to(torch.bfloat16)
         del Hr_fd, Hd_fd, Heff_fd, sd_fd_shift
 
-        # Propagate X_fp and X_q to next layer
+        # Advance exact FP target X_fp first (needed as target for V18 BRECQ-S1!)
         for s0 in range(0, n_seq, bs):
             s1 = min(s0 + bs, n_seq)
             hf = rms_norm(F_fp[s0:s1].to(dev), w_q["post_attention_norm.weight"], gg.rms_eps)
-            hq = rms_norm(F_q[s0:s1].to(dev), w_q["post_attention_norm.weight"], gg.rms_eps)
             ff_f = F.linear(F.silu(F.linear(hf, w_fp["ffn_gate.weight"])) * F.linear(hf, w_fp["ffn_up.weight"]), w_fp["ffn_down.weight"])
-            ff_q = F.linear(F.silu(F.linear(hq, w_q["ffn_gate.weight"])) * F.linear(hq, w_q["ffn_up.weight"]), w_q["ffn_down.weight"])
             X_fp[s0:s1].copy_((F_fp[s0:s1].to(dev) + ff_f).cpu())
-            X_q[s0:s1].copy_((F_q[s0:s1].to(dev) + ff_q).cpu())
 
-        del w_fp, w_q, F_fp, F_q
+        # V18 BRECQ-S1 Nonlinear Per-Layer / 2-Layer Window Reconstruction (strictly holdout-gated on calib!)
+        if eff_brecq_win >= 1 and x_q_in_sub is not None and cur_layer_raw_cpu:
+            cur_fixed_cpu = {k: v.detach().cpu().clone() for k, v in w_q.items() if k not in cur_layer_raw_cpu}
+            cur_norm_keys = tuple(k for k in NORM_TRAINABLE_SFX if k in cur_fixed_cpu)
+            del w_fp, w_q, F_fp, F_q
+            torch.cuda.empty_cache()
+
+            def _fwd_q35_cur(xin: torch.Tensor, wd: dict[str, torch.Tensor]) -> torch.Tensor:
+                return forward_layer(xin, wd, gg, il)
+
+            x_fit_b = x_q_in_sub[:brecq_fit_n]
+            y_fit_b = X_fp[:brecq_fit_n]
+            x_chk_b = x_q_in_sub[brecq_fit_n : brecq_fit_n + brecq_chk_n]
+            y_chk_b = X_fp[brecq_fit_n : brecq_fit_n + brecq_chk_n]
+            st_1l = brecq_steps if (eff_brecq_win == 1 or il == 0) else max(8, brecq_steps // 2)
+            cur_raw_u, _, cur_norms_dev, acc_1l, _, _ = v11.brecq_reconstruct_block_s1(
+                eng, _fwd_q35_cur, cur_layer_raw_cpu, cur_layer_fmt_map, cur_fixed_cpu, cur_norm_keys,
+                x_fit_b, y_fit_b, x_chk_b, y_chk_b,
+                device=dev, steps=st_1l, micro_bs=brecq_mb,
+            )
+            brecq_did_upd = False
+            brecq_upd_prev = False
+            if acc_1l:
+                cur_layer_raw_cpu = cur_raw_u
+                for nk, nv in cur_norms_dev.items():
+                    cur_fixed_cpu[nk] = nv.detach().cpu().clone()
+                brecq_did_upd = True
+            del cur_norms_dev
+
+            if eff_brecq_win >= 2 and il > 0 and prev_brecq is not None:
+                prev_il = il - 1
+                def _fwd_q35_prev(xin: torch.Tensor, wd: dict[str, torch.Tensor]) -> torch.Tensor:
+                    return forward_layer(xin, wd, gg, prev_il)
+
+                px_sub = prev_brecq["x_in_full"][: brecq_fit_n + brecq_chk_n]
+                rp_u, _, np_u, rc_u, _, nc_u, acc_2l, _, _ = v11.brecq_reconstruct_2layer_s1(
+                    eng, _fwd_q35_prev, _fwd_q35_cur,
+                    prev_brecq["raw_cpu"], prev_brecq["fmt_map"], prev_brecq["fixed_cpu"], prev_brecq["norm_keys"],
+                    cur_layer_raw_cpu, cur_layer_fmt_map, cur_fixed_cpu, cur_norm_keys,
+                    px_sub[:brecq_fit_n], y_fit_b, px_sub[brecq_fit_n : brecq_fit_n + brecq_chk_n], y_chk_b,
+                    device=dev, steps=max(12, int(brecq_steps * 0.8)), micro_bs=brecq_mb,
+                )
+                if acc_2l:
+                    prev_brecq["raw_cpu"] = rp_u
+                    for nk, nv in np_u.items():
+                        prev_brecq["fixed_cpu"][nk] = nv.detach().cpu().clone()
+                    cur_layer_raw_cpu = rc_u
+                    for nk, nv in nc_u.items():
+                        cur_fixed_cpu[nk] = nv.detach().cpu().clone()
+                    brecq_did_upd = True
+                    brecq_upd_prev = True
+                    for sub_p, rc_p in rp_u.items():
+                        writer.write_tensor(f"blk.{prev_il}.{sub_p}", rc_p)
+                    for nk_p in prev_brecq["norm_keys"]:
+                        gn_p = f"blk.{prev_il}.{nk_p}"
+                        writer.write_tensor(gn_p, v11.pack_unquantized_u8(prev_brecq["fixed_cpu"][nk_p], gg.tensors[gn_p].qtype))
+                del np_u, nc_u
+
+            if brecq_did_upd:
+                brecq_wins += 1
+                for sub_c, rc_c in cur_layer_raw_cpu.items():
+                    writer.write_tensor(f"blk.{il}.{sub_c}", rc_c)
+                for nk_c in cur_norm_keys:
+                    gn_c = f"blk.{il}.{nk_c}"
+                    writer.write_tensor(gn_c, v11.pack_unquantized_u8(cur_fixed_cpu[nk_c], gg.tensors[gn_c].qtype))
+
+            w_cur_ev = {k: v.to(dev) for k, v in cur_fixed_cpu.items()}
+            for sub_c, rc_c in cur_layer_raw_cpu.items():
+                w_cur_ev[sub_c] = v11._unpack_any_v18(eng, cur_layer_fmt_map[sub_c], rc_c.to(dev)).to(torch.bfloat16)
+            if brecq_upd_prev and prev_brecq is not None:
+                w_prev_ev = {k: v.to(dev) for k, v in prev_brecq["fixed_cpu"].items()}
+                for sub_p, rc_p in prev_brecq["raw_cpu"].items():
+                    w_prev_ev[sub_p] = v11._unpack_any_v18(eng, prev_brecq["fmt_map"][sub_p], rc_p.to(dev)).to(torch.bfloat16)
+                px_all = prev_brecq["x_in_full"]
+                for s0 in range(0, n_seq, bs):
+                    s1 = min(s0 + bs, n_seq)
+                    mid = forward_layer(px_all[s0:s1].to(dev), w_prev_ev, gg, il - 1)
+                    X_q[s0:s1].copy_(forward_layer(mid, w_cur_ev, gg, il).cpu())
+                del w_prev_ev
+            else:
+                for s0 in range(0, n_seq, bs):
+                    s1 = min(s0 + bs, n_seq)
+                    X_q[s0:s1].copy_(forward_layer(X_q[s0:s1].to(dev), w_cur_ev, gg, il).cpu())
+            del w_cur_ev
+            if eff_brecq_win >= 2:
+                prev_brecq = {
+                    "raw_cpu": cur_layer_raw_cpu,
+                    "fmt_map": cur_layer_fmt_map,
+                    "fixed_cpu": cur_fixed_cpu,
+                    "norm_keys": cur_norm_keys,
+                    "x_in_full": x_q_in_full,
+                }
+            del x_q_in_sub
+        else:
+            for s0 in range(0, n_seq, bs):
+                s1 = min(s0 + bs, n_seq)
+                hq = rms_norm(F_q[s0:s1].to(dev), w_q["post_attention_norm.weight"], gg.rms_eps)
+                ff_q = F.linear(F.silu(F.linear(hq, w_q["ffn_gate.weight"])) * F.linear(hq, w_q["ffn_up.weight"]), w_q["ffn_down.weight"])
+                X_q[s0:s1].copy_((F_q[s0:s1].to(dev) + ff_q).cpu())
+            del w_fp, w_q, F_fp, F_q
         if il % 4 == 0 or il == gg.n_layers - 1:
-            print(f"  [Qwen3.5 S1:{tier_name}] L{il:02d}/{gg.n_layers-1} ({'DN' if gg.is_recr[il] else 'FA'}) in {time.time()-t_l:.1f}s (elapsed {(time.time()-t0)/60:.1f}m)", flush=True)
+            print(f"  [Qwen3.5 S1:{tier_name}] L{il:02d}/{gg.n_layers-1} ({'DN' if gg.is_recr[il] else 'FA'}, brecq_wins={brecq_wins}/{il+1}) in {time.time()-t_l:.1f}s (elapsed {(time.time()-t0)/60:.1f}m)", flush=True)
+    prev_brecq = None
     prefetch_pool.shutdown(wait=True)
 
     # Quantize output.weight (if untied) OR V14-A re-pack tied token_embd.weight with exact correlated H_lm + GPTAQ + Qronos + H11!
@@ -1682,6 +1817,59 @@ class _ApplyScale2Fn(torch.autograd.Function):
         return None, None, g_sd, g_sm, None
 
 
+class _ApplySubblockSTEFn(torch.autograd.Function):
+    """Memory-lean V19 STE forward/backward for combined super-block (s_d, s_dm) + sub-block (ls, ms)."""
+    @staticmethod
+    def forward(ctx, wp_or_w: torch.Tensor, wn: torch.Tensor | None, s_d: torch.Tensor, s_dm: torch.Tensor | None, sub_ste: v11.SubblockSTEState, shape_pt: tuple[int, ...]):
+        n_rows = 1
+        for d in shape_pt[:-1]:
+            n_rows *= d
+        cols = shape_pt[-1]
+        out = torch.empty((n_rows, cols), device=wp_or_w.device, dtype=torch.bfloat16)
+        chunk = 8192
+        w_2d = wp_or_w.reshape(n_rows, cols)
+        wn_2d = wn.reshape(n_rows, cols) if wn is not None else None
+        sd_2d = s_d.reshape(n_rows, -1)
+        sm_2d = s_dm.reshape(n_rows, -1) if s_dm is not None else None
+        for r0 in range(0, n_rows, chunk):
+            r1 = min(r0 + chunk, n_rows)
+            out[r0:r1] = sub_ste.apply_chunk(
+                w_2d[r0:r1], (wn_2d[r0:r1] if wn_2d is not None else None),
+                sd_2d[r0:r1], (sm_2d[r0:r1] if sm_2d is not None else None),
+                r0, r1, detached=True,
+            )
+        ctx.save_for_backward(w_2d, (wn_2d if wn_2d is not None else torch.empty(0, device=wp_or_w.device)), s_d, (s_dm if s_dm is not None else torch.empty(0, device=wp_or_w.device)))
+        ctx.has_wn = (wn_2d is not None and s_dm is not None)
+        ctx.sub_ste = sub_ste
+        ctx.n_rows = n_rows
+        ctx.cols = cols
+        return out.view(*shape_pt)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        w_2d, wn_2d, s_d, s_dm = ctx.saved_tensors
+        has_wn = ctx.has_wn
+        sub_ste = ctx.sub_ste
+        n_rows, cols = ctx.n_rows, ctx.cols
+        n_sb = cols // QK_K
+        g_2d = grad_out.reshape(n_rows, cols)
+        g_sd = torch.empty((n_rows, n_sb), device=s_d.device, dtype=torch.float32)
+        g_sm = torch.empty((n_rows, n_sb), device=s_dm.device, dtype=torch.float32) if has_wn else None
+        chunk = 8192
+        for r0 in range(0, n_rows, chunk):
+            r1 = min(r0 + chunk, n_rows)
+            sub_ste.accumulate_grads_chunk(
+                g_2d[r0:r1], w_2d[r0:r1], (wn_2d[r0:r1] if has_wn else None),
+                s_d, (s_dm if has_wn else None), r0, r1, g_sd, g_sm,
+            )
+        g_sd = g_sd.view_as(s_d)
+        g_sd.mul_((s_d >= 0.5) & (s_d <= 2.0))
+        if has_wn and g_sm is not None:
+            g_sm = g_sm.view_as(s_dm)
+            g_sm.mul_((s_dm >= 0.5) & (s_dm <= 2.0))
+        return None, None, g_sd, g_sm, None, None
+
+
 class QuantWeightWrapper:
     def __init__(
         self,
@@ -1694,6 +1882,8 @@ class QuantWeightWrapper:
         keep_on_gpu: bool,
         scale2: float = 1.0,
         nvfp4_sub_granularity: int = 16,
+        enable_subblock_ste: bool = False,
+        sub_ste_device: torch.device | str = "cpu",
     ):
         self.name = name
         self.fmt = fmt
@@ -1715,6 +1905,7 @@ class QuantWeightWrapper:
         self.scale2 = float(scale2)
         self.nv_eng = nv4.NVRTCNVFP4Engine.get(device) if fmt == "NVFP4" else None
         self.nv_gran = int(nvfp4_sub_granularity) if fmt == "NVFP4" else self.qk
+        self.sub_ste: v11.SubblockSTEState | None = None
         if fmt == "NVFP4":
             self.trainable = True
             self.has_dm = False
@@ -1730,6 +1921,10 @@ class QuantWeightWrapper:
             self.s_d = nn.Parameter(torch.ones(sb_shape, device=device, dtype=torch.float32)) if self.trainable else None
             self.s_dm = nn.Parameter(torch.ones(sb_shape, device=device, dtype=torch.float32)) if self.has_dm else None
             self.s_t = None
+            if enable_subblock_ste and self.trainable and fmt in v11.SUBBLOCK_SCALE_SPECS_V19:
+                st = v11.SubblockSTEState(fmt, raw_cpu.view(self.n_rows, self.cols // self.qk, -1), param_device=sub_ste_device)
+                if st.enabled:
+                    self.sub_ste = st
 
     @torch.no_grad()
     def materialize_detached(self, device: torch.device) -> torch.Tensor:
@@ -1832,6 +2027,8 @@ class QuantWeightWrapper:
                         else:
                             w[r0:r1] = self.eng.unpack_scaled_bf16_any(self.fmt, raw_g[r0:r1])[0]
                 w = w.view(*self.shape_pt)
+        if self.sub_ste is not None and self.sub_ste.enabled and self.s_d is not None:
+            return _ApplySubblockSTEFn.apply((wp if use_split else w), (wn if use_split else None), self.s_d, (self.s_dm if use_split else None), self.sub_ste, self.shape_pt)
         if use_split:
             return _ApplyScale2Fn.apply(wp, wn, self.s_d, self.s_dm, self.shape_pt)
         if self.s_d is None:
@@ -1991,6 +2188,11 @@ def run_stage2_tier(
     scale_params: list[nn.Parameter] = [p for p in (lm_wrap.s_d, lm_wrap.s_dm) if p is not None]
     norm_params: list[nn.Parameter] = [out_norm_p]
     ssm_params: list[nn.Parameter] = []
+    sub_params: list[nn.Parameter] = []
+
+    # V19 Memory-Lean STE Sub-Block Scale Placement: GPU when >=24 GB VRAM (9B) or >=48 GB (27B), else CPU-offloaded!
+    s2_min_vram_gb = min(torch.cuda.get_device_properties(d).total_memory / (1024 ** 3) for d in devs)
+    sub_ste_use_gpu = (len(devs) == 1) and ((s2_min_vram_gb >= 22.0 and gg.n_layers <= 36) or (s2_min_vram_gb >= 46.0))
 
     for il in range(gg.n_layers):
         ldev = layer_devs[il]
@@ -2030,6 +2232,8 @@ def run_stage2_tier(
                 wrap = QuantWeightWrapper(
                     tname, fmt_name, raw, entry.shape_pt, ldev, leng,
                     keep_on_gpu=on_gpu, scale2=s2_val, nvfp4_sub_granularity=nv_gran,
+                    enable_subblock_ste=(fmt_name != "NVFP4"),
+                    sub_ste_device=(ldev if sub_ste_use_gpu else torch.device("cpu")),
                 )
                 ld["quant"][sub] = wrap
                 if wrap.s_d is not None:
@@ -2038,6 +2242,8 @@ def run_stage2_tier(
                     scale_params.append(wrap.s_dm)
                 if wrap.s_t is not None:
                     scale_params.append(wrap.s_t)
+                if wrap.sub_ste is not None:
+                    sub_params.extend(wrap.sub_ste.parameters())
         layers_meta.append(ld)
 
     n_gpu = sum(1 for ld in layers_meta for w in ld["quant"].values() if w.on_gpu) + (1 if lm_wrap.on_gpu else 0)
@@ -2045,8 +2251,8 @@ def run_stage2_tier(
     tot_raw_used = sum(gpu_raw_used.values())
     vram_alloc_str = "+".join(f"{torch.cuda.memory_allocated(d)/1e9:.2f}" for d in devs)
     print(
-        f"[Qwen3.5 S2] Ready in {time.time()-t0:.1f}s | GPU-resident={n_gpu}/{n_tot_q} ({tot_raw_used/1e9:.2f} GB) | "
-        f"scales(d+dm)={sum(p.numel() for p in scale_params)/1e6:.2f}M | ssm={sum(p.numel() for p in ssm_params)} | "
+        f"[Qwen3.5 S2] V19 Ready in {time.time()-t0:.1f}s | GPU-resident={n_gpu}/{n_tot_q} ({tot_raw_used/1e9:.2f} GB) | "
+        f"scales(d+dm)={sum(p.numel() for p in scale_params)/1e6:.2f}M | sub_ste={sum(p.numel() for p in sub_params)/1e6:.1f}M ({'gpu' if sub_ste_use_gpu else 'cpu'}) | ssm={sum(p.numel() for p in ssm_params)} | "
         f"VRAM={vram_alloc_str} GB",
         flush=True,
     )
@@ -2061,6 +2267,7 @@ def run_stage2_tier(
         eps=1e-8,
         fused=(len(devs) == 1 and dev.type == "cuda"),
     )
+    opt_sub = torch.optim.AdamW(sub_params, lr=0.04, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.0) if sub_params else None
     warmup = max(1, min(5, steps // 8))
     def lr_lambda(st: int) -> float:
         if st < warmup:
@@ -2068,12 +2275,14 @@ def run_stage2_tier(
         prog = float(st - warmup) / float(max(1, steps - warmup))
         return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lr_lambda)
+    sched_sub = torch.optim.lr_scheduler.LambdaLR(opt_sub, lr_lambda=lr_lambda) if opt_sub is not None else None
 
     ema_start = int(steps * 0.55)
     ema_decay = 0.82
     ema_scales: list[torch.Tensor] | None = None
     ema_norms: list[torch.Tensor] | None = None
     ema_ssm: list[torch.Tensor] | None = None
+    ema_sub: list[torch.Tensor] | None = None
 
     def make_layer_fn(il: int):
         ld = layers_meta[il]
@@ -2185,6 +2394,8 @@ def run_stage2_tier(
     for step in range(1, steps + 1):
         t_s = time.time()
         opt.zero_grad(set_to_none=True)
+        if opt_sub is not None:
+            opt_sub.zero_grad(set_to_none=True)
         perm = torch.randperm(tr_ids.shape[0], generator=rng)
         chat_perm = torch.randperm(chat_tr["ids"].shape[0], generator=rng) if chat_tr is not None else None
         loss_val = 0.0
@@ -2235,10 +2446,17 @@ def run_stage2_tier(
         if not math.isfinite(loss_val) or loss_val > 10.0:
             print(f"  [Qwen3.5 S2] step {step:02d}/{steps} | SPIKE GUARD: train_KL={loss_val:.5f} -> skipping optimizer step!", flush=True)
             opt.zero_grad(set_to_none=True)
+            if opt_sub is not None:
+                opt_sub.zero_grad(set_to_none=True)
             sched.step()
+            if sched_sub is not None:
+                sched_sub.step()
             continue
         mgpu.clip_grad_norm_multi_device(scale_params + norm_params + ssm_params, 1.0)
         opt.step()
+        if opt_sub is not None:
+            torch.nn.utils.clip_grad_norm_(sub_params, 1.0)
+            opt_sub.step()
         if prox_l2 > 0.0:
             lr_sc_cur = opt.param_groups[0]["lr"]
             with torch.no_grad():
@@ -2249,12 +2467,15 @@ def run_stage2_tier(
                 if "ssm_a" in ld["ssm"]:
                     ld["ssm"]["ssm_a"].clamp_(max=-1e-5)
         sched.step()
+        if sched_sub is not None:
+            sched_sub.step()
         if step >= ema_start:
             with torch.no_grad():
                 if ema_scales is None:
                     ema_scales = [p.detach().cpu().clone() for p in scale_params]
                     ema_norms = [p.detach().cpu().clone() for p in norm_params]
                     ema_ssm = [p.detach().cpu().clone() for p in ssm_params]
+                    ema_sub = [p.detach().cpu().clone() for p in sub_params] if sub_params else None
                 else:
                     for e, p in zip(ema_scales, scale_params):
                         e.mul_(ema_decay).add_(p.detach().cpu(), alpha=1.0 - ema_decay)
@@ -2262,6 +2483,9 @@ def run_stage2_tier(
                         e.mul_(ema_decay).add_(p.detach().cpu(), alpha=1.0 - ema_decay)
                     for e, p in zip(ema_ssm, ssm_params):
                         e.mul_(ema_decay).add_(p.detach().cpu(), alpha=1.0 - ema_decay)
+                    if ema_sub is not None:
+                        for e, p in zip(ema_sub, sub_params):
+                            e.mul_(ema_decay).add_(p.detach().cpu(), alpha=1.0 - ema_decay)
         if step == 1 or step % 5 == 0 or step == steps:
             print(f"  [Qwen3.5 S2] step {step:02d}/{steps} | train_KL={loss_val:.5f} | lr={sched.get_last_lr()[0]:.5f} | {time.time()-t_s:.1f}s", flush=True)
 
@@ -2273,8 +2497,11 @@ def run_stage2_tier(
                 p.copy_(e.to(p.device))
             for p, e in zip(ssm_params, ema_ssm):
                 p.copy_(e.to(p.device))
+            if ema_sub is not None:
+                for p, e in zip(sub_params, ema_sub):
+                    p.copy_(e.to(p.device))
 
-    # Fold learned (d, dmin) super-block scales into raw bytes BEFORE discrete updates!
+    # Fold learned V19 sub-block scales (ls, ms) + super-block scales (d, dmin) bit-exactly BEFORE discrete updates!
     with torch.no_grad():
         if lm_wrap.s_d is not None:
             sd_lm_c = lm_wrap.s_d.detach().clamp(0.5, 2.0).cpu()
@@ -2300,6 +2527,16 @@ def run_stage2_tier(
                         wrap.raw_fast = wrap.raw_cpu.to(wrap.device) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
                         wrap.s_d = None
                         wrap.s_t = None
+                    elif wrap.sub_ste is not None and wrap.sub_ste.enabled:
+                        wrap.raw_cpu = wrap.sub_ste.fold_into_raw(
+                            wrap.raw_cpu.view(wrap.n_rows, wrap.cols // wrap.qk, -1),
+                            wrap.s_d.detach().cpu(),
+                            (wrap.s_dm.detach().cpu() if wrap.s_dm is not None else None),
+                        ).view_as(wrap.raw_cpu)
+                        wrap.sub_ste = None
+                        wrap.raw_fast = wrap.raw_cpu.to(wrap.device) if wrap.on_gpu else wrap.raw_cpu.pin_memory()
+                        wrap.s_d = None
+                        wrap.s_dm = None
                     else:
                         wrap.raw_cpu = fold_scales_into_raw(
                             wrap.raw_cpu, wrap.fmt,
@@ -2310,7 +2547,7 @@ def run_stage2_tier(
                         wrap.s_d = None
                         wrap.s_dm = None
 
-    del opt, ema_scales, ema_norms, ema_ssm
+    del opt, opt_sub, ema_scales, ema_norms, ema_ssm, ema_sub
     gc.collect()
     for d in devs:
         with torch.cuda.device(d):

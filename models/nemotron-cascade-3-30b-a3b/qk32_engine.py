@@ -191,17 +191,19 @@ def quantize_imatrix_qk32(
     W: torch.Tensor,           # [R, C] float32/bf16 on GPU
     h_diag: torch.Tensor,      # [C] float32 positive importance weights on GPU
     n_iter: int = 3,
+    return_fp32: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Fast GPU imatrix-weighted blockwise quantizer for QK=32 formats (NVRTC CUDA fast path on GPU).
-    Returns (raw_u8 [R, C//32, bpb], W_q [R, C] bfloat16).
+    Returns (raw_u8 [R, C//32, bpb], W_q [R, C] bfloat16 or float32 if return_fp32=True).
     """
     if W.is_cuda:
         try:
             from fiskq.engine.nvrtc_qk32 import NVRTCQK32Engine
-            return NVRTCQK32Engine.get(W.device).quantize_imatrix(fmt, W, h_diag, n_iter=n_iter)
+            return NVRTCQK32Engine.get(W.device).quantize_imatrix(fmt, W, h_diag, n_iter=n_iter, return_fp32=return_fp32)
         except Exception:
             pass
+    out_dt = torch.float32 if return_fp32 else torch.bfloat16
     dev = W.device
     R, C = W.shape
     nb = C // QK32
@@ -221,7 +223,7 @@ def quantize_imatrix_qk32(
         df = d16.float()
         q = torch.where(df.abs() > 0, torch.round(wf / df.clamp(min=1e-12)).clamp(-127, 127), torch.zeros_like(wf))
         raw = _pack_q8_0(d16.squeeze(-1), q.to(torch.int8))
-        return raw, (q * df).view(R, C).to(torch.bfloat16)
+        return raw, (q * df).view(R, C).to(out_dt)
 
     if fmt == "Q5_0":
         amax = wf.abs().amax(dim=-1, keepdim=True)
@@ -236,7 +238,7 @@ def quantize_imatrix_qk32(
         q_signed = torch.where(df > 0, torch.round(wf / df.clamp(min=1e-12)).clamp(-16, 15), torch.zeros_like(wf))
         q5 = (q_signed + 16).to(torch.int32).clamp(0, 31)
         raw = _pack_q5_0(d16.squeeze(-1), q5)
-        return raw, ((q5.float() - 16.0) * df).view(R, C).to(torch.bfloat16)
+        return raw, ((q5.float() - 16.0) * df).view(R, C).to(out_dt)
 
     if fmt == "IQ4_NL":
         lut = _get_lut("IQ4_NL", dev)  # [16]
@@ -257,7 +259,7 @@ def quantize_imatrix_qk32(
         safe_d = torch.where(df.abs() > 1e-12, df, torch.ones_like(df))
         idx = ((wf / safe_d).unsqueeze(-1) - lut.view(1, 1, 1, 16)).abs().argmin(dim=-1).to(torch.uint8)
         raw = _pack_iq4_nl(d16.squeeze(-1), idx)
-        return raw, (lut[idx.long()] * df).view(R, C).to(torch.bfloat16)
+        return raw, (lut[idx.long()] * df).view(R, C).to(out_dt)
 
     if fmt == "MXFP4":
         lut = _get_lut("MXFP4", dev)  # [16] values in [-12..12]
@@ -281,7 +283,7 @@ def quantize_imatrix_qk32(
         best_e = torch.where(amax.squeeze(-1) > 0, best_e, torch.zeros_like(best_e))
         df_fin = torch.exp2(best_e.float() - 128.0).unsqueeze(-1)
         raw = _pack_mxfp4(best_e, best_idx)
-        return raw, (lut[best_idx.long()] * df_fin).view(R, C).to(torch.bfloat16)
+        return raw, (lut[best_idx.long()] * df_fin).view(R, C).to(out_dt)
 
     raise ValueError(f"Unsupported format: {fmt}")
 
@@ -330,9 +332,8 @@ def quantize_hessian_cdvp_qk32(
         except RuntimeError:
             pass
 
-    # 2. Initial imatrix-weighted pack
-    raw, Wq_bf16 = quantize_imatrix_qk32(fmt, W_work, h_diag, n_iter=3)
-    Wq = Wq_bf16.float()
+    # 2. Initial imatrix-weighted pack (exact FP32 grid values -> zero BF16 rounding noise in EH!)
+    raw, Wq = quantize_imatrix_qk32(fmt, W_work, h_diag, n_iter=3, return_fp32=True)
 
     # 3. Full-Hessian block Coordinate Descent sweeps (exact residual update per 32-col block!)
     n_sw = sweeps if sweeps is not None else (4 if fmt in ("MXFP4", "IQ4_NL") else 2)
@@ -352,8 +353,7 @@ def quantize_hessian_cdvp_qk32(
                 # Optimal unconstrained target for block b holding all other blocks fixed:
                 # W_target_b = Wq_b - EH_b / diag(H_b)
                 W_tgt = Wq[:, c0:c1] - EH[:, c0:c1] * inv_hd[c0:c1]
-                raw_b, wq_b_bf16 = quantize_imatrix_qk32(fmt, W_tgt, h_diag[c0:c1], n_iter=2)
-                wq_b = wq_b_bf16.float()
+                raw_b, wq_b = quantize_imatrix_qk32(fmt, W_tgt, h_diag[c0:c1], n_iter=2, return_fp32=True)
                 dW = wq_b - Wq[:, c0:c1]
                 if dW.abs().max().item() > 0.0:
                     Wq[:, c0:c1] = wq_b
@@ -392,7 +392,20 @@ def fold_scales_qk32(raw_u8: torch.Tensor, fmt: str, s_d: torch.Tensor) -> torch
 class Cascade3GGUFWriter:
     """Writes a stock-compatible GGUF copying all metadata & untouched tensors from BF16 source."""
 
-    def __init__(self, src_gguf: str | Path, dst_gguf: str | Path, replace_types: dict[str, int]):
+    _QTYPE_TO_FILE_TYPE = {
+        39: 38,  # MXFP4  -> MOSTLY_MXFP4_MOE
+        20: 25,  # IQ4_NL -> MOSTLY_IQ4_NL
+        6:  8,   # Q5_0   -> MOSTLY_Q5_0
+        8:  7,   # Q8_0   -> MOSTLY_Q8_0
+    }
+
+    def __init__(
+        self,
+        src_gguf: str | Path,
+        dst_gguf: str | Path,
+        replace_types: dict[str, int],
+        file_type: int | None = None,
+    ):
         self.src_path = Path(src_gguf)
         self.dst_path = Path(dst_gguf)
         self.replace_types = replace_types
@@ -415,6 +428,22 @@ class Cascade3GGUFWriter:
                 continue
             self._copy_kv(field)
         self.writer.add_quantization_version(2)
+
+        # Emit canonical general.file_type weighted by quantized element count (prevents "(guessed) all F32"!)
+        if file_type is None and replace_types:
+            by_ft: dict[int, int] = {}
+            for t in reader.tensors:
+                if t.name in replace_types:
+                    ft = self._QTYPE_TO_FILE_TYPE.get(replace_types[t.name])
+                    if ft is not None:
+                        nel = 1
+                        for d in t.shape:
+                            nel *= int(d)
+                        by_ft[ft] = by_ft.get(ft, 0) + nel
+            if by_ft:
+                file_type = max(by_ft.items(), key=lambda kv: kv[1])[0]
+        if file_type is not None:
+            self.writer.add_file_type(int(file_type))
 
         # Register all tensor descriptors in exact source order
         self.src_tensors = {t.name: t for t in reader.tensors}

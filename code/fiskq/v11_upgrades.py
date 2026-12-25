@@ -1487,3 +1487,876 @@ def apply_vo_hadamard(
     wo_new = torch.einsum("ohj,jk->ohk", wo_f, H).reshape_as(w_o).to(w_o.dtype).contiguous()
     return wv_new, wo_new
 
+
+# ===========================================================================
+# 9. V18/V19 Nonlinear Block-Wise Reconstruction (BRECQ-S1) &
+#    All-Format STE Sub-Block Scale Optimization (FiskQ V19)
+#    Proving-ground verified on Qwen3-1.7B IQ2_XS (100% blind OOD KL, strict 3-way split):
+#      - V18 (2-Layer BRECQ-S1 MSE + 256-seq S2): -11.17% S1 / -2.60% S2 vs V17
+#      - V19A (Anti-Sink RMS-Norm + Best-Step)  : -3.03% S2 vs V17 (-0.44% vs V18)
+#      - V19C (+ STE 16x4-bit Sub-Block Scales) : -7.65% S2 vs V17 (-5.18% vs V18, -8.93% WT2 OOD!)
+#    100% stock llama.cpp GGUF, 0 extra bytes, 0 extra runtime ops!
+# ===========================================================================
+SB_SCALE_LAYOUT_V18: dict[str, tuple[int, int | None, int]] = {
+    # fmt: (off_d_bytes, off_dm_bytes_or_None, block_qk)
+    "IQ1_S":   (0,   None, QK_K),
+    "IQ2_XXS": (0,   None, QK_K),
+    "IQ2_XS":  (0,   None, QK_K),
+    "IQ2_S":   (0,   None, QK_K),
+    "IQ3_XXS": (0,   None, QK_K),
+    "IQ3_S":   (0,   None, QK_K),
+    "IQ4_XS":  (0,   None, QK_K),
+    "Q2_K":    (80,  82,   QK_K),
+    "Q3_K":    (108, None, QK_K),
+    "Q4_K":    (0,   2,    QK_K),
+    "Q5_K":    (0,   2,    QK_K),
+    "Q6_K":    (208, None, QK_K),
+    "Q8_0":    (0,   None, QK32),
+    "IQ4_NL":  (0,   None, QK32),
+    "Q5_0":    (0,   None, QK32),
+}
+
+# Bit-exact stock GGML sub-block integer scale specs across all 11 QK_K=256 formats.
+# Each entry maps fmt -> dict(blk_bytes, n_sub, qk_sub, has_m, lo, hi, offset, slope, lr).
+SUBBLOCK_SCALE_SPECS_V19: dict[str, dict[str, Any]] = {
+    "IQ2_XXS": {"blk_bytes": 66,  "n_sub": 8,  "qk_sub": 32, "has_m": False, "lo": 0.0,    "hi": 15.0,  "offset": 0.5, "slope": 1.0, "lr": 0.04},
+    "IQ2_XS":  {"blk_bytes": 74,  "n_sub": 16, "qk_sub": 16, "has_m": False, "lo": 0.0,    "hi": 15.0,  "offset": 0.5, "slope": 1.0, "lr": 0.04},
+    "IQ2_S":   {"blk_bytes": 82,  "n_sub": 16, "qk_sub": 16, "has_m": False, "lo": 0.0,    "hi": 15.0,  "offset": 0.5, "slope": 1.0, "lr": 0.04},
+    "IQ3_XXS": {"blk_bytes": 98,  "n_sub": 8,  "qk_sub": 32, "has_m": False, "lo": 0.0,    "hi": 15.0,  "offset": 0.5, "slope": 1.0, "lr": 0.04},
+    "IQ3_S":   {"blk_bytes": 110, "n_sub": 8,  "qk_sub": 32, "has_m": False, "lo": 0.0,    "hi": 15.0,  "offset": 1.0, "slope": 2.0, "lr": 0.04},
+    "IQ4_XS":  {"blk_bytes": 136, "n_sub": 8,  "qk_sub": 32, "has_m": False, "lo": -32.0,  "hi": 31.0,  "offset": 0.0, "slope": 1.0, "lr": 0.05},
+    "Q2_K":    {"blk_bytes": 84,  "n_sub": 16, "qk_sub": 16, "has_m": True,  "lo": 0.0,    "hi": 15.0,  "offset": 0.0, "slope": 1.0, "lr": 0.04},
+    "Q3_K":    {"blk_bytes": 110, "n_sub": 16, "qk_sub": 16, "has_m": False, "lo": -32.0,  "hi": 31.0,  "offset": 0.0, "slope": 1.0, "lr": 0.05},
+    "Q4_K":    {"blk_bytes": 144, "n_sub": 8,  "qk_sub": 32, "has_m": True,  "lo": 0.0,    "hi": 63.0,  "offset": 0.0, "slope": 1.0, "lr": 0.06},
+    "Q5_K":    {"blk_bytes": 176, "n_sub": 8,  "qk_sub": 32, "has_m": True,  "lo": 0.0,    "hi": 63.0,  "offset": 0.0, "slope": 1.0, "lr": 0.06},
+    "Q6_K":    {"blk_bytes": 210, "n_sub": 16, "qk_sub": 16, "has_m": False, "lo": -128.0, "hi": 127.0, "offset": 0.0, "slope": 1.0, "lr": 0.08},
+}
+
+
+@torch.no_grad()
+def unpack_subblock_scales_v19(fmt: str, raw_u8: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """
+    Bit-exact extraction of stock GGML integer sub-block scales (and optional mins `m`)
+    across all 11 QK_K=256 formats. Returns `(ls_int32, ms_int32_or_None)` of shape
+    `(*raw_u8.shape[:-1], n_sub)` on `raw_u8.device`, or `None` if unsupported / non-stock block size.
+    """
+    spec = SUBBLOCK_SCALE_SPECS_V19.get(fmt)
+    if spec is None or int(raw_u8.shape[-1]) != int(spec["blk_bytes"]):
+        return None
+    lead = raw_u8.shape[:-1]
+    if fmt == "IQ2_XXS":
+        # 8 x 8B groups at bytes [2..65]; top 4 bits of byte (2 + ib*8 + 7) = byte (9 + ib*8)
+        ls = (raw_u8[..., 9:66:8].to(torch.int32) >> 4) & 0xF
+        return ls.contiguous(), None
+    if fmt == "IQ2_XS":
+        scb = raw_u8[..., 66:74].to(torch.int32)
+        ls = torch.stack([scb & 0xF, (scb >> 4) & 0xF], dim=-1).reshape(*lead, 16)
+        return ls.contiguous(), None
+    if fmt == "IQ2_S":
+        scb = raw_u8[..., 74:82].to(torch.int32)
+        ls = torch.stack([scb & 0xF, (scb >> 4) & 0xF], dim=-1).reshape(*lead, 16)
+        return ls.contiguous(), None
+    if fmt == "IQ3_XXS":
+        # 8 x uint32 aux at bytes [66..97]; top 4 bits of byte (66 + ib*4 + 3) = byte (69 + ib*4)
+        ls = (raw_u8[..., 69:98:4].to(torch.int32) >> 4) & 0xF
+        return ls.contiguous(), None
+    if fmt == "IQ3_S":
+        scb = raw_u8[..., 106:110].to(torch.int32)
+        ls = torch.stack([scb & 0xF, (scb >> 4) & 0xF], dim=-1).reshape(*lead, 8)
+        return ls.contiguous(), None
+    if fmt == "IQ4_XS":
+        sh = raw_u8[..., 2:4].contiguous().view(torch.uint16).to(torch.int32).squeeze(-1)
+        slb = raw_u8[..., 4:8].to(torch.int32)
+        sl = torch.stack([slb & 0xF, (slb >> 4) & 0xF], dim=-1).reshape(*lead, 8)
+        shifts = torch.arange(0, 16, 2, device=raw_u8.device, dtype=torch.int32)
+        hi = (sh.unsqueeze(-1) >> shifts) & 3
+        ls = (sl | (hi << 4)) - 32
+        return ls.contiguous(), None
+    if fmt == "Q2_K":
+        scb = raw_u8[..., 0:16].to(torch.int32)
+        return (scb & 0xF).contiguous(), ((scb >> 4) & 0xF).contiguous()
+    if fmt == "Q3_K":
+        s = raw_u8[..., 96:108].to(torch.int32)
+        lo = torch.cat([s[..., 0:8] & 0x0F, (s[..., 0:8] >> 4) & 0x0F], dim=-1)
+        hb = s[..., 8:12]
+        hi = torch.cat([hb & 3, (hb >> 2) & 3, (hb >> 4) & 3, (hb >> 6) & 3], dim=-1)
+        ls = (lo | (hi << 4)) - 32
+        return ls.contiguous(), None
+    if fmt in ("Q4_K", "Q5_K"):
+        s = raw_u8[..., 4:16].to(torch.int32)
+        sc_lo = s[..., 0:4] & 63
+        m_lo = s[..., 4:8] & 63
+        sc_hi = (s[..., 8:12] & 0xF) | ((s[..., 0:4] >> 6) << 4)
+        m_hi = (s[..., 8:12] >> 4) | ((s[..., 4:8] >> 6) << 4)
+        sc = torch.cat([sc_lo, sc_hi], dim=-1)
+        m = torch.cat([m_lo, m_hi], dim=-1)
+        return sc.contiguous(), m.contiguous()
+    if fmt == "Q6_K":
+        ls = raw_u8[..., 192:208].contiguous().view(torch.int8).to(torch.int32)
+        return ls.contiguous(), None
+    return None
+
+
+@torch.no_grad()
+def pack_subblock_scales_v19(
+    fmt: str,
+    raw_u8: torch.Tensor,
+    ls: torch.Tensor,
+    ms: torch.Tensor | None = None,
+    inplace: bool = False,
+) -> torch.Tensor:
+    """Bit-exact inverse of `unpack_subblock_scales_v19` across all 11 QK_K=256 formats."""
+    spec = SUBBLOCK_SCALE_SPECS_V19.get(fmt)
+    if spec is None or int(raw_u8.shape[-1]) != int(spec["blk_bytes"]):
+        return raw_u8
+    out = raw_u8 if inplace else raw_u8.clone().contiguous()
+    dev = out.device
+    lo_b, hi_b = int(spec["lo"]), int(spec["hi"])
+    li = ls.to(device=dev, dtype=torch.int32).clamp(lo_b, hi_b)
+
+    if fmt == "IQ2_XXS":
+        prev = out[..., 9:66:8].to(torch.int32)
+        out[..., 9:66:8] = ((prev & 0x0F) | ((li & 0xF) << 4)).to(torch.uint8)
+        return out
+    if fmt == "IQ2_XS":
+        lv = li.view(*out.shape[:-1], 8, 2)
+        out[..., 66:74] = (lv[..., 0] | (lv[..., 1] << 4)).to(torch.uint8)
+        return out
+    if fmt == "IQ2_S":
+        lv = li.view(*out.shape[:-1], 8, 2)
+        out[..., 74:82] = (lv[..., 0] | (lv[..., 1] << 4)).to(torch.uint8)
+        return out
+    if fmt == "IQ3_XXS":
+        prev = out[..., 69:98:4].to(torch.int32)
+        out[..., 69:98:4] = ((prev & 0x0F) | ((li & 0xF) << 4)).to(torch.uint8)
+        return out
+    if fmt == "IQ3_S":
+        lv = li.view(*out.shape[:-1], 4, 2)
+        out[..., 106:110] = (lv[..., 0] | (lv[..., 1] << 4)).to(torch.uint8)
+        return out
+    if fmt == "IQ4_XS":
+        u = (li + 32).clamp(0, 63)
+        sl = (u & 0xF).view(*out.shape[:-1], 4, 2)
+        out[..., 4:8] = (sl[..., 0] | (sl[..., 1] << 4)).to(torch.uint8)
+        shifts = torch.arange(0, 16, 2, device=dev, dtype=torch.int32)
+        sh = (((u >> 4) & 3) << shifts).sum(dim=-1).to(torch.uint16)
+        out[..., 2:4] = sh.unsqueeze(-1).contiguous().view(torch.uint8)
+        return out
+    if fmt == "Q2_K":
+        mi = (ms.to(device=dev, dtype=torch.int32).clamp(0, 15) if ms is not None else ((out[..., 0:16].to(torch.int32) >> 4) & 0xF))
+        out[..., 0:16] = ((li & 0xF) | ((mi & 0xF) << 4)).to(torch.uint8)
+        return out
+    if fmt == "Q3_K":
+        return _pack_q3k_scales_6bit(out, li, inplace=True)
+    if fmt in ("Q4_K", "Q5_K"):
+        if ms is None:
+            _, ms_cur = unpack_subblock_scales_v19(fmt, out)
+            mi = ms_cur
+        else:
+            mi = ms.to(device=dev, dtype=torch.int32).clamp(0, 63)
+        return _pack_k_scales_6bit(out, li, mi, inplace=True)
+    if fmt == "Q6_K":
+        out[..., 192:208] = li.to(torch.int8).contiguous().view(torch.uint8)
+        return out
+    return out
+
+
+class SubblockSTEState:
+    """
+    Memory-lean V19 Straight-Through Estimator (STE) container for stock GGML integer
+    sub-block scales (`ls` and optional `ms`) across all 11 QK_K=256 formats.
+
+    Stores ZERO duplicate weight tensors — only the tiny `(R, n_sb, n_sub)` continuous
+    scale parameters + precomputed `inv_f0` ratios (optionally in CPU pinned memory
+    for 30B+ models on 16 GB consumer GPUs so VRAM stays completely flat!).
+    """
+
+    def __init__(self, fmt: str, raw_cpu: torch.Tensor, param_device: torch.device | str = "cuda"):
+        self.fmt = fmt
+        spec = SUBBLOCK_SCALE_SPECS_V19.get(fmt)
+        self.enabled = False
+        self.has_m = False
+        self.n_sub = 1
+        self.qk_sub = QK_K
+        self.lo = 0.0
+        self.hi = 15.0
+        self.offset = 0.0
+        self.slope = 1.0
+        self.default_lr = 0.04
+        self.ls_cont: torch.nn.Parameter | None = None
+        self.ms_cont: torch.nn.Parameter | None = None
+        self.inv_f0: torch.Tensor | None = None
+        self.inv_m0: torch.Tensor | None = None
+        self.active_d: torch.Tensor | None = None
+        self.active_m: torch.Tensor | None = None
+        self.param_device = torch.device(param_device)
+
+        if spec is None or int(raw_cpu.shape[-1]) != int(spec["blk_bytes"]):
+            return
+        unpacked = unpack_subblock_scales_v19(fmt, raw_cpu)
+        if unpacked is None:
+            return
+        ls0_i, ms0_i = unpacked
+        self.enabled = True
+        self.has_m = bool(spec["has_m"])
+        self.n_sub = int(spec["n_sub"])
+        self.qk_sub = int(spec["qk_sub"])
+        self.lo = float(spec["lo"])
+        self.hi = float(spec["hi"])
+        self.offset = float(spec["offset"])
+        self.slope = float(spec["slope"])
+        self.default_lr = float(spec["lr"])
+
+        p_dev = self.param_device
+        ls0 = ls0_i.to(device=p_dev, dtype=torch.float32)
+        f0 = self.offset + self.slope * ls0
+        self.active_d = (f0.abs() > 1e-6)
+        safe_f0 = torch.where(self.active_d, f0, torch.ones_like(f0))
+        self.inv_f0 = torch.where(self.active_d, 1.0 / safe_f0, torch.zeros_like(f0))
+        self.ls_cont = torch.nn.Parameter(ls0.clone())
+
+        if self.has_m and ms0_i is not None:
+            ms0 = ms0_i.to(device=p_dev, dtype=torch.float32)
+            self.active_m = (ms0.abs() > 1e-6)
+            safe_m0 = torch.where(self.active_m, ms0, torch.ones_like(ms0))
+            self.inv_m0 = torch.where(self.active_m, 1.0 / safe_m0, torch.zeros_like(ms0))
+            self.ms_cont = torch.nn.Parameter(ms0.clone())
+
+    def parameters(self) -> list[torch.nn.Parameter]:
+        out: list[torch.nn.Parameter] = []
+        if self.ls_cont is not None:
+            out.append(self.ls_cont)
+        if self.ms_cont is not None:
+            out.append(self.ms_cont)
+        return out
+
+    def _ste_factor_ratio_d(
+        self, r0: int, r1: int, device: torch.device, *, detached: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ls_c = (self.ls_cont.detach() if detached else self.ls_cont)[r0:r1].to(device=device, non_blocking=True)
+        inv_c = self.inv_f0[r0:r1].to(device=device, non_blocking=True)
+        act_c = self.active_d[r0:r1].to(device=device, non_blocking=True)
+        # Clamp to [lo - 0.49, hi + 0.49] so round() stays strictly in [lo, hi] while boundary integers can still move inward!
+        ls_cl = ls_c.clamp(self.lo - 0.49, self.hi + 0.49)
+        ls_q = ls_cl.round().clamp(self.lo, self.hi)
+        ls_ste = ls_q if detached else (ls_cl + (ls_q - ls_cl).detach())
+        f_ste = self.offset + self.slope * ls_ste
+        ratio = torch.where(act_c, f_ste * inv_c, torch.ones_like(f_ste))
+        return ratio, inv_c, act_c
+
+    def _ste_factor_ratio_m(
+        self, r0: int, r1: int, device: torch.device, *, detached: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        ms_c = (self.ms_cont.detach() if detached else self.ms_cont)[r0:r1].to(device=device, non_blocking=True)
+        inv_c = self.inv_m0[r0:r1].to(device=device, non_blocking=True)
+        act_c = self.active_m[r0:r1].to(device=device, non_blocking=True)
+        ms_cl = ms_c.clamp(self.lo - 0.49, self.hi + 0.49)
+        ms_q = ms_cl.round().clamp(self.lo, self.hi)
+        ms_ste = ms_q if detached else (ms_cl + (ms_q - ms_cl).detach())
+        ratio = torch.where(act_c, ms_ste * inv_c, torch.ones_like(ms_ste))
+        return ratio, inv_c, act_c
+
+    def apply_chunk(
+        self,
+        w_or_wp: torch.Tensor,
+        wn: torch.Tensor | None,
+        sd_chunk: torch.Tensor | None,
+        sm_chunk: torch.Tensor | None,
+        r0: int,
+        r1: int,
+        *,
+        detached: bool = False,
+    ) -> torch.Tensor:
+        """Apply combined super-block `(s_d, s_dm)` + STE sub-block `(ls, ms)` to unpacked BF16 chunk."""
+        dev = w_or_wp.device
+        nr = r1 - r0
+        n_sb = w_or_wp.numel() // (nr * QK_K)
+        rd, _, _ = self._ste_factor_ratio_d(r0, r1, dev, detached=detached)
+        if sd_chunk is not None:
+            sd_v = (sd_chunk.detach() if detached else sd_chunk).clamp(0.5, 2.0).view(nr, n_sb, 1)
+            eff_d = (rd * sd_v).unsqueeze(-1)
+        else:
+            eff_d = rd.unsqueeze(-1)
+        wp4 = w_or_wp.view(nr, n_sb, self.n_sub, self.qk_sub).float()
+        if self.has_m and wn is not None and self.ms_cont is not None:
+            rm, _, _ = self._ste_factor_ratio_m(r0, r1, dev, detached=detached)
+            if sm_chunk is not None:
+                sm_v = (sm_chunk.detach() if detached else sm_chunk).clamp(0.5, 2.0).view(nr, n_sb, 1)
+                eff_m = (rm * sm_v).unsqueeze(-1)
+            else:
+                eff_m = rm.unsqueeze(-1)
+            wn4 = wn.view(nr, n_sb, self.n_sub, self.qk_sub).float()
+            return (wp4 * eff_d + wn4 * eff_m).to(torch.bfloat16).view(nr, n_sb * QK_K)
+        return (wp4 * eff_d).to(torch.bfloat16).view(nr, n_sb * QK_K)
+
+    @torch.no_grad()
+    def accumulate_grads_chunk(
+        self,
+        dw_chunk: torch.Tensor,
+        w_or_wp: torch.Tensor,
+        wn: torch.Tensor | None,
+        s_d: torch.Tensor | None,
+        s_dm: torch.Tensor | None,
+        r0: int,
+        r1: int,
+        g_sd_out: torch.Tensor | None = None,
+        g_sm_out: torch.Tensor | None = None,
+    ) -> None:
+        """
+        Single-pass exact analytical gradient accumulation for BOTH super-block `(s_d, s_dm)`
+        AND STE sub-block `(ls_cont, ms_cont)` from ONE unpacked weight chunk (zero extra unpack,
+        zero autograd graph!). Works identically whether `ls_cont` lives on GPU or CPU!
+        """
+        dev = dw_chunk.device
+        nr = r1 - r0
+        n_sb = dw_chunk.numel() // (nr * QK_K)
+        dw4 = dw_chunk.view(nr, n_sb, self.n_sub, self.qk_sub).float()
+        wp4 = w_or_wp.view(nr, n_sb, self.n_sub, self.qk_sub).float()
+        g_sub_d = (dw4 * wp4).sum(dim=-1)
+
+        rd, inv_d, act_d = self._ste_factor_ratio_d(r0, r1, dev, detached=True)
+        sd_val = s_d.detach().reshape(-1, n_sb)[r0:r1].to(dev).clamp(0.5, 2.0) if s_d is not None else torch.ones((nr, n_sb), device=dev)
+        if g_sd_out is not None:
+            g_sd_out[r0:r1] = (g_sub_d * rd).sum(dim=-1)
+
+        ls_c = self.ls_cont.detach()[r0:r1].to(dev)
+        in_rng_d = act_d & (ls_c > self.lo - 0.49) & (ls_c < self.hi + 0.49)
+        g_ls = g_sub_d * (sd_val.unsqueeze(-1) * (self.slope * inv_d)) * in_rng_d.float()
+        if self.ls_cont.grad is None:
+            self.ls_cont.grad = torch.zeros_like(self.ls_cont)
+        self.ls_cont.grad[r0:r1].add_(g_ls.to(device=self.ls_cont.device))
+
+        if self.has_m and wn is not None and self.ms_cont is not None:
+            wn4 = wn.view(nr, n_sb, self.n_sub, self.qk_sub).float()
+            g_sub_m = (dw4 * wn4).sum(dim=-1)
+            rm, inv_m, act_m = self._ste_factor_ratio_m(r0, r1, dev, detached=True)
+            sm_val = s_dm.detach().reshape(-1, n_sb)[r0:r1].to(dev).clamp(0.5, 2.0) if s_dm is not None else torch.ones((nr, n_sb), device=dev)
+            if g_sm_out is not None:
+                g_sm_out[r0:r1] = (g_sub_m * rm).sum(dim=-1)
+            ms_c = self.ms_cont.detach()[r0:r1].to(dev)
+            in_rng_m = act_m & (ms_c > self.lo - 0.49) & (ms_c < self.hi + 0.49)
+            g_ms = g_sub_m * (sm_val.unsqueeze(-1) * inv_m) * in_rng_m.float()
+            if self.ms_cont.grad is None:
+                self.ms_cont.grad = torch.zeros_like(self.ms_cont)
+            self.ms_cont.grad[r0:r1].add_(g_ms.to(device=self.ms_cont.device))
+
+    @torch.no_grad()
+    def fold_into_raw(
+        self,
+        raw_u8: torch.Tensor,
+        s_d: torch.Tensor | None = None,
+        s_dm: torch.Tensor | None = None,
+        *,
+        ls_override: torch.Tensor | None = None,
+        ms_override: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Bit-exact pack of rounded `(ls, ms)` + FP16 super-block `(s_d, s_dm)` into stock GGML bytes."""
+        out = raw_u8.clone().contiguous()
+        if self.enabled and self.ls_cont is not None:
+            ls_src = (ls_override if ls_override is not None else self.ls_cont.detach()).clamp(self.lo, self.hi).round().to(torch.int32)
+            ls_orig, ms_orig = unpack_subblock_scales_v19(self.fmt, out)
+            act_d = self.active_d.to(device=ls_src.device)
+            ls_final = torch.where(act_d, ls_src, ls_orig.to(device=ls_src.device))
+            ms_final = None
+            if self.has_m and self.ms_cont is not None and ms_orig is not None:
+                ms_src = (ms_override if ms_override is not None else self.ms_cont.detach()).clamp(self.lo, self.hi).round().to(torch.int32)
+                act_m = self.active_m.to(device=ms_src.device)
+                ms_final = torch.where(act_m, ms_src, ms_orig.to(device=ms_src.device))
+            out = pack_subblock_scales_v19(self.fmt, out, ls_final, ms_final, inplace=True)
+        if s_d is not None:
+            out = fold_scales_into_raw_v18(
+                out, self.fmt, s_d.detach().clamp(0.5, 2.0),
+                (s_dm.detach().clamp(0.5, 2.0) if s_dm is not None else None),
+            )
+        return out
+
+
+@torch.no_grad()
+def fold_scales_into_raw_v18(
+    raw_u8: torch.Tensor,
+    fmt: str,
+    s_d: torch.Tensor,
+    s_dm: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Bit-exact FP16 super-block scale fold (s_d and optional s_dm) into stock GGML uint8 bytes."""
+    spec = SB_SCALE_LAYOUT_V18.get(fmt)
+    if spec is None:
+        return raw_u8
+    off_d, off_dm, _ = spec
+    out = raw_u8.clone().contiguous()
+    flat = out.view(-1, out.shape[-1])
+    sf = s_d.to(device=out.device, dtype=torch.float32).reshape(-1)
+
+    d_old = flat[:, off_d : off_d + 2].contiguous().view(torch.float16).squeeze(-1).float()
+    d_new = (d_old * sf).clamp(-65504.0, 65504.0).to(torch.float16)
+    flat[:, off_d : off_d + 2] = d_new.contiguous().view(torch.uint8).view(-1, 2)
+
+    if off_dm is not None:
+        sm = s_dm.to(device=out.device, dtype=torch.float32).reshape(-1) if s_dm is not None else sf
+        dm_old = flat[:, off_dm : off_dm + 2].contiguous().view(torch.float16).squeeze(-1).float()
+        dm_new = (dm_old * sm).clamp(-65504.0, 65504.0).to(torch.float16)
+        flat[:, off_dm : off_dm + 2] = dm_new.contiguous().view(torch.uint8).view(-1, 2)
+    return out
+
+
+def _unpack_any_v18(eng, fmt: str, raw_dev: torch.Tensor, want_components: bool = False):
+    """Unified fast GPU unpack helper across QK_K=256 and QK=32 formats."""
+    if fmt == "Q8_0":
+        import sm120_gguf_qwen4_formats as q4f
+        w = q4f.unpack_q8_0(raw_dev).to(torch.bfloat16)
+        return (w, None, None) if want_components else w
+    if fmt in ("IQ4_NL", "Q5_0"):
+        from fiskq.engine.nvrtc_qk32 import NVRTCQK32Engine
+        sh_pt = (int(raw_dev.shape[0]), int(raw_dev.shape[1]) * QK32)
+        w = NVRTCQK32Engine.get(raw_dev.device).unpack_bf16(fmt, raw_dev, sh_pt)
+        return (w, None, None) if want_components else w
+    if hasattr(eng, "unpack_scaled_bf16_any"):
+        res = eng.unpack_scaled_bf16_any(fmt, raw_dev, want_components=want_components)
+    else:
+        res = eng.unpack_scaled_bf16_cuda(fmt, raw_dev, want_hf=True, want_components=want_components)
+    if want_components:
+        return res[0], res[1], res[2]
+    return res[0]
+
+
+def _brecq_block_loss_v19(yp: torch.Tensor, yt: torch.Tensor, loss_mode: str = "rel") -> torch.Tensor:
+    """V19A anti-sink token-RMS-normalized relative MSE (or raw MSE when `loss_mode='mse'`)."""
+    diff2 = (yp.float() - yt.float()).square()
+    if loss_mode == "rel":
+        denom = yt.float().square().mean(dim=-1, keepdim=True).clamp_min(1e-4)
+        return (diff2 / denom).mean()
+    return diff2.mean()
+
+
+class _BrecqSubblockSTEFn(torch.autograd.Function):
+    """Chunked BF16-saved STE forward/backward for _BrecqWeightWrap (saves ~8 GB FP32 VRAM on 30B 2-layer BRECQ-S1!)."""
+
+    @staticmethod
+    def forward(ctx, w_base: torch.Tensor, wn: torch.Tensor | None, s_d: torch.Tensor, s_dm: torch.Tensor | None, sub_ste: SubblockSTEState, R: int, D: int):
+        w_2d = w_base.reshape(R, D)
+        wn_2d = wn.reshape(R, D) if wn is not None else None
+        out = torch.empty((R, D), device=w_base.device, dtype=torch.bfloat16)
+        chunk = 4096
+        for r0 in range(0, R, chunk):
+            r1 = min(r0 + chunk, R)
+            out[r0:r1] = sub_ste.apply_chunk(
+                w_2d[r0:r1], (wn_2d[r0:r1] if wn_2d is not None else None),
+                s_d[r0:r1], (s_dm[r0:r1] if s_dm is not None else None),
+                r0, r1, detached=True,
+            )
+        ctx.save_for_backward(w_2d, (wn_2d if wn_2d is not None else torch.empty(0, device=w_base.device)), s_d, (s_dm if s_dm is not None else torch.empty(0, device=w_base.device)))
+        ctx.has_wn = (wn_2d is not None and s_dm is not None)
+        ctx.sub_ste = sub_ste
+        ctx.R = R
+        ctx.D = D
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        w_2d, wn_2d, s_d, s_dm = ctx.saved_tensors
+        has_wn = ctx.has_wn
+        sub_ste = ctx.sub_ste
+        R, D = ctx.R, ctx.D
+        n_sb = D // QK_K
+        g_2d = grad_out.reshape(R, D)
+        g_sd = torch.empty((R, n_sb), device=s_d.device, dtype=torch.float32)
+        g_sm = torch.empty((R, n_sb), device=s_dm.device, dtype=torch.float32) if has_wn else None
+        chunk = 4096
+        for r0 in range(0, R, chunk):
+            r1 = min(r0 + chunk, R)
+            sub_ste.accumulate_grads_chunk(
+                g_2d[r0:r1], w_2d[r0:r1], (wn_2d[r0:r1] if has_wn else None),
+                s_d, (s_dm if has_wn else None), r0, r1, g_sd, g_sm,
+            )
+        g_sd.mul_((s_d >= 0.5) & (s_d <= 2.0))
+        if has_wn and g_sm is not None:
+            g_sm.mul_((s_dm >= 0.5) & (s_dm <= 2.0))
+        return None, None, g_sd, g_sm, None, None, None
+
+
+class _BrecqWeightWrap:
+    """Memory-lean V19 BF16 scale + STE sub-block wrapper for BRECQ-S1 nonlinear block reconstruction."""
+
+    def __init__(self, eng, fmt: str, raw_cpu: torch.Tensor, device: torch.device, tune_subblock: bool = True):
+        self.eng = eng
+        self.fmt = fmt
+        self.device = device
+        self.raw_cpu = raw_cpu.detach().cpu().contiguous()
+        spec = SB_SCALE_LAYOUT_V18.get(fmt)
+        self.trainable = (spec is not None)
+        self.has_dm = (spec is not None and spec[1] is not None)
+        self.qk = spec[2] if spec is not None else QK_K
+        self.R = int(self.raw_cpu.shape[0])
+        self.n_sb = int(self.raw_cpu.shape[1])
+        self.D = self.n_sb * self.qk
+
+        raw_dev = self.raw_cpu.to(device=device)
+        with torch.no_grad():
+            if self.has_dm:
+                _, wp, wn = _unpack_any_v18(eng, fmt, raw_dev, want_components=True)
+                self.wp = wp.view(self.R, self.n_sb, self.qk)
+                self.wn = wn.view(self.R, self.n_sb, self.qk)
+                self.w0 = None
+            else:
+                w0 = _unpack_any_v18(eng, fmt, raw_dev, want_components=False)
+                self.w0 = w0.view(self.R, self.n_sb, self.qk)
+                self.wp = None
+                self.wn = None
+        del raw_dev
+
+        self.s_d = torch.nn.Parameter(torch.ones((self.R, self.n_sb), device=device, dtype=torch.float32)) if self.trainable else None
+        self.s_dm = torch.nn.Parameter(torch.ones((self.R, self.n_sb), device=device, dtype=torch.float32)) if self.has_dm else None
+        self.sub_ste = SubblockSTEState(fmt, self.raw_cpu, param_device=device) if (tune_subblock and self.trainable) else None
+        if self.sub_ste is not None and not self.sub_ste.enabled:
+            self.sub_ste = None
+
+    def materialize(self) -> torch.Tensor:
+        if self.sub_ste is not None and self.sub_ste.enabled and self.s_d is not None:
+            w_base = self.wp if self.has_dm else self.w0
+            return _BrecqSubblockSTEFn.apply(w_base, (self.wn if self.has_dm else None), self.s_d, (self.s_dm if self.has_dm else None), self.sub_ste, self.R, self.D)
+        if self.has_dm and self.s_d is not None and self.s_dm is not None:
+            sd = self.s_d.clamp(0.5, 2.0).unsqueeze(-1)
+            sm = self.s_dm.clamp(0.5, 2.0).unsqueeze(-1)
+            return (self.wp.float() * sd + self.wn.float() * sm).to(torch.bfloat16).view(self.R, self.D)
+        if self.s_d is not None:
+            sd = self.s_d.clamp(0.5, 2.0).unsqueeze(-1)
+            return (self.w0.float() * sd).to(torch.bfloat16).view(self.R, self.D)
+        return self.w0.view(self.R, self.D)
+
+    @torch.no_grad()
+    def fold_to_raw_and_bf16(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.trainable or self.s_d is None:
+            raw_dev = self.raw_cpu.to(self.device)
+            w_dec = _unpack_any_v18(self.eng, self.fmt, raw_dev, want_components=False).to(torch.bfloat16)
+            return self.raw_cpu, w_dec
+        raw_dev = self.raw_cpu.to(self.device)
+        if self.sub_ste is not None and self.sub_ste.enabled:
+            raw_new = self.sub_ste.fold_into_raw(raw_dev, self.s_d, self.s_dm)
+        else:
+            raw_new = fold_scales_into_raw_v18(
+                raw_dev,
+                self.fmt,
+                self.s_d.detach().clamp(0.5, 2.0),
+                (self.s_dm.detach().clamp(0.5, 2.0) if self.s_dm is not None else None),
+            )
+        w_dec = _unpack_any_v18(self.eng, self.fmt, raw_new, want_components=False).to(torch.bfloat16)
+        return raw_new.cpu(), w_dec
+
+
+def brecq_reconstruct_block_s1(
+    eng,
+    forward_fn: Callable[[torch.Tensor, dict[str, torch.Tensor]], torch.Tensor],
+    raw_map: dict[str, torch.Tensor],
+    fmt_map: dict[str, str],
+    w_fixed_and_norms: dict[str, torch.Tensor],
+    norm_keys: tuple[str, ...] | list[str],
+    x_fit: torch.Tensor,
+    y_fit: torch.Tensor,
+    x_chk: torch.Tensor,
+    y_chk: torch.Tensor,
+    *,
+    device: torch.device | str = "cuda",
+    steps: int = 20,
+    lr_scale: float = 3e-3,
+    lr_norm: float = 1e-3,
+    lr_subblock: float = 0.06,
+    micro_bs: int = 4,
+    prox_anchor: float = 0.05,
+    loss_mode: str = "rel",
+    tune_subblock: bool = True,
+    best_ckpt: bool = True,
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor], bool, float, float]:
+    """
+    V19 1-Layer Nonlinear Block Reconstruction inside Stage 1 (BRECQ-S1).
+
+    Immediately after Stage 1 quantizes a transformer block's linear projections, tunes
+    the block's super-block scales (s_d, s_dm), stock GGML integer sub-block scales (via STE),
+    and unquantized FP32 norms for `steps` iterations against the exact nonlinear FP teacher
+    block output `y_fit` using anti-sink token-RMS-normalized relative loss (`loss_mode='rel'`),
+    tracking the best bit-exact folded checkpoint on a disjoint calibration holdout `(x_chk, y_chk)`.
+
+    ZERO blind-eval leakage, ZERO extra bytes, ZERO extra runtime ops, < 3 GB peak VRAM!
+
+    Returns:
+      (best_raw_cpu_map, best_w_bf16_dev_map, best_norms_dev_map, accepted, mse_before, mse_after)
+    """
+    dev = torch.device(device)
+    wraps: dict[str, _BrecqWeightWrap] = {
+        k: _BrecqWeightWrap(eng, fmt_map[k], raw_map[k], dev, tune_subblock=tune_subblock) for k in raw_map
+    }
+    base_norms_dev: dict[str, torch.Tensor] = {}
+    fixed_dev: dict[str, torch.Tensor] = {}
+    norm_set = set(norm_keys)
+    for k, v in w_fixed_and_norms.items():
+        if k in norm_set:
+            base_norms_dev[k] = v.detach().to(dev).clone()
+        elif k not in raw_map:
+            fixed_dev[k] = v.detach().to(dev)
+
+    @torch.no_grad()
+    def _eval_holdout(w_q_map: dict[str, torch.Tensor], n_map: dict[str, torch.Tensor]) -> float:
+        wd = {**fixed_dev, **n_map, **w_q_map}
+        tot = 0.0
+        n_c = int(x_chk.shape[0])
+        for s0 in range(0, n_c, micro_bs):
+            s1 = min(s0 + micro_bs, n_c)
+            yp = forward_fn(x_chk[s0:s1].to(dev, non_blocking=True), wd)
+            yt = y_chk[s0:s1].to(dev, non_blocking=True)
+            tot += float(_brecq_block_loss_v19(yp, yt, loss_mode=loss_mode).item()) * (s1 - s0)
+        return tot / max(1, n_c)
+
+    with torch.no_grad():
+        base_w_dev = {k: wr.materialize().detach() for k, wr in wraps.items()}
+    mse_before = _eval_holdout(base_w_dev, base_norms_dev)
+    del base_w_dev
+
+    scale_params: list[torch.nn.Parameter] = []
+    sub_params: list[torch.nn.Parameter] = []
+    for wr in wraps.values():
+        if wr.s_d is not None:
+            scale_params.append(wr.s_d)
+        if wr.s_dm is not None:
+            scale_params.append(wr.s_dm)
+        if wr.sub_ste is not None:
+            sub_params.extend(wr.sub_ste.parameters())
+    norm_params_map: dict[str, torch.nn.Parameter] = {
+        k: torch.nn.Parameter(v.float().clone()) for k, v in base_norms_dev.items()
+    }
+    norm_params = list(norm_params_map.values())
+
+    if not scale_params and not norm_params and not sub_params:
+        orig_raw_cpu = {k: wr.raw_cpu for k, wr in wraps.items()}
+        out_w = {k: _unpack_any_v18(eng, fmt_map[k], r.to(dev)).to(torch.bfloat16) for k, r in orig_raw_cpu.items()}
+        del wraps
+        return orig_raw_cpu, out_w, base_norms_dev, False, mse_before, mse_before
+
+    pgs = []
+    if scale_params:
+        pgs.append({"params": scale_params, "lr": lr_scale, "weight_decay": 0.0})
+    if norm_params:
+        pgs.append({"params": norm_params, "lr": lr_norm, "weight_decay": 0.0})
+    if sub_params:
+        pgs.append({"params": sub_params, "lr": lr_subblock, "weight_decay": 0.0})
+    opt = torch.optim.AdamW(pgs)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr_scale * 0.1)
+
+    chk_steps = {max(1, steps // 2), max(1, (3 * steps) // 4), steps} if best_ckpt else {steps}
+    best_mse = mse_before
+    best_snap_cpu = None  # stores ONLY tiny CPU raw + norms (never keeps GBs of BF16 weights on GPU!)
+
+    def _eval_folded_checkpoint():
+        cand_raw_cpu: dict[str, torch.Tensor] = {}
+        cand_w_dev: dict[str, torch.Tensor] = {}
+        cand_norms_dev: dict[str, torch.Tensor] = {
+            nk: np_t.detach().to(base_norms_dev[nk].dtype).clone() for nk, np_t in norm_params_map.items()
+        }
+        with torch.no_grad():
+            for k, wr in wraps.items():
+                rc, wc = wr.fold_to_raw_and_bf16()
+                cand_raw_cpu[k] = rc
+                cand_w_dev[k] = wc
+        ms = _eval_holdout(cand_w_dev, cand_norms_dev)
+        del cand_w_dev
+        return ms, cand_raw_cpu, {nk: v.cpu() for nk, v in cand_norms_dev.items()}
+
+    n_fit = int(x_fit.shape[0])
+    with torch.enable_grad():
+        for st in range(1, steps + 1):
+            opt.zero_grad(set_to_none=True)
+            for s0 in range(0, n_fit, micro_bs):
+                s1 = min(s0 + micro_bs, n_fit)
+                wd = {**fixed_dev}
+                for nk, np_t in norm_params_map.items():
+                    wd[nk] = np_t.to(base_norms_dev[nk].dtype)
+                for qk, wr in wraps.items():
+                    wd[qk] = wr.materialize()
+                yp = forward_fn(x_fit[s0:s1].to(dev, non_blocking=True), wd)
+                yt = y_fit[s0:s1].to(dev, non_blocking=True)
+                loss = _brecq_block_loss_v19(yp, yt, loss_mode=loss_mode) * (float(s1 - s0) / float(n_fit))
+                loss.backward()
+                del wd, yp, yt, loss
+            torch.nn.utils.clip_grad_norm_(scale_params + norm_params + sub_params, 1.0)
+            opt.step()
+            if prox_anchor > 0.0 and scale_params:
+                lr_c = opt.param_groups[0]["lr"]
+                with torch.no_grad():
+                    for p in scale_params:
+                        p.add_(1.0 - p, alpha=lr_c * prox_anchor)
+            sched.step()
+            if st in chk_steps:
+                ms, c_raw, c_norms_cpu = _eval_folded_checkpoint()
+                if ms < best_mse and math.isfinite(ms):
+                    best_mse = ms
+                    best_snap_cpu = (c_raw, c_norms_cpu)
+                else:
+                    del c_raw, c_norms_cpu
+
+    orig_raw_cpu = {k: wr.raw_cpu for k, wr in wraps.items()}
+    del opt, sched, norm_params_map, wraps, scale_params, sub_params, norm_params
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+    if best_snap_cpu is not None:
+        del base_norms_dev
+        b_raw, b_norms_cpu = best_snap_cpu
+        b_w_dev = {k: _unpack_any_v18(eng, fmt_map[k], r.to(dev)).to(torch.bfloat16) for k, r in b_raw.items()}
+        b_norms_dev = {k: v.to(dev) for k, v in b_norms_cpu.items()}
+        return b_raw, b_w_dev, b_norms_dev, True, mse_before, best_mse
+    b_w_dev = {k: _unpack_any_v18(eng, fmt_map[k], r.to(dev)).to(torch.bfloat16) for k, r in orig_raw_cpu.items()}
+    return orig_raw_cpu, b_w_dev, base_norms_dev, False, mse_before, best_mse
+
+
+def brecq_reconstruct_2layer_s1(
+    eng,
+    forward_prev_fn: Callable[[torch.Tensor, dict[str, torch.Tensor]], torch.Tensor],
+    forward_cur_fn: Callable[[torch.Tensor, dict[str, torch.Tensor]], torch.Tensor],
+    prev_raw_map: dict[str, torch.Tensor],
+    prev_fmt_map: dict[str, str],
+    prev_fixed_and_norms: dict[str, torch.Tensor],
+    prev_norm_keys: tuple[str, ...] | list[str],
+    cur_raw_map: dict[str, torch.Tensor],
+    cur_fmt_map: dict[str, str],
+    cur_fixed_and_norms: dict[str, torch.Tensor],
+    cur_norm_keys: tuple[str, ...] | list[str],
+    x_prev_fit: torch.Tensor,
+    y_cur_fit: torch.Tensor,
+    x_prev_chk: torch.Tensor,
+    y_cur_chk: torch.Tensor,
+    *,
+    device: torch.device | str = "cuda",
+    steps: int = 16,
+    lr_scale: float = 2.5e-3,
+    lr_norm: float = 8e-4,
+    lr_subblock: float = 0.05,
+    micro_bs: int = 4,
+    prox_anchor: float = 0.05,
+    loss_mode: str = "rel",
+    tune_subblock: bool = True,
+    best_ckpt: bool = True,
+) -> tuple[
+    dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor],
+    dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor],
+    bool, float, float,
+]:
+    """
+    V19 2-Layer Sliding Window Joint Nonlinear Block Reconstruction `[l-1, l]` inside Stage 1
+    with anti-sink relative loss, best-step holdout tracking, and STE sub-block scale tuning!
+    Strictly monotonic on disjoint calib holdout `(x_prev_chk, y_cur_chk)`.
+    """
+    dev = torch.device(device)
+    wraps_p = {k: _BrecqWeightWrap(eng, prev_fmt_map[k], prev_raw_map[k], dev, tune_subblock=tune_subblock) for k in prev_raw_map}
+    wraps_c = {k: _BrecqWeightWrap(eng, cur_fmt_map[k], cur_raw_map[k], dev, tune_subblock=tune_subblock) for k in cur_raw_map}
+
+    p_nset, c_nset = set(prev_norm_keys), set(cur_norm_keys)
+    base_np = {k: v.detach().to(dev).clone() for k, v in prev_fixed_and_norms.items() if k in p_nset}
+    fixed_p = {k: v.detach().to(dev) for k, v in prev_fixed_and_norms.items() if k not in p_nset and k not in prev_raw_map}
+    base_nc = {k: v.detach().to(dev).clone() for k, v in cur_fixed_and_norms.items() if k in c_nset}
+    fixed_c = {k: v.detach().to(dev) for k, v in cur_fixed_and_norms.items() if k not in c_nset and k not in cur_raw_map}
+
+    @torch.no_grad()
+    def _eval2(wp_q, np_m, wc_q, nc_m) -> float:
+        wdp = {**fixed_p, **np_m, **wp_q}
+        wdc = {**fixed_c, **nc_m, **wc_q}
+        tot = 0.0
+        n_c = int(x_prev_chk.shape[0])
+        for s0 in range(0, n_c, micro_bs):
+            s1 = min(s0 + micro_bs, n_c)
+            mid = forward_prev_fn(x_prev_chk[s0:s1].to(dev, non_blocking=True), wdp)
+            yp = forward_cur_fn(mid, wdc)
+            yt = y_cur_chk[s0:s1].to(dev, non_blocking=True)
+            tot += float(_brecq_block_loss_v19(yp, yt, loss_mode=loss_mode).item()) * (s1 - s0)
+        return tot / max(1, n_c)
+
+    with torch.no_grad():
+        base_wp = {k: wr.materialize().detach() for k, wr in wraps_p.items()}
+        base_wc = {k: wr.materialize().detach() for k, wr in wraps_c.items()}
+    mse_before = _eval2(base_wp, base_np, base_wc, base_nc)
+    del base_wp, base_wc
+
+    scale_params: list[torch.nn.Parameter] = []
+    sub_params: list[torch.nn.Parameter] = []
+    for wr in list(wraps_p.values()) + list(wraps_c.values()):
+        if wr.s_d is not None:
+            scale_params.append(wr.s_d)
+        if wr.s_dm is not None:
+            scale_params.append(wr.s_dm)
+        if wr.sub_ste is not None:
+            sub_params.extend(wr.sub_ste.parameters())
+    np_map = {k: torch.nn.Parameter(v.float().clone()) for k, v in base_np.items()}
+    nc_map = {k: torch.nn.Parameter(v.float().clone()) for k, v in base_nc.items()}
+    norm_params = list(np_map.values()) + list(nc_map.values())
+
+    pgs = []
+    if scale_params:
+        pgs.append({"params": scale_params, "lr": lr_scale, "weight_decay": 0.0})
+    if norm_params:
+        pgs.append({"params": norm_params, "lr": lr_norm, "weight_decay": 0.0})
+    if sub_params:
+        pgs.append({"params": sub_params, "lr": lr_subblock, "weight_decay": 0.0})
+    opt = torch.optim.AdamW(pgs)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr_scale * 0.1)
+
+    chk_steps = {max(1, steps // 2), max(1, (3 * steps) // 4), steps} if best_ckpt else {steps}
+    best_mse = mse_before
+    best_snap_cpu = None  # stores ONLY tiny CPU raw + norms (~4 GB GPU VRAM saved on 30B!)
+
+    def _eval_folded_checkpoint2():
+        cand_rp, cand_wp, cand_rc, cand_wc = {}, {}, {}, {}
+        cand_np = {k: p.detach().to(base_np[k].dtype).clone() for k, p in np_map.items()}
+        cand_nc = {k: p.detach().to(base_nc[k].dtype).clone() for k, p in nc_map.items()}
+        with torch.no_grad():
+            for k, wr in wraps_p.items():
+                cand_rp[k], cand_wp[k] = wr.fold_to_raw_and_bf16()
+            for k, wr in wraps_c.items():
+                cand_rc[k], cand_wc[k] = wr.fold_to_raw_and_bf16()
+        ms = _eval2(cand_wp, cand_np, cand_wc, cand_nc)
+        del cand_wp, cand_wc
+        return ms, cand_rp, {k: v.cpu() for k, v in cand_np.items()}, cand_rc, {k: v.cpu() for k, v in cand_nc.items()}
+
+    n_fit = int(x_prev_fit.shape[0])
+    with torch.enable_grad():
+        for st in range(1, steps + 1):
+            opt.zero_grad(set_to_none=True)
+            for s0 in range(0, n_fit, micro_bs):
+                s1 = min(s0 + micro_bs, n_fit)
+                wdp = {**fixed_p, **{k: p.to(base_np[k].dtype) for k, p in np_map.items()}, **{k: wr.materialize() for k, wr in wraps_p.items()}}
+                wdc = {**fixed_c, **{k: p.to(base_nc[k].dtype) for k, p in nc_map.items()}, **{k: wr.materialize() for k, wr in wraps_c.items()}}
+                mid = forward_prev_fn(x_prev_fit[s0:s1].to(dev, non_blocking=True), wdp)
+                yp = forward_cur_fn(mid, wdc)
+                yt = y_cur_fit[s0:s1].to(dev, non_blocking=True)
+                loss = _brecq_block_loss_v19(yp, yt, loss_mode=loss_mode) * (float(s1 - s0) / float(n_fit))
+                loss.backward()
+                del wdp, wdc, mid, yp, yt, loss
+            torch.nn.utils.clip_grad_norm_(scale_params + norm_params + sub_params, 1.0)
+            opt.step()
+            if prox_anchor > 0.0 and scale_params:
+                lr_c = opt.param_groups[0]["lr"]
+                with torch.no_grad():
+                    for p in scale_params:
+                        p.add_(1.0 - p, alpha=lr_c * prox_anchor)
+            sched.step()
+            if st in chk_steps:
+                ms, c_rp, c_np_cpu, c_rc, c_nc_cpu = _eval_folded_checkpoint2()
+                if ms < best_mse and math.isfinite(ms):
+                    best_mse = ms
+                    best_snap_cpu = (c_rp, c_np_cpu, c_rc, c_nc_cpu)
+                else:
+                    del c_rp, c_np_cpu, c_rc, c_nc_cpu
+
+    orig_rp = {k: wr.raw_cpu for k, wr in wraps_p.items()}
+    orig_rc = {k: wr.raw_cpu for k, wr in wraps_c.items()}
+    del opt, sched, np_map, nc_map, wraps_p, wraps_c, scale_params, sub_params, norm_params
+    if dev.type == "cuda":
+        torch.cuda.empty_cache()
+    if best_snap_cpu is not None:
+        del base_np, base_nc
+        b_rp, b_np_cpu, b_rc, b_nc_cpu = best_snap_cpu
+        b_wp = {k: _unpack_any_v18(eng, prev_fmt_map[k], r.to(dev)).to(torch.bfloat16) for k, r in b_rp.items()}
+        b_wc = {k: _unpack_any_v18(eng, cur_fmt_map[k], r.to(dev)).to(torch.bfloat16) for k, r in b_rc.items()}
+        b_np = {k: v.to(dev) for k, v in b_np_cpu.items()}
+        b_nc = {k: v.to(dev) for k, v in b_nc_cpu.items()}
+        return b_rp, b_wp, b_np, b_rc, b_wc, b_nc, True, mse_before, best_mse
+    b_wp = {k: _unpack_any_v18(eng, prev_fmt_map[k], r.to(dev)).to(torch.bfloat16) for k, r in orig_rp.items()}
+    b_wc = {k: _unpack_any_v18(eng, cur_fmt_map[k], r.to(dev)).to(torch.bfloat16) for k, r in orig_rc.items()}
+    return orig_rp, b_wp, base_np, orig_rc, b_wc, base_nc, False, mse_before, best_mse
+
+

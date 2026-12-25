@@ -316,6 +316,120 @@ def main():
         assert abs(n_after - 1.0) < 1e-4
         print("[PASS 12] Experimental multi-GPU EnginePool, concurrent NVRTC threads (Q4_K/Q3_K/NVFP4/Q2_K) & cross-device grad clip OK!")
 
+    # 13. V18 BRECQ-S1 (1-Layer & 2-Layer Sliding Window + Bit-Exact FP16 Scale Fold, CPU-safe)
+    torch.manual_seed(2026)
+    class _MockQ8Eng:
+        def unpack_scaled_bf16_any(self, fmt, raw, want_components=False):
+            d = raw[..., 0:2].contiguous().view(torch.float16).squeeze(-1).float()
+            q = raw[..., 2:].contiguous().view(torch.int8).float()
+            w = (d.unsqueeze(-1) * q).reshape(raw.shape[0], -1).to(torch.bfloat16)
+            return (w, None, None) if want_components else (w,)
+
+    def _pack_mock_sb(W_f32: torch.Tensor) -> torch.Tensor:
+        R, D = W_f32.shape
+        n_sb = D // 256
+        blk = W_f32.view(R, n_sb, 256)
+        d = (blk.abs().amax(dim=-1) / 127.0).clamp_min(1e-6).to(torch.float16)
+        q = (blk / d.float().unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
+        return torch.cat([d.unsqueeze(-1).view(torch.uint8), q.view(torch.uint8)], dim=-1).contiguous()
+
+    W_t1 = torch.randn(256, 256) * 0.05
+    W_t2 = torch.randn(64, 256) * 0.05
+    # Intentionally mis-scaled initial quantized weights (simulating linear Stage-1 nonlinear drift!)
+    raw1_bad = _pack_mock_sb(W_t1 * 0.85)
+    raw2_bad = _pack_mock_sb(W_t2 * 1.15)
+    x_cal = torch.randn(24, 8, 256)
+    norm_t = torch.ones(256)
+    def _fwd_l1(xin, wd):
+        h = torch.nn.functional.rms_norm(xin.float(), (256,), wd["norm"].float(), 1e-6).to(torch.bfloat16)
+        return xin + torch.nn.functional.silu(torch.nn.functional.linear(h, wd["w1"]))
+    def _fwd_l2(xin, wd):
+        return torch.nn.functional.linear(xin.to(torch.bfloat16), wd["w2"])
+    with torch.no_grad():
+        y1_fp = _fwd_l1(x_cal, {"norm": norm_t, "w1": W_t1.to(torch.bfloat16)})
+        y2_fp = _fwd_l2(y1_fp, {"w2": W_t2.to(torch.bfloat16)})
+    # Reuse IQ2_XS layout slot (off_d=0, off_dm=None, QK=256) with _MockQ8Eng
+    m_eng = _MockQ8Eng()
+    r1_new, _, n1_new, acc1, m1_b, m1_a = v11.brecq_reconstruct_block_s1(
+        m_eng, _fwd_l1, {"w1": raw1_bad}, {"w1": "IQ2_XS"}, {"norm": norm_t}, ("norm",),
+        x_cal[:16], y1_fp[:16], x_cal[16:], y1_fp[16:],
+        device="cpu", steps=15, lr_scale=2e-2, lr_norm=5e-3, micro_bs=8,
+    )
+    assert acc1 and m1_a < m1_b * 0.5, f"Expected BRECQ-S1 1-layer MSE drop, got {m1_b:.6e} -> {m1_a:.6e}"
+    rp_u, _, _, rc_u, _, _, acc2, m2_b, m2_a = v11.brecq_reconstruct_2layer_s1(
+        m_eng, _fwd_l1, _fwd_l2,
+        {"w1": r1_new["w1"]}, {"w1": "IQ2_XS"}, {"norm": n1_new["norm"]}, ("norm",),
+        {"w2": raw2_bad}, {"w2": "IQ2_XS"}, {}, (),
+        x_cal[:16], y2_fp[:16], x_cal[16:], y2_fp[16:],
+        device="cpu", steps=15, lr_scale=2e-2, lr_norm=5e-3, micro_bs=8,
+    )
+    assert acc2 and m2_a < m2_b * 0.5, f"Expected BRECQ-S1 2-layer window MSE drop, got {m2_b:.6e} -> {m2_a:.6e}"
+    print(f"[PASS 13] V18/V19 BRECQ-S1 1-layer ({m1_b:.5f}->{m1_a:.5f}) & 2-layer window ({m2_b:.5f}->{m2_a:.5f}) bit-exact fold OK!")
+
+    # 14. V19 All-11-Format Stock GGML Sub-Block Scale STE Bit-Exact Roundtrip & Analytical Grad Parity
+    if torch.cuda.is_available():
+        import sm120_gguf_qwen4_formats as q4f
+        dev = torch.device("cuda")
+        eng_v19 = q4f.SM120Qwen4FormatEngine(device=dev)
+        torch.manual_seed(2026)
+        W_v19 = torch.randn(64, 512, device=dev, dtype=torch.float32) * 0.08
+        im_v19 = torch.ones(512, device=dev, dtype=torch.float32)
+        dW_v19 = torch.randn(64, 512, device=dev, dtype=torch.bfloat16)
+
+        all_11 = ("IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K")
+        for fmt in all_11:
+            raw_g, _ = eng_v19.quantize_imatrix_fast(fmt, W_v19, im_v19)
+            ls0, ms0 = v11.unpack_subblock_scales_v19(fmt, raw_g)
+            # 14a) Bit-exact pack/unpack identity
+            raw_rt = v11.pack_subblock_scales_v19(fmt, raw_g, ls0, ms0)
+            assert torch.equal(raw_g, raw_rt), f"{fmt}: pack(unpack(raw)) != raw!"
+
+            # 14b) STE forward vs bit-exact fold parity (both GPU and CPU-offloaded state!)
+            for p_dev in (dev, torch.device("cpu")):
+                ste = v11.SubblockSTEState(fmt, raw_g.cpu(), param_device=p_dev)
+                assert ste.enabled, f"{fmt}: SubblockSTEState not enabled"
+                with torch.no_grad():
+                    ste.ls_cont.data.add_(1.0).clamp_(ste.lo, ste.hi)
+                    if ste.ms_cont is not None:
+                        ste.ms_cont.data.add_(1.0).clamp_(ste.lo, ste.hi)
+                s_d = torch.nn.Parameter(torch.full((64, 2), 1.07, device=dev, dtype=torch.float32))
+                s_dm = torch.nn.Parameter(torch.full((64, 2), 0.94, device=dev, dtype=torch.float32)) if ste.has_m else None
+
+                if ste.has_m:
+                    _, wp, wn = eng_v19.unpack_scaled_bf16_any(fmt, raw_g, want_components=True)
+                    w_ste = ste.apply_chunk(wp, wn, s_d, s_dm, 0, 64, detached=False)
+                else:
+                    w0 = eng_v19.unpack_scaled_bf16_any(fmt, raw_g)[0]
+                    wp, wn = w0, None
+                    w_ste = ste.apply_chunk(wp, None, s_d, None, 0, 64, detached=False)
+
+                raw_folded = ste.fold_into_raw(raw_g, s_d, s_dm)
+                w_folded = eng_v19.unpack_scaled_bf16_any(fmt, raw_folded)[0]
+                rel_fold = ((w_ste.detach().float() - w_folded.float()).norm() / (w_folded.float().norm() + 1e-12)).item()
+                assert rel_fold < 1.5e-2, f"{fmt} ({p_dev}): STE materialize vs folded mismatch {rel_fold:.4e}"
+
+                # 14c) Exact analytical accumulate_grads_chunk vs PyTorch autograd parity!
+                (w_ste.float() * dW_v19.float()).sum().backward()
+                ref_gsd = s_d.grad.detach().clone()
+                ref_gsm = s_dm.grad.detach().clone() if s_dm is not None else None
+                ref_gls = ste.ls_cont.grad.detach().clone()
+                ref_gms = ste.ms_cont.grad.detach().clone() if ste.ms_cont is not None else None
+
+                ste.ls_cont.grad = None
+                if ste.ms_cont is not None:
+                    ste.ms_cont.grad = None
+                g_sd_a = torch.zeros((64, 2), device=dev, dtype=torch.float32)
+                g_sm_a = torch.zeros((64, 2), device=dev, dtype=torch.float32) if ste.has_m else None
+                ste.accumulate_grads_chunk(dW_v19, wp, wn, s_d, s_dm, 0, 64, g_sd_a, g_sm_a)
+                e_sd = ((g_sd_a - ref_gsd).norm() / (ref_gsd.norm() + 1e-12)).item()
+                e_ls = ((ste.ls_cont.grad - ref_gls).norm() / (ref_gls.norm() + 1e-12)).item()
+                assert e_sd < 2e-2 and e_ls < 2e-2, f"{fmt} ({p_dev}): grad mismatch e_sd={e_sd:.4e}, e_ls={e_ls:.4e}"
+                if ste.has_m:
+                    e_sm = ((g_sm_a - ref_gsm).norm() / (ref_gsm.norm() + 1e-12)).item()
+                    e_ms = ((ste.ms_cont.grad - ref_gms).norm() / (ref_gms.norm() + 1e-12)).item()
+                    assert e_sm < 2e-2 and e_ms < 2e-2, f"{fmt} ({p_dev}): m-grad mismatch e_sm={e_sm:.4e}, e_ms={e_ms:.4e}"
+        print(f"[PASS 14] V19 All-{len(all_11)}-Format STE Sub-Block Scale roundtrip, GPU/CPU offload & autograd grad parity OK!")
+
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 
 

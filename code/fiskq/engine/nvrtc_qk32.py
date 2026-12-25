@@ -626,7 +626,9 @@ class NVRTCQK32Engine:
             raise RuntimeError(f"cuLaunchKernel({fn_name}) failed: rc={rc}")
 
     @torch.no_grad()
-    def quantize_imatrix(self, fmt: str, W: torch.Tensor, h_diag: torch.Tensor, n_iter: int = 3) -> tuple[torch.Tensor, torch.Tensor]:
+    def quantize_imatrix(
+        self, fmt: str, W: torch.Tensor, h_diag: torch.Tensor, n_iter: int = 3, return_fp32: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         Wf = W.float().contiguous()
         hf = h_diag.float().contiguous()
         R, C = Wf.shape
@@ -656,7 +658,7 @@ class NVRTCQK32Engine:
             self._launch("quant_q8_0_imatrix", grid, threads, [pW, pH, pR, pQ, cR, cC], stream)
         else:
             raise ValueError(f"Unsupported format: {fmt}")
-        return raw, wq.to(torch.bfloat16)
+        return raw, (wq if return_fp32 else wq.to(torch.bfloat16))
 
     @torch.no_grad()
     def unpack_bf16(self, fmt: str, raw_u8: torch.Tensor, shape_pt: tuple[int, ...]) -> torch.Tensor:
@@ -706,8 +708,8 @@ class NVRTCQK32Engine:
             except RuntimeError:
                 pass
 
-        raw, wq_bf16 = self.quantize_imatrix(fmt, W_work, h_diag, n_iter=3)
-        Wq = wq_bf16.float().contiguous()
+        raw, Wq = self.quantize_imatrix(fmt, W_work, h_diag, n_iter=3, return_fp32=True)
+        Wq = Wq.contiguous()
         EH = torch.matmul(Wq - W_work, H_f)
         dW_blk = torch.empty((R, QK32), device=W.device, dtype=torch.float32)
 
