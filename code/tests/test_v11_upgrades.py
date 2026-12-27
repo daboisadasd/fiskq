@@ -376,8 +376,8 @@ def main():
         im_v19 = torch.ones(512, device=dev, dtype=torch.float32)
         dW_v19 = torch.randn(64, 512, device=dev, dtype=torch.bfloat16)
 
-        all_11 = ("IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K")
-        for fmt in all_11:
+        all_12 = ("IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K")
+        for fmt in all_12:
             raw_g, _ = eng_v19.quantize_imatrix_fast(fmt, W_v19, im_v19)
             ls0, ms0 = v11.unpack_subblock_scales_v19(fmt, raw_g)
             # 14a) Bit-exact pack/unpack identity
@@ -428,7 +428,25 @@ def main():
                     e_sm = ((g_sm_a - ref_gsm).norm() / (ref_gsm.norm() + 1e-12)).item()
                     e_ms = ((ste.ms_cont.grad - ref_gms).norm() / (ref_gms.norm() + 1e-12)).item()
                     assert e_sm < 2e-2 and e_ms < 2e-2, f"{fmt} ({p_dev}): m-grad mismatch e_sm={e_sm:.4e}, e_ms={e_ms:.4e}"
-        print(f"[PASS 14] V19 All-{len(all_11)}-Format STE Sub-Block Scale roundtrip, GPU/CPU offload & autograd grad parity OK!")
+        print(f"[PASS 14] V20.1 All-{len(all_12)}-Format STE Sub-Block Scale (incl. IQ1_M) roundtrip, GPU/CPU offload & autograd parity OK!")
+
+        # 15. V20.1 Model-Agnostic CLG-MCKP Allocator Core (measure_format_dkl_v20 + exact-byte slack-fill + update_clg_multipliers)
+        f_out_t = torch.rand(64, device=dev) + 0.1
+        h_diag_t = torch.rand(512, device=dev).pow(2) * 10.0 + 0.05
+        dkl_v20 = v11.measure_format_dkl_v20(eng_v19, W_v19, f_out_t, h_diag_t, ["IQ1_M", "IQ2_XXS", "IQ2_S", "IQ3_S", "Q4_K", "Q8_0"])
+        assert dkl_v20["IQ1_M"] > dkl_v20["IQ2_S"] > dkl_v20["IQ3_S"] > dkl_v20["Q4_K"] > dkl_v20["Q8_0"] >= 0.0, f"Non-monotonic V20 dKL: {dkl_v20}"
+
+        synth_t = {
+            f"t{i}": {"shape": [1024, 1024], "dkl": {"IQ2_XXS": 0.02 * (i + 1), "IQ2_S": 0.01 * (i + 1), "IQ3_S": 0.004 * (i + 1)}}
+            for i in range(6)
+        }
+        b_map = {"IQ2_XXS": 270_336, "IQ2_S": 335_872, "IQ3_S": 450_560}
+        alloc0, tot_b0, _ = v11.solve_mckp_dp_v20(synth_t, 100_000, 2_250_000, lambda sh, f: b_map[f])
+        assert tot_b0 <= 2_250_000 and tot_b0 >= 2_150_000, f"Exact-byte slack-fill failed: tot_b0={tot_b0}"
+        ig_live = {f"t{i}": (0.05 if i == 0 else 0.002) for i in range(6)}
+        m1, st1 = v11.update_clg_multipliers({}, alloc0, synth_t, ig_live)
+        assert m1["t0"] > m1["t5"] and st1["n_cal"] == 6, f"CLG multiplier update failed: {m1}, {st1}"
+        print(f"[PASS 15] V20.1 CLG-MCKP Allocator Core (H_diag dKL, exact-byte slack-fill {tot_b0:,} B, CLG multipliers) OK!")
 
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 

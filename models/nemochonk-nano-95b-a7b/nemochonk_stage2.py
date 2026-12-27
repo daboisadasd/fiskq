@@ -55,7 +55,7 @@ DEFAULT_CACHE_DIR = Path(os.environ.get("NEMOCHONK_CACHE_DIR", "/content/caches_
 
 # Exact FP16 superblock scale byte offsets inside GGML blocks (1-to-1 with ggml-common.h)
 SB_SCALE_LAYOUT = {
-    "IQ1_M":   None,       # packed 3-bit scales — keep frozen
+    "IQ1_M":   (-1, None), # packed FP16 d in top nibbles of scales[0:8] (folded via v11.fold_scales_into_raw_v18)
     "IQ2_XXS": (0, None),
     "IQ2_XS":  (0, None),
     "IQ2_S":   (0, None),
@@ -102,25 +102,8 @@ def pack_float_tensor(t: torch.Tensor, qtype: int) -> bytes:
 
 
 def fold_scales_into_raw(raw_u8: torch.Tensor, fmt: str, s_d: torch.Tensor) -> torch.Tensor:
-    """Multiply FP16 superblock d (and dmin for asymmetric K-quants) by learned scale multipliers."""
-    layout = SB_SCALE_LAYOUT.get(fmt)
-    if layout is None:
-        return raw_u8
-    off_d, off_dm = layout
-    out = raw_u8.clone().contiguous()
-    flat = out.view(-1, out.shape[-1])
-    s_flat = s_d.reshape(-1).float()
-
-    d_old = flat[:, off_d : off_d + 2].contiguous().view(torch.float16).squeeze(-1).float()
-    d_new = (d_old * s_flat).clamp(-65504.0, 65504.0).to(torch.float16)
-    flat[:, off_d : off_d + 2] = d_new.contiguous().view(torch.uint8).view(-1, 2)
-
-    if off_dm is not None:
-        dm_old = flat[:, off_dm : off_dm + 2].contiguous().view(torch.float16).squeeze(-1).float()
-        dm_new = (dm_old * s_flat).clamp(-65504.0, 65504.0).to(torch.float16)
-        flat[:, off_dm : off_dm + 2] = dm_new.contiguous().view(torch.uint8).view(-1, 2)
-
-    return out
+    """Multiply FP16 superblock d (and dmin for asymmetric K-quants) cleanly back into stock GGML bytes."""
+    return v11.fold_scales_into_raw_v18(raw_u8, fmt, s_d, None)
 
 
 def unpack_gguf_chunked(

@@ -121,6 +121,7 @@ SSM_FROZEN_SFX = (
 )
 
 SB_SCALE_LAYOUT = {
+    "IQ1_M":   (-1, None),
     "IQ2_XXS": (0, None),
     "IQ2_XS":  (0, None),
     "IQ2_S":   (0, None),
@@ -1742,24 +1743,7 @@ def run_stage1_tier(
 # ---------------------------------------------------------------------------
 
 def fold_scales_into_raw(raw_u8: torch.Tensor, fmt: str, s_d: torch.Tensor, s_dm: torch.Tensor | None = None) -> torch.Tensor:
-    layout = SB_SCALE_LAYOUT.get(fmt)
-    if layout is None:
-        return raw_u8
-    off_d, off_dm = layout
-    out = raw_u8.clone().contiguous()
-    flat = out.view(-1, out.shape[-1])
-    sf = s_d.reshape(-1).float()
-
-    d_old = flat[:, off_d : off_d + 2].contiguous().view(torch.float16).squeeze(-1).float()
-    d_new = (d_old * sf).clamp(-65504.0, 65504.0).to(torch.float16)
-    flat[:, off_d : off_d + 2] = d_new.contiguous().view(torch.uint8).view(-1, 2)
-
-    if off_dm is not None:
-        sm = (s_dm.reshape(-1).float() if s_dm is not None else sf)
-        dm_old = flat[:, off_dm : off_dm + 2].contiguous().view(torch.float16).squeeze(-1).float()
-        dm_new = (dm_old * sm).clamp(-65504.0, 65504.0).to(torch.float16)
-        flat[:, off_dm : off_dm + 2] = dm_new.contiguous().view(torch.uint8).view(-1, 2)
-    return out
+    return v11.fold_scales_into_raw_v18(raw_u8, fmt, s_d, s_dm)
 
 
 class _ApplyScale1Fn(torch.autograd.Function):

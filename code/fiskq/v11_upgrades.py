@@ -905,6 +905,312 @@ def measure_format_dkl_exact(
 
 
 # ===========================================================================
+# 5b. FiskQ V20 Model-Agnostic Allocator Core (H_diag + Pre-Smooth + CLG-MCKP)
+# ===========================================================================
+@torch.no_grad()
+def measure_format_dkl_v20(
+    eng,
+    w_t: torch.Tensor,
+    f_out: torch.Tensor,
+    h_diag: torch.Tensor,
+    fmts: list[str],
+    *,
+    row_chunk: int = 8192,
+) -> dict[str, float]:
+    """
+    FiskQ V20 exact activation-weighted Gauss-Newton KL sensitivity:
+        dKL(fmt) = 0.5 * sum_{r, c} f_out[r] * h_diag[c] * (W_q(fmt, h_diag)[r, c] - W[r, c])^2
+    Fixes two systemic V11 allocator biases simultaneously:
+      1. Quantizes every candidate format with real input activation variance `h_diag`
+         (instead of unweighted `ones_c`), so heavy-tailed projections like `ffn_down`
+         and `attn_output` are scored accurately rather than as isotropic Gaussian RTN.
+      2. Eliminates 32-element sub-block averaging drift AND cross-token micro-batch
+         gradient squaring variance by pairing exact per-token `f_out[r]` with `h_diag[c]`.
+    Expects `w_t` and `h_diag` to ALREADY reflect offline RMSNorm/SwiGLU smoothing so
+    the allocator sees the exact post-smoothing distribution Stage 1 will quantize.
+    """
+    cols = int(w_t.shape[-1])
+    lead = int(w_t.numel() // cols)
+    w2 = w_t.reshape(lead, cols)
+    fo = f_out.reshape(lead).float()
+    hd = h_diag.reshape(cols).float().clamp_min(1e-12)
+    dev = eng.device
+    hd_dev = hd.to(device=dev, dtype=torch.float32)
+
+    out: dict[str, float] = {f: 0.0 for f in fmts}
+    for r0 in range(0, lead, row_chunk):
+        r1 = min(r0 + row_chunk, lead)
+        wc = w2[r0:r1].to(device=dev, dtype=torch.float32)
+        fc = fo[r0:r1].to(device=dev, dtype=torch.float32)
+        for fmt in fmts:
+            if fmt == "Q8_0":
+                b = wc.view(-1, cols // 32, 32)
+                d = (b.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12) / 127.0).to(torch.float16).float()
+                wq = (torch.round(b / d.clamp_min(1e-12)).clamp(-127, 127) * d).view_as(wc)
+            elif fmt == "BF16":
+                wq = wc.to(torch.bfloat16).float()
+            else:
+                _, wq = eng.quantize_imatrix_fast(fmt, wc, hd_dev)
+                wq = wq.float()
+            row_err = ((wq - wc).square() * hd_dev.unsqueeze(0)).sum(dim=-1)
+            out[fmt] += 0.5 * float((fc * row_err).sum().item())
+    return out
+
+
+def solve_mckp_dp_v20(
+    tensors: dict[str, dict],
+    base_bytes: int,
+    target_bytes: int,
+    tensor_nbytes_fn: Callable[[tuple[int, ...], str], int],
+    *,
+    k_only: bool = False,
+    mults: dict[str, float] | None = None,
+    unit_bytes: int = 1024 * 1024,
+    fixed_alloc: dict[str, str] | None = None,
+) -> tuple[dict[str, str], int, float]:
+    """
+    Model-agnostic exact Multiple-Choice Knapsack DP solver (`total_bytes <= target_bytes`)
+    supporting per-tensor closed-loop sensitivity multipliers `mults`.
+    Returns `(alloc, total_bytes, pred_kl)`.
+    """
+    names = sorted(tensors.keys())
+    avail_b = max(1, int(target_bytes) - int(base_bytes))
+    eff_unit = min(int(unit_bytes), max(1024, avail_b // 2000))
+    budget_u = max(1, avail_b // eff_unit)
+    items: list[tuple[str, list[tuple[str, int, int, float]]]] = []
+    max_u = 0
+    for n in names:
+        t = tensors[n]
+        sh = tuple(t["shape"])
+        avail = list(t["dkl"].keys())
+        if k_only:
+            k_avail = [f for f in avail if not f.startswith("IQ")]
+            if k_avail:
+                avail = k_avail
+        m = float(mults.get(n, 1.0)) if mults is not None else 1.0
+        raw_opts = [
+            (f, int(tensor_nbytes_fn(sh, f)), int(round(tensor_nbytes_fn(sh, f) / float(eff_unit))), float(t["dkl"][f]) * m)
+            for f in avail
+        ]
+        # Prune strictly dominated options by EXACT byte size (never drop small formats due to DP unit rounding!)
+        raw_opts.sort(key=lambda z: (z[1], z[3]))
+        opts: list[tuple[str, int, int, float]] = []
+        best_c = float("inf")
+        for opt in raw_opts:
+            if not opts or opt[1] > opts[-1][1]:
+                if opt[3] < best_c + 1e-15:
+                    opts.append(opt)
+                    best_c = min(best_c, opt[3])
+            elif opt[3] < opts[-1][3]:
+                opts[-1] = opt
+                best_c = min(best_c, opt[3])
+        max_u += opts[-1][2]
+        items.append((n, opts))
+
+    B_cap = min(budget_u, max_u)
+    INF = 1e30
+    dp = [INF] * (B_cap + 1)
+    dp[0] = 0.0
+    choice: list[list[int]] = []
+    for _, opts in items:
+        ndp = [INF] * (B_cap + 1)
+        ch = [-1] * (B_cap + 1)
+        for oi, (_, _, u, cost) in enumerate(opts):
+            if u > B_cap:
+                continue
+            for b in range(B_cap - u + 1):
+                v = dp[b]
+                if v < INF and v + cost < ndp[b + u]:
+                    ndp[b + u] = v + cost
+                    ch[b + u] = oi
+        dp = ndp
+        choice.append(ch)
+
+    best_b = min(range(B_cap + 1), key=lambda b: dp[b])
+    if dp[best_b] >= INF:
+        raise ValueError(f"MCKP infeasible: minimum tensor bytes exceed target_bytes={target_bytes}")
+
+    alloc = dict(fixed_alloc) if fixed_alloc else {}
+    cur = best_b
+    tot_q = 0
+    pos_map: dict[str, int] = {}
+    opts_by_name: dict[str, list[tuple[str, int, int, float]]] = {}
+    for i in range(len(items) - 1, -1, -1):
+        n, opts = items[i]
+        oi = choice[i][cur]
+        f, nb, u, _ = opts[oi]
+        alloc[n] = f
+        tot_q += nb
+        cur -= u
+        pos_map[n] = oi
+        opts_by_name[n] = opts
+
+    # Exact-byte slack-fill + over-budget trim (eliminates 1 MB DP rounding slack!)
+    tot_b = int(base_bytes) + tot_q
+    cur_kl = float(dp[best_b])
+
+    # If 1 MB rounding caused a slight byte overrun, trim lowest-KL-cost/byte steps first
+    while tot_b > int(target_bytes):
+        best_dn = None
+        for n, opts in opts_by_name.items():
+            pi = pos_map[n]
+            if pi <= 0:
+                continue
+            _, b0, _, k0 = opts[pi]
+            for pj in range(pi - 1, -1, -1):
+                f1, b1, _, k1 = opts[pj]
+                db = b0 - b1
+                if db <= 0:
+                    continue
+                dk = k1 - k0
+                pen = dk / float(db)
+                if best_dn is None or pen < best_dn[0]:
+                    best_dn = (pen, n, pj, f1, db, dk)
+        if best_dn is None:
+            break
+        _, n, pj, f1, db, dk = best_dn
+        pos_map[n] = pj
+        alloc[n] = f1
+        tot_b -= db
+        cur_kl += dk
+
+    # Fill remaining exact byte slack with highest-ROI single-tensor upgrades that fit
+    while True:
+        slack = int(target_bytes) - tot_b
+        if slack <= 0:
+            break
+        best_up = None
+        for n, opts in opts_by_name.items():
+            pi = pos_map[n]
+            _, b0, _, k0 = opts[pi]
+            for pj in range(pi + 1, len(opts)):
+                f1, b1, _, k1 = opts[pj]
+                db = b1 - b0
+                if 0 < db <= slack:
+                    dk = k0 - k1
+                    if dk > 1e-15:
+                        roi = dk / float(db)
+                        if best_up is None or roi > best_up[0]:
+                            best_up = (roi, n, pj, f1, db, dk)
+        if best_up is None:
+            break
+        _, n, pj, f1, db, dk = best_up
+        pos_map[n] = pj
+        alloc[n] = f1
+        tot_b += db
+        cur_kl -= dk
+
+    # Bounded 1-up / 1-down exact-byte local swap refinement
+    for _ in range(100):
+        slack = int(target_bytes) - tot_b
+        ups = []
+        downs = []
+        for n, opts in opts_by_name.items():
+            pi = pos_map[n]
+            _, b0, _, k0 = opts[pi]
+            if pi + 1 < len(opts):
+                f1, b1, _, k1 = opts[pi + 1]
+                ups.append((k0 - k1, b1 - b0, n, pi + 1, f1))
+            if pi > 0:
+                f_1, b_1, _, k_1 = opts[pi - 1]
+                downs.append((k_1 - k0, b0 - b_1, n, pi - 1, f_1))
+        ups.sort(key=lambda x: -x[0] / max(1.0, float(x[1])))
+        downs.sort(key=lambda x: x[0] / max(1.0, float(x[1])))
+        best_sw = None
+        for dk_u, db_u, nu, pu, fu in ups[:40]:
+            for dk_d, db_d, nd, pd, fd in downs[:40]:
+                if nu == nd:
+                    continue
+                ndb = db_u - db_d
+                ndk = dk_u - dk_d
+                if ndb <= slack and ndk > 1e-12:
+                    if best_sw is None or ndk > best_sw[0]:
+                        best_sw = (ndk, ndb, nu, pu, fu, nd, pd, fd)
+        if best_sw is None:
+            break
+        ndk, ndb, nu, pu, fu, nd, pd, fd = best_sw
+        pos_map[nu] = pu; alloc[nu] = fu
+        pos_map[nd] = pd; alloc[nd] = fd
+        tot_b += ndb
+        cur_kl -= ndk
+
+    return alloc, tot_b, max(0.0, cur_kl)
+
+
+def update_clg_multipliers(
+    cur_mults: dict[str, float],
+    alloc: dict[str, str],
+    base_tensors: dict[str, dict],
+    live_grad_attr: dict[str, float],
+    *,
+    eta: float = 0.60,
+    gamma: float = 0.65,
+    min_mult: float = 0.25,
+    max_mult: float = 4.50,
+    min_pred: float = 2e-5,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """
+    Closed-Loop Live-Gradient (`CLG-MCKP`) sensitivity calibration (model-agnostic).
+    Given exact live quantized Integrated-Gradient attribution on train-only data:
+        c_t = 0.5 * <dKL(P_BF16 || Q_draft) / dW_t, W_q(alloc[t]) - W_fp>
+    compares `c_t` against the Stage-0 additive prediction `base_tensors[t]["dkl"][alloc[t]]`.
+    Since `sum_t c_t ~= KL(P_BF16 || Q_draft)` includes ALL off-diagonal channel correlations
+    and cross-layer error compounding, tensors whose live contribution exceeds their clean-BF16
+    diagonal prediction get boosted (`m > 1`), while tensors whose error cancels or is absorbed
+    by downstream norms/layers get damped (`m < 1`).
+    """
+    pos_ratios: list[float] = []
+    raw_ratios: dict[str, float] = {}
+    sum_ig = 0.0
+    sum_pred = 0.0
+    for n, entry in base_tensors.items():
+        if n not in live_grad_attr or n not in alloc:
+            continue
+        fmt = alloc[n]
+        pred = float(entry["dkl"].get(fmt, 0.0))
+        ig = float(live_grad_attr[n])
+        sum_ig += ig
+        sum_pred += pred
+        if pred < min_pred:
+            continue
+        r = ig / pred
+        raw_ratios[n] = r
+        if r > 0.0:
+            pos_ratios.append(r)
+
+    if not pos_ratios:
+        return dict(cur_mults), {"sum_ig": sum_ig, "sum_pred": sum_pred, "med_ratio": 1.0, "n_cal": 0}
+
+    pos_ratios.sort()
+    med_r = max(1e-6, pos_ratios[len(pos_ratios) // 2])
+    new_mults = dict(cur_mults)
+    for n, r in raw_ratios.items():
+        old_m = float(cur_mults.get(n, 1.0))
+        if r <= 0.0:
+            target_m = float(min_mult)
+        else:
+            target_m = max(float(min_mult), min(float(max_mult), (r / med_r) ** float(gamma)))
+        # Damped geometric update in log-multiplier space for smooth fixed-point convergence
+        new_mults[n] = float((old_m ** (1.0 - eta)) * (target_m ** eta))
+
+    # Normalize geometric mean of calibrated multipliers to 1.0 so uncalibrated tiny/lossless
+    # tensors stay on the exact same KL scale!
+    if raw_ratios:
+        log_mean = sum(math.log(max(new_mults[n], 1e-6)) for n in raw_ratios) / float(len(raw_ratios))
+        scale = math.exp(-log_mean)
+        for n in raw_ratios:
+            new_mults[n] = max(float(min_mult), min(float(max_mult), new_mults[n] * scale))
+
+    stats = {
+        "sum_ig": round(sum_ig, 5),
+        "sum_pred": round(sum_pred, 5),
+        "med_ratio": round(med_r, 4),
+        "n_cal": len(raw_ratios),
+    }
+    return new_mults, stats
+
+
+# ===========================================================================
 # 6. Pass-2 Cross-Layer Amplification Repair Helper (A1 -> A2)
 # ===========================================================================
 def propose_pass2_repairs(
@@ -1498,8 +1804,9 @@ def apply_vo_hadamard(
 #    100% stock llama.cpp GGUF, 0 extra bytes, 0 extra runtime ops!
 # ===========================================================================
 SB_SCALE_LAYOUT_V18: dict[str, tuple[int, int | None, int]] = {
-    # fmt: (off_d_bytes, off_dm_bytes_or_None, block_qk)
+    # fmt: (off_d_bytes, off_dm_bytes_or_None, block_qk); -1 = IQ1_M packed FP16 d in scales[0:8]
     "IQ1_S":   (0,   None, QK_K),
+    "IQ1_M":   (-1,  None, QK_K),
     "IQ2_XXS": (0,   None, QK_K),
     "IQ2_XS":  (0,   None, QK_K),
     "IQ2_S":   (0,   None, QK_K),
@@ -1516,9 +1823,10 @@ SB_SCALE_LAYOUT_V18: dict[str, tuple[int, int | None, int]] = {
     "Q5_0":    (0,   None, QK32),
 }
 
-# Bit-exact stock GGML sub-block integer scale specs across all 11 QK_K=256 formats.
+# Bit-exact stock GGML sub-block integer scale specs across all 12 QK_K=256 formats (incl. IQ1_M).
 # Each entry maps fmt -> dict(blk_bytes, n_sub, qk_sub, has_m, lo, hi, offset, slope, lr).
 SUBBLOCK_SCALE_SPECS_V19: dict[str, dict[str, Any]] = {
+    "IQ1_M":   {"blk_bytes": 56,  "n_sub": 16, "qk_sub": 16, "has_m": False, "lo": 0.0,    "hi": 7.0,   "offset": 1.0, "slope": 2.0, "lr": 0.03},
     "IQ2_XXS": {"blk_bytes": 66,  "n_sub": 8,  "qk_sub": 32, "has_m": False, "lo": 0.0,    "hi": 15.0,  "offset": 0.5, "slope": 1.0, "lr": 0.04},
     "IQ2_XS":  {"blk_bytes": 74,  "n_sub": 16, "qk_sub": 16, "has_m": False, "lo": 0.0,    "hi": 15.0,  "offset": 0.5, "slope": 1.0, "lr": 0.04},
     "IQ2_S":   {"blk_bytes": 82,  "n_sub": 16, "qk_sub": 16, "has_m": False, "lo": 0.0,    "hi": 15.0,  "offset": 0.5, "slope": 1.0, "lr": 0.04},
@@ -1544,6 +1852,14 @@ def unpack_subblock_scales_v19(fmt: str, raw_u8: torch.Tensor) -> tuple[torch.Te
     if spec is None or int(raw_u8.shape[-1]) != int(spec["blk_bytes"]):
         return None
     lead = raw_u8.shape[:-1]
+    if fmt == "IQ1_M":
+        # 4 x uint16 words at bytes [48:56]; low 12 bits hold 4 x 3-bit scales (top 4 bits hold FP16 d)
+        sc = raw_u8[..., 48:56].contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        ls_list = []
+        for w in range(4):
+            sw = sc[..., w]
+            ls_list.extend([(sw >> 0) & 7, (sw >> 3) & 7, (sw >> 6) & 7, (sw >> 9) & 7])
+        return torch.stack(ls_list, dim=-1).contiguous(), None
     if fmt == "IQ2_XXS":
         # 8 x 8B groups at bytes [2..65]; top 4 bits of byte (2 + ib*8 + 7) = byte (9 + ib*8)
         ls = (raw_u8[..., 9:66:8].to(torch.int32) >> 4) & 0xF
@@ -1614,6 +1930,12 @@ def pack_subblock_scales_v19(
     lo_b, hi_b = int(spec["lo"]), int(spec["hi"])
     li = ls.to(device=dev, dtype=torch.int32).clamp(lo_b, hi_b)
 
+    if fmt == "IQ1_M":
+        sc_top = out[..., 48:56].contiguous().view(torch.int16).to(torch.int32) & 0xF000
+        lv = li.view(*out.shape[:-1], 4, 4) & 7
+        sc_lo = lv[..., 0] | (lv[..., 1] << 3) | (lv[..., 2] << 6) | (lv[..., 3] << 9)
+        out[..., 48:56] = (sc_top | sc_lo).to(torch.int16).contiguous().view(torch.uint8).view(*out.shape[:-1], 8)
+        return out
     if fmt == "IQ2_XXS":
         prev = out[..., 9:66:8].to(torch.int32)
         out[..., 9:66:8] = ((prev & 0x0F) | ((li & 0xF) << 4)).to(torch.uint8)
@@ -1883,6 +2205,23 @@ def fold_scales_into_raw_v18(
     if spec is None:
         return raw_u8
     off_d, off_dm, _ = spec
+    if fmt == "IQ1_M":
+        out = raw_u8.clone().contiguous()
+        sc = out[..., 48:56].contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        scale_u16 = (
+            ((sc[..., 0] >> 12) & 0x000F)
+            | ((sc[..., 1] >> 8) & 0x00F0)
+            | ((sc[..., 2] >> 4) & 0x0F00)
+            | (sc[..., 3] & 0xF000)
+        )
+        d_old = scale_u16.to(torch.int16).contiguous().view(torch.float16).float()
+        sf = s_d.to(device=out.device, dtype=torch.float32).view_as(d_old)
+        d_u16 = (d_old * sf).clamp(-65504.0, 65504.0).to(torch.float16).contiguous().view(torch.uint16).to(torch.int32)
+        sc_lo = sc & 0x0FFF
+        for w in range(4):
+            sc_lo[..., w] = sc_lo[..., w] | (((d_u16 >> (4 * w)) & 0xF) << 12)
+        out[..., 48:56] = sc_lo.to(torch.int16).contiguous().view(torch.uint8).view(*out.shape[:-1], 8)
+        return out
     out = raw_u8.clone().contiguous()
     flat = out.view(-1, out.shape[-1])
     sf = s_d.to(device=out.device, dtype=torch.float32).reshape(-1)

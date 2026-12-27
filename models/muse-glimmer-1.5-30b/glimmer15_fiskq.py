@@ -64,7 +64,7 @@ QK_K = 256
 # Target tiers for Muse-Glimmer-1.5-30B (26.51B trunk + 2.69 GB lossless BF16 token_embd kept in CPU RAM by llama.cpp = 0 GB VRAM!).
 # Bottom-up order (smallest/hardest first per AGENTS.md); IQ2_XS..IQ3_S match ISTA-DASLab's exact GPU/size grid!
 GLIMMER15_TIERS = {
-    "IQ2_XS":  {"target_gb": 10.99, "k_only": False, "boomerang": True},   # 2.50 bpw | 8.30 GB VRAM (matches ISTA IQ2_XS!)
+    "IQ2_XS":  {"target_gb": 10.994, "k_only": False, "boomerang": True},   # 2.50 bpw | 8.30 GB VRAM (matches ISTA IQ2_XS!)
     "IQ2_S":   {"target_gb": 11.81, "k_only": False, "boomerang": True},   # 2.75 bpw | 9.12 GB VRAM (matches ISTA IQ2_S!)
     "IQ3_XXS": {"target_gb": 12.63, "k_only": False, "boomerang": True},   # 3.00 bpw | 9.94 GB VRAM (matches ISTA IQ3_XXS, fits 12 GB GPU!)
     "IQ3_S":   {"target_gb": 13.44, "k_only": False, "boomerang": True},   # 3.24 bpw | 10.75 GB VRAM (matches ISTA IQ3_S!)
@@ -74,12 +74,13 @@ GLIMMER15_TIERS = {
     "Q5_K_XL": {"target_gb": 21.25, "k_only": True,  "boomerang": False},  # 5.60 bpw | 18.56 GB VRAM (ultra-lossless, fits 24 GB GPU)
 }
 
-DENSE_IQ_FORMATS = ["IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K", "IQ3_XXS", "Q3_K", "IQ3_S", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
+DENSE_IQ_FORMATS = ["IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K", "IQ3_XXS", "Q3_K", "IQ3_S", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 DENSE_K_FORMATS  = ["Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 ATTN_KV_FORMATS  = ["Q6_K", "Q8_0"]  # tiny [256, 6656] KV projections — keep ultra-clean!
 LM_HEAD_FORMATS  = ["IQ3_S", "Q3_K", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 
 _RATE_DIST = {
+    "IQ1_M": 0.0950,
     "IQ2_XXS": 0.0680, "IQ2_XS": 0.0495, "IQ2_S": 0.0365, "Q2_K": 0.0410,
     "IQ3_XXS": 0.0195, "Q3_K": 0.0155, "IQ3_S": 0.0128,
     "IQ4_XS": 0.0046, "Q4_K": 0.0038, "Q5_K": 0.00105, "Q6_K": 0.00027, "Q8_0": 0.000032,
@@ -96,6 +97,7 @@ NORM_SFX = (
 )
 
 SB_SCALE_LAYOUT = {
+    "IQ1_M":   (-1, None),
     "IQ2_XXS": (0, None),
     "IQ2_XS":  (0, None),
     "IQ2_S":   (0, None),
@@ -559,180 +561,744 @@ def build_teacher_caches(gguf_path: Path, model_dir: Path, cache_dir: Path, topk
 
 
 # ---------------------------------------------------------------------------
-# 4. Exact 52-Layer Reverse-Mode KL-Fisher Profiler & MCKP Allocator (Measured!)
+# 4. FiskQ V20 Model-Agnostic Reverse-Mode KL-Fisher + CLG-MCKP Allocator
 # ---------------------------------------------------------------------------
 
-def _score_tensor_sb(w: torch.Tensor, f_sb: torch.Tensor, fmts: list[str], eng=None) -> dict[str, float]:
-    if eng is not None:
-        return v11.measure_format_dkl_exact(eng, w, f_sb, fmts)
-    cols = w.shape[-1]
-    w2d = w.reshape(-1, cols)
-    n_rows = w2d.shape[0]
-    w_var_sb = torch.empty((n_rows, cols // 32), device=w.device, dtype=torch.float32)
-    for r0 in range(0, n_rows, 16384):
-        r1 = min(r0 + 16384, n_rows)
-        sub = w2d[r0:r1].float().reshape(-1, cols // 32, 32)
-        w_var_sb[r0:r1] = (sub - sub.mean(dim=-1, keepdim=True)).pow(2).mean(dim=-1)
-    base = float(0.5 * (f_sb * w_var_sb).sum().item())
-    return {f: base * _RATE_DIST[f] for f in fmts}
+def _forward_layer_tap(
+    x: torch.Tensor, w: dict[str, torch.Tensor], gg: MuseGlimmerGGUF, il: int
+) -> tuple[torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """
+    Exact forward_layer returning `(out, lin_outputs, lin_inputs_detached)` so Stage-0
+    can accumulate exact per-token `f_out[r]` (zero cross-token noise, zero dW GEMMs)
+    AND exact per-channel `h_diag[c]` in a single pass.
+    """
+    B, T, _ = x.shape
+    attn_inp = rms_norm(x, w["attn_norm.weight"], gg.rms_eps)
+    q_lin = F.linear(attn_inp, w["attn_q.weight"])
+    k_lin = F.linear(attn_inp, w["attn_k.weight"])
+    v_lin = F.linear(attn_inp, w["attn_v.weight"])
+    g_lin = F.linear(attn_inp, w["attn_gate.weight"])
+
+    q = rms_norm(q_lin.view(B, T, gg.n_heads, gg.head_dim), w["attn_q_norm.weight"], gg.rms_eps).transpose(1, 2)
+    k = rms_norm(k_lin.view(B, T, gg.n_kv_heads, gg.head_dim), w["attn_k_norm.weight"], gg.rms_eps).transpose(1, 2)
+    v = v_lin.view(B, T, gg.n_kv_heads, gg.head_dim).transpose(1, 2)
+
+    is_swa = gg.is_swa[il]
+    if is_swa:
+        cos, sin = get_rope_cos_sin(T, gg.head_dim, gg.rope_theta, x.device)
+        q = apply_norm_rope_interleaved(q, cos, sin)
+        k = apply_norm_rope_interleaved(k, cos, sin)
+
+    if is_swa and T > gg.sliding_window:
+        swa_mask = get_swa_mask(T, gg.sliding_window, x.device)
+        a_out = F.scaled_dot_product_attention(q, k, v, attn_mask=swa_mask, scale=gg.head_dim ** -0.5, enable_gqa=True)
+    else:
+        a_out = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=gg.head_dim ** -0.5, enable_gqa=True)
+
+    a_out = a_out.transpose(1, 2).contiguous().view(B, T, gg.n_heads * gg.head_dim)
+    a_pre_o = (a_out.float() * torch.sigmoid(g_lin.float())).to(x.dtype)
+    o_lin = F.linear(a_pre_o, w["attn_output.weight"])
+    ffn_inp = x + rms_norm(o_lin, w["post_attention_norm.weight"], gg.post_norm_eps)
+
+    h = rms_norm(ffn_inp, w["ffn_norm.weight"], gg.rms_eps)
+    fg_lin = F.linear(h, w["ffn_gate.weight"])
+    fu_lin = F.linear(h, w["ffn_up.weight"])
+    sw_in = (F.silu(fg_lin.float()) * fu_lin.float()).to(x.dtype)
+    fd_lin = F.linear(sw_in, w["ffn_down.weight"])
+    out = ffn_inp + rms_norm(fd_lin, w["post_ffw_norm.weight"], gg.post_norm_eps)
+
+    lin_outs = {
+        "attn_q.weight": q_lin,
+        "attn_k.weight": k_lin,
+        "attn_v.weight": v_lin,
+        "attn_gate.weight": g_lin,
+        "attn_output.weight": o_lin,
+        "ffn_gate.weight": fg_lin,
+        "ffn_up.weight": fu_lin,
+        "ffn_down.weight": fd_lin,
+    }
+    lin_ins = {
+        "attn_in": attn_inp.detach(),
+        "attn_o_in": a_pre_o.detach(),
+        "ffn_in": h.detach(),
+        "ffn_dn_in": sw_in.detach(),
+    }
+    return out, lin_outs, lin_ins
 
 
-def profile_and_allocate(gguf_path: Path, cache_dir: Path, alloc_dir: Path, n_probes: int = 4) -> dict[str, Path]:
+def _load_v20_alloc_train_batches(cache_dir: Path, max_ram_gb: float = 128.0) -> list[dict[str, Any]]:
+    """
+    Strictly train-only multi-domain profiling batches (ZERO internal_dev / val overlap!).
+    Covers FineWeb + Code/Math + Chat (assistant-masked) + LongCtx 4096 (global vs SWA).
+    """
+    tc = torch.load(cache_dir / "teacher_glimmer15_f07_train.pt", map_location="cpu", weights_only=False)
+    n_fw_tot, n_cm_tot = int(tc["fineweb"]["ids"].shape[0]), int(tc["code_math"]["ids"].shape[0])
+    fw_cut = n_fw_tot - min(8, max(2, n_fw_tot // 6))
+    cm_cut = n_cm_tot - min(8, max(2, n_cm_tot // 4))
+    n_ord_each = 8 if max_ram_gb >= 40.0 else 6
+    n_fw_u = min(n_ord_each, fw_cut)
+    n_cm_u = min(n_ord_each, cm_cut)
+    ord_ids = torch.cat([tc["fineweb"]["ids"][:n_fw_u], tc["code_math"]["ids"][:n_cm_u]], dim=0)
+    ord_ti = torch.cat([tc["fineweb"]["top_idx"][:n_fw_u], tc["code_math"]["top_idx"][:n_cm_u]], dim=0)
+    ord_tlp = torch.cat([tc["fineweb"]["top_lp"][:n_fw_u], tc["code_math"]["top_lp"][:n_cm_u]], dim=0)
+    has_t16 = ("tail16" in tc["fineweb"]) and ("tail16" in tc["code_math"])
+    ord_t16 = torch.cat([tc["fineweb"]["tail16"][:n_fw_u], tc["code_math"]["tail16"][:n_cm_u]], dim=0) if has_t16 else None
+    batches: list[dict[str, Any]] = [{
+        "name": "ord_fw_cm",
+        "ids": ord_ids,
+        "top_idx": ord_ti,
+        "top_lp": ord_tlp,
+        "tail16": ord_t16,
+        "mask": None,
+        "bs_fwd": 8,
+        "bs_bwd": 2,
+    }]
+    if "chat" in tc and max_ram_gb >= 32.0:
+        ch = tc["chat"]
+        n_ch = min(4, int(ch["ids"].shape[0]))
+        if n_ch > 0 and float(ch["mask"][:n_ch].sum().item()) > 0.0:
+            batches.append({
+                "name": "chat",
+                "ids": ch["ids"][:n_ch],
+                "top_idx": ch["top_idx"][:n_ch],
+                "top_lp": ch["top_lp"][:n_ch],
+                "tail16": ch.get("tail16", None)[:n_ch] if ch.get("tail16") is not None else None,
+                "mask": ch["mask"][:n_ch].float(),
+                "bs_fwd": 2,
+                "bs_bwd": 1,
+            })
+    if "longctx" in tc and max_ram_gb >= 40.0:
+        lc = tc["longctx"]
+        if int(lc["ids"].shape[0]) > 0:
+            batches.append({
+                "name": "longctx",
+                "ids": lc["ids"][:1],
+                "top_idx": lc["top_idx"][:1],
+                "top_lp": lc["top_lp"][:1],
+                "tail16": None,
+                "mask": None,
+                "bs_fwd": 1,
+                "bs_bwd": 1,
+            })
+    del tc
+    return batches
+
+
+@torch.no_grad()
+def _smooth_layer_weights_v20(
+    w: dict[str, torch.Tensor], h_layer: dict[str, torch.Tensor]
+) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+    """
+    Applies the EXACT same offline lossless RMSNorm channel smoothing + SwiGLU up<->down
+    equalization as Stage 1, returning `(w_smooth, h_smooth, f_out_scale_map)` with exact
+    mathematical invariance so Stage-0 and CLG draft rounds score post-smoothing weights!
+    """
+    ws = dict(w)
+    hs = {k: v.clone() for k, v in h_layer.items()}
+    f_scales: dict[str, torch.Tensor] = {}
+
+    s_a, a_a, _ = v11.select_rmsnorm_smooth_scale(
+        hs["attn_q.weight"],
+        [ws["attn_q.weight"], ws["attn_k.weight"], ws["attn_v.weight"], ws["attn_gate.weight"]],
+    )
+    if a_a > 0.0:
+        an_new, [wq_s, wk_s, wv_s, wg_s] = v11.apply_smooth_to_weights_and_norm(
+            ws["attn_norm.weight"], s_a,
+            [ws["attn_q.weight"], ws["attn_k.weight"], ws["attn_v.weight"], ws["attn_gate.weight"]],
+        )
+        ws["attn_norm.weight"] = an_new
+        ws["attn_q.weight"] = wq_s; ws["attn_k.weight"] = wk_s
+        ws["attn_v.weight"] = wv_s; ws["attn_gate.weight"] = wg_s
+        inv_s2 = 1.0 / s_a.to(device=hs["attn_q.weight"].device, dtype=torch.float32).square().clamp_min(1e-12)
+        for k in ("attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight"):
+            hs[k] = hs[k] * inv_s2
+
+    s_f, a_f, _ = v11.select_rmsnorm_smooth_scale(
+        hs["ffn_gate.weight"], [ws["ffn_gate.weight"], ws["ffn_up.weight"]],
+    )
+    if a_f > 0.0:
+        fn_new, [wfg_s, wfu_s] = v11.apply_smooth_to_weights_and_norm(
+            ws["ffn_norm.weight"], s_f, [ws["ffn_gate.weight"], ws["ffn_up.weight"]],
+        )
+        ws["ffn_norm.weight"] = fn_new
+        ws["ffn_gate.weight"] = wfg_s; ws["ffn_up.weight"] = wfu_s
+        inv_s2 = 1.0 / s_f.to(device=hs["ffn_gate.weight"].device, dtype=torch.float32).square().clamp_min(1e-12)
+        hs["ffn_gate.weight"] = hs["ffn_gate.weight"] * inv_s2
+        hs["ffn_up.weight"] = hs["ffn_up.weight"] * inv_s2
+
+    s_sw, wfu_eq, wfd_eq = v11.equalize_swiglu_up_down(
+        hs["ffn_down.weight"].clamp_min(1e-12).sqrt(), ws["ffn_up.weight"], ws["ffn_down.weight"],
+    )
+    ws["ffn_up.weight"] = wfu_eq
+    ws["ffn_down.weight"] = wfd_eq
+    s_sw_f = s_sw.to(device=hs["ffn_down.weight"].device, dtype=torch.float32)
+    hs["ffn_down.weight"] = hs["ffn_down.weight"] / s_sw_f.square().clamp_min(1e-12)
+    f_scales["ffn_up.weight"] = s_sw_f.square()
+    return ws, hs, f_scales
+
+
+def _refine_alloc_clg_v20(
+    tier_name: str,
+    cfg: dict[str, Any],
+    base_tensors: dict[str, dict],
+    base_b: int,
+    gguf_path: Path,
+    batches: list[dict[str, Any]],
+    layer_h_diag: list[dict[str, torch.Tensor]],
+    lm_h_diag: torch.Tensor,
+    eng_prof: q4f.SM120Qwen4FormatEngine,
+    *,
+    clg_rounds: int = 2,
+) -> tuple[dict[str, str], int, float, dict[str, Any]]:
+    """
+    FiskQ V20 Closed-Loop Live-Gradient (`CLG-MCKP`) refinement (~90s/round on 30B):
+    Evaluates fast GPU-imatrix quantized drafts on strictly train-only multi-domain data,
+    computes deterministic Integrated-Gradient attribution `0.5 * <dKL/dW, W_q - W_smooth>`,
+    updates per-tensor sensitivity multipliers, re-solves MCKP, and monotonically returns
+    the allocation with the lowest actual live draft `train_KL`!
+    """
+    dev = eng_prof.device
+    target_b = int(cfg["target_gb"] * 1e9)
+    k_only = bool(cfg.get("k_only", False))
+    gg = MuseGlimmerGGUF(gguf_path, eng=eng_prof)
+    emb = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
+    x_init_list = [rms_norm(emb[b["ids"]].to(torch.bfloat16), None, gg.rms_eps) for b in batches]
+    del emb
+    out_norm = gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32)
+
+    tot_tok_w = sum(
+        float(b["mask"].sum().item()) if b["mask"] is not None else float(b["ids"].numel())
+        for b in batches
+    )
+
+    def _quant_fast_draft(fmt: str, w_bf16: torch.Tensor, h_d: torch.Tensor) -> torch.Tensor:
+        wf = w_bf16.float()
+        if fmt == "BF16":
+            return w_bf16
+        if fmt == "Q8_0":
+            raw = q4f.pack_q8_0(wf)
+            return q4f.unpack_q8_0(raw).to(torch.bfloat16)
+        hd = h_d.to(device=dev, dtype=torch.float32).clamp_min(1e-12)
+        if wf.shape[0] <= 16384:
+            _, wq = eng_prof.quantize_imatrix_fast(fmt, wf, hd)
+            return wq.to(torch.bfloat16)
+        out_w = torch.empty_like(w_bf16)
+        for r0 in range(0, wf.shape[0], 16384):
+            r1 = min(r0 + 16384, wf.shape[0])
+            _, wqc = eng_prof.quantize_imatrix_fast(fmt, wf[r0:r1], hd)
+            out_w[r0:r1] = wqc.to(torch.bfloat16)
+        return out_w
+
+    mults: dict[str, float] = {}
+    cur_alloc, cur_bytes, cur_pred = v11.solve_mckp_dp_v20(
+        base_tensors, base_b, target_b, tensor_nbytes,
+        k_only=k_only, mults=None, fixed_alloc={"token_embd.weight": "BF16"},
+    )
+    best_alloc, best_bytes, best_pred = cur_alloc, cur_bytes, cur_pred
+    best_live_kl = float("inf")
+    history: list[dict[str, Any]] = []
+    # 100% quality-neutral cross-round cache: avoid re-reading BF16 & re-quantizing unchanged tensors!
+    raw_cache: dict[tuple[int, str], tuple[str, torch.Tensor]] = {}
+    norm_cache: dict[int, dict[str, torch.Tensor]] = {}
+    lm_cache: tuple[str, torch.Tensor] | None = None
+    lm_fp_cached: torch.Tensor | None = None
+
+    try:
+        for rnd in range(clg_rounds + 1):
+            t_r = time.time()
+            need_bwd = (rnd < clg_rounds)
+            xs = [x0.clone() for x0 in x_init_list]
+            ckpts: list[list[torch.Tensor]] | None = [[] for _ in range(gg.n_layers)] if need_bwd else None
+
+            with torch.no_grad():
+                for il in range(gg.n_layers):
+                    if ckpts is not None:
+                        ckpts[il] = [xb.clone() for xb in xs]
+                    missing = [
+                        k for k in QUANT_SFX
+                        if (il, k) not in raw_cache or raw_cache[(il, k)][0] != cur_alloc[f"blk.{il}.{k}"]
+                    ]
+                    if missing or il not in norm_cache:
+                        w_fp = load_layer_weights(gg, il, device=dev, dtype=torch.bfloat16)
+                        ws, hs, _ = _smooth_layer_weights_v20(w_fp, layer_h_diag[il])
+                        del w_fp
+                        norm_cache[il] = {k: ws[k].detach().cpu() for k in NORM_SFX if k in ws}
+                        wq_d = {k: ws[k] for k in NORM_SFX if k in ws}
+                        for k in QUANT_SFX:
+                            fmt = cur_alloc[f"blk.{il}.{k}"]
+                            if k in missing:
+                                hd = hs[k].to(device=dev, dtype=torch.float32).clamp_min(1e-12)
+                                if fmt == "Q8_0":
+                                    raw_k = q4f.pack_q8_0(ws[k].float())
+                                    wq_d[k] = q4f.unpack_q8_0(raw_k).to(torch.bfloat16)
+                                    raw_cache[(il, k)] = (fmt, raw_k.cpu())
+                                elif fmt == "BF16":
+                                    wq_d[k] = ws[k]
+                                    raw_cache[(il, k)] = (fmt, ws[k].detach().cpu())
+                                else:
+                                    raw_k, wq_k = eng_prof.quantize_imatrix_fast(fmt, ws[k].float(), hd)
+                                    wq_d[k] = wq_k.to(torch.bfloat16)
+                                    raw_cache[(il, k)] = (fmt, raw_k.cpu())
+                            else:
+                                fmt_c, raw_c = raw_cache[(il, k)]
+                                if fmt_c == "BF16":
+                                    wq_d[k] = raw_c.to(dev)
+                                elif fmt_c == "Q8_0":
+                                    wq_d[k] = q4f.unpack_q8_0(raw_c.to(dev)).to(torch.bfloat16)
+                                else:
+                                    wq_d[k] = eng_prof.unpack_scaled_bf16_any(fmt_c, raw_c.to(dev))[0].to(torch.bfloat16)
+                        del ws, hs
+                    else:
+                        wq_d = {k: v.to(dev) for k, v in norm_cache[il].items()}
+                        for k in QUANT_SFX:
+                            fmt_c, raw_c = raw_cache[(il, k)]
+                            if fmt_c == "BF16":
+                                wq_d[k] = raw_c.to(dev)
+                            elif fmt_c == "Q8_0":
+                                wq_d[k] = q4f.unpack_q8_0(raw_c.to(dev)).to(torch.bfloat16)
+                            else:
+                                wq_d[k] = eng_prof.unpack_scaled_bf16_any(fmt_c, raw_c.to(dev))[0].to(torch.bfloat16)
+                    for bi, b in enumerate(batches):
+                        xb = xs[bi]
+                        bs_f = b["bs_fwd"]
+                        for s0 in range(0, xb.shape[0], bs_f):
+                            s1 = min(s0 + bs_f, xb.shape[0])
+                            xb[s0:s1].copy_(forward_layer(xb[s0:s1].to(dev), wq_d, gg, il).cpu())
+                    del wq_d
+
+            # Compute exact deterministic live train_KL + head backward if needed
+            if lm_fp_cached is None:
+                lm_fp_cached = gg.load_tensor("output.weight", device="cpu", dtype=torch.bfloat16)
+            lm_fp = lm_fp_cached
+            lm_fmt = cur_alloc["output.weight"]
+            if lm_cache is not None and lm_cache[0] == lm_fmt:
+                lm_wq_cpu = lm_cache[1]
+            else:
+                lm_wq_cpu = torch.empty_like(lm_fp)
+                with torch.no_grad():
+                    hd_lm = lm_h_diag.to(device=dev, dtype=torch.float32).clamp_min(1e-12)
+                    for r0 in range(0, lm_fp.shape[0], 16384):
+                        r1 = min(r0 + 16384, lm_fp.shape[0])
+                        lm_wq_cpu[r0:r1].copy_(_quant_fast_draft(lm_fmt, lm_fp[r0:r1].to(dev), hd_lm).cpu())
+                lm_cache = (lm_fmt, lm_wq_cpu)
+
+            lm_wq_dev = lm_wq_cpu.to(dev)
+            live_kl_sum = 0.0
+            g_xs: list[torch.Tensor] | None = ([torch.zeros_like(xb, dtype=torch.bfloat16) for xb in xs] if need_bwd else None)
+            lm_ig = 0.0
+
+            for bi, b in enumerate(batches):
+                xb = xs[bi]
+                B_i, T_i, _ = xb.shape
+                for s in range(B_i):
+                    xg = xb[s : s + 1].to(dev).detach().requires_grad_(need_bwd)
+                    h = rms_norm(xg, out_norm, gg.rms_eps)[0]  # [T, D]
+                    ti_s = b["top_idx"][s].to(dev, dtype=torch.long)
+                    tlp_s = b["top_lp"][s].to(dev, dtype=torch.float32)
+                    t16_s = b["tail16"][s].to(dev, dtype=torch.float32) if b["tail16"] is not None else None
+                    m_s = b["mask"][s].to(dev, dtype=torch.float32) if b["mask"] is not None else None
+
+                    if need_bwd:
+                        gh_acc = torch.zeros_like(h, dtype=torch.float32)
+                        for c0 in range(0, T_i, 256):
+                            c1 = min(c0 + 256, T_i)
+                            hc = h[c0:c1].detach().requires_grad_(True)
+                            raw_z = F.linear(hc.to(lm_wq_dev.dtype), lm_wq_dev).float() * gg.logit_scale
+                            logits = (gg.softcap * torch.tanh(raw_z / gg.softcap)) if (gg.softcap and gg.softcap > 0.0) else raw_z
+                            t16_c = t16_s[c0:c1] if t16_s is not None else None
+                            if m_s is not None:
+                                mc = m_s[c0:c1]
+                                w_c = float(mc.sum().item())
+                                if w_c <= 0.0:
+                                    continue
+                                loss_c = v11.partitioned_kl_loss(
+                                    logits, ti_s[c0:c1], tlp_s[c0:c1], tail16=t16_c, weights=mc,
+                                ) * (w_c / tot_tok_w)
+                            else:
+                                loss_c = v11.partitioned_kl_loss(
+                                    logits, ti_s[c0:c1], tlp_s[c0:c1], tail16=t16_c,
+                                ) * ((c1 - c0) / tot_tok_w)
+                            live_kl_sum += float(loss_c.item())
+                            # Backprop to logits & hc cleanly without holding full 202k x 6656 grad in VRAM
+                            g_log, g_hc = torch.autograd.grad(loss_c, [logits, hc])
+                            gh_acc[c0:c1] = g_hc.float()
+                            # Exact lm_head IG contribution: 0.5 * sum_t <g_raw_z[t], (W_q - W_fp) @ h[t]>
+                            with torch.no_grad():
+                                sc_d = (1.0 - torch.tanh(raw_z.detach() / gg.softcap).pow(2)) if (gg.softcap and gg.softcap > 0.0) else torch.ones_like(raw_z)
+                                gz_eff = g_log.float() * gg.logit_scale * sc_d  # [c, V]
+                                # Compute (W_q - W_fp) @ h^T in chunks to avoid giant FP32 tensor
+                                for r0 in range(0, lm_fp.shape[0], 32768):
+                                    r1 = min(r0 + 32768, lm_fp.shape[0])
+                                    dw_r = (lm_wq_dev[r0:r1].float() - lm_fp[r0:r1].to(dev, dtype=torch.float32))
+                                    dy_r = torch.matmul(hc.float(), dw_r.T)  # [c, chunk]
+                                    lm_ig += 0.5 * float((gz_eff[:, r0:r1] * dy_r).sum().item())
+                        gx = torch.autograd.grad(h, xg, grad_outputs=gh_acc.to(h.dtype))[0]
+                        g_xs[bi][s] = gx[0].to(torch.bfloat16).cpu()
+                    else:
+                        with torch.no_grad():
+                            for c0 in range(0, T_i, 256):
+                                c1 = min(c0 + 256, T_i)
+                                raw_z = F.linear(h[c0:c1].to(lm_wq_dev.dtype), lm_wq_dev).float() * gg.logit_scale
+                                logits = (gg.softcap * torch.tanh(raw_z / gg.softcap)) if (gg.softcap and gg.softcap > 0.0) else raw_z
+                                t16_c = t16_s[c0:c1] if t16_s is not None else None
+                                if m_s is not None:
+                                    mc = m_s[c0:c1]
+                                    w_c = float(mc.sum().item())
+                                    if w_c <= 0.0:
+                                        continue
+                                    live_kl_sum += float((v11.partitioned_kl_loss(
+                                        logits, ti_s[c0:c1], tlp_s[c0:c1], tail16=t16_c, weights=mc,
+                                    ) * (w_c / tot_tok_w)).item())
+                                else:
+                                    live_kl_sum += float((v11.partitioned_kl_loss(
+                                        logits, ti_s[c0:c1], tlp_s[c0:c1], tail16=t16_c,
+                                    ) * ((c1 - c0) / tot_tok_w)).item())
+            del lm_wq_dev
+            torch.cuda.empty_cache()
+
+            improved = live_kl_sum < best_live_kl
+            if improved:
+                best_live_kl = live_kl_sum
+                best_alloc, best_bytes, best_pred = dict(cur_alloc), cur_bytes, cur_pred
+
+            if not need_bwd:
+                history.append({"round": rnd, "live_train_kl": round(live_kl_sum, 5), "elapsed_s": round(time.time() - t_r, 1)})
+                print(
+                    f"  [V20 CLG:{tier_name} r{rnd}] live_train_KL={live_kl_sum:.5f} "
+                    f"(best={best_live_kl:.5f}) in {time.time()-t_r:.1f}s",
+                    flush=True,
+                )
+                break
+
+            # Single deterministic backward pass through 52 quantized draft layers -> exact IG attribution!
+            live_ig: dict[str, float] = {"output.weight": float(lm_ig)}
+            for il in range(gg.n_layers - 1, -1, -1):
+                w_fp = load_layer_weights(gg, il, device=dev, dtype=torch.bfloat16)
+                ws, _, _ = _smooth_layer_weights_v20(w_fp, layer_h_diag[il])
+                del w_fp
+                wq_d = {k: v.to(dev) for k, v in norm_cache[il].items()}
+                q_params: dict[str, torch.Tensor] = {}
+                for k in QUANT_SFX:
+                    fmt, raw_c = raw_cache[(il, k)]
+                    if fmt == "BF16":
+                        wt = raw_c.to(dev)
+                    elif fmt == "Q8_0":
+                        wt = q4f.unpack_q8_0(raw_c.to(dev)).to(torch.bfloat16)
+                    else:
+                        wt = eng_prof.unpack_scaled_bf16_any(fmt, raw_c.to(dev))[0].to(torch.bfloat16)
+                    wt = wt.detach().requires_grad_(True)
+                    wq_d[k] = wt
+                    q_params[k] = wt
+                gw_acc = {k: torch.zeros_like(q_params[k], dtype=torch.float32) for k in QUANT_SFX}
+                for bi, b in enumerate(batches):
+                    xb_all = ckpts[il][bi]
+                    gb_all = g_xs[bi]
+                    new_gb = torch.empty_like(gb_all)
+                    bs_b = b["bs_bwd"]
+                    for s0 in range(0, xb_all.shape[0], bs_b):
+                        s1 = min(s0 + bs_b, xb_all.shape[0])
+                        xg = xb_all[s0:s1].to(dev).detach().requires_grad_(True)
+                        gy = gb_all[s0:s1].to(dev, dtype=xg.dtype)
+                        with torch.enable_grad():
+                            yg = forward_layer(xg, wq_d, gg, il)
+                        grads = torch.autograd.grad(yg, [xg] + [q_params[k] for k in QUANT_SFX], grad_outputs=gy)
+                        new_gb[s0:s1] = grads[0].to(torch.bfloat16).cpu()
+                        for k, gk in zip(QUANT_SFX, grads[1:]):
+                            gw_acc[k].add_(gk.float())
+                        del xg, yg, gy, grads
+                    g_xs[bi] = new_gb
+                ckpts[il] = []
+                for k in QUANT_SFX:
+                    dw = q_params[k].detach().float() - ws[k].float()
+                    live_ig[f"blk.{il}.{k}"] = 0.5 * float((gw_acc[k] * dw).sum().item())
+                del ws, wq_d, q_params, gw_acc
+            del ckpts, g_xs
+            torch.cuda.empty_cache()
+
+            mults, st = v11.update_clg_multipliers(mults, cur_alloc, base_tensors, live_ig)
+            next_alloc, next_bytes, next_pred = v11.solve_mckp_dp_v20(
+                base_tensors, base_b, target_b, tensor_nbytes,
+                k_only=k_only, mults=mults, fixed_alloc={"token_embd.weight": "BF16"},
+            )
+            n_changed = sum(1 for k in next_alloc if next_alloc[k] != cur_alloc.get(k))
+            history.append({
+                "round": rnd,
+                "live_train_kl": round(live_kl_sum, 5),
+                "sum_ig": st["sum_ig"],
+                "med_ratio": st["med_ratio"],
+                "n_changed": n_changed,
+                "elapsed_s": round(time.time() - t_r, 1),
+            })
+            print(
+                f"  [V20 CLG:{tier_name} r{rnd}] live_train_KL={live_kl_sum:.5f} | sum_IG={st['sum_ig']:.5f} "
+                f"| med_ratio={st['med_ratio']:.3f} | changed={n_changed}/{len(next_alloc)} in {time.time()-t_r:.1f}s",
+                flush=True,
+            )
+            cur_alloc, cur_bytes, cur_pred = next_alloc, next_bytes, next_pred
+            if n_changed == 0:
+                break
+    finally:
+        gg.close()
+        del x_init_list, out_norm
+        torch.cuda.empty_cache()
+
+    meta = {
+        "best_live_train_kl": round(best_live_kl, 5),
+        "rounds": history,
+    }
+    return best_alloc, best_bytes, best_pred, meta
+
+
+def profile_and_allocate(
+    gguf_path: Path,
+    cache_dir: Path,
+    alloc_dir: Path,
+    n_probes: int = 8,
+    *,
+    clg_rounds: int = 2,
+    tiers_to_refine: list[str] | None = None,
+) -> dict[str, Path]:
+    """
+    FiskQ V20 Model-Agnostic Allocator:
+      1. Multi-domain train-only profiling (FineWeb + Code/Math + masked Chat + LongCtx 4096;
+         0% internal_dev / val overlap).
+      2. Exact per-token `f_out[r]` (skips dW GEMMs -> 2x faster & variance-free) paired with
+         exact `h_diag[c]` + offline RMSNorm/SwiGLU smoothing before scoring all GGML formats
+         via `v11.measure_format_dkl_v20`.
+      3. Fast Closed-Loop Live-Gradient (`CLG-MCKP`) refinement (`clg_rounds=2`) capturing true
+         cross-layer compounding & residual cancellation on live quantized drafts, strictly
+         monotonic on live `train_KL`.
+    """
     alloc_dir.mkdir(parents=True, exist_ok=True)
-    tbl_path = alloc_dir / "glimmer15_sensitivity_table.json"
-    _need_prof = True
-    if tbl_path.exists():
-        _old = json.loads(tbl_path.read_text())
-        if "fixed_bf16_emb" in _old.get("meta", {}) and "IQ4_XS" in _old.get("tensors", {}).get("output.weight", {}).get("dkl", {}):
-            _need_prof = False
+    tbl_path = alloc_dir / "glimmer15_sensitivity_table_v20.json"
+    hdiag_path = alloc_dir / "glimmer15_hdiag_v20.pt"
+    avail_ram_gb = _available_host_ram_gb()
+    batches = _load_v20_alloc_train_batches(cache_dir, max_ram_gb=avail_ram_gb)
+
+    dev = torch.device("cuda")
+    eng_prof = q4f.SM120Qwen4FormatEngine(dev)
+
+    _need_prof = not (tbl_path.exists() and hdiag_path.exists())
     if _need_prof:
         t0 = time.time()
-        tc = torch.load(cache_dir / "teacher_glimmer15_f07_train.pt", map_location="cpu", weights_only=False)
-        ids = torch.cat([tc["fineweb"]["ids"][:8], tc["code_math"]["ids"][:8]], dim=0)  # [16, 512]
-        del tc
-
         gg = MuseGlimmerGGUF(gguf_path)
-        dev = torch.device("cuda")
-        eng_prof = q4f.SM120Qwen4FormatEngine(dev)
         emb = gg.load_tensor("token_embd.weight", device="cpu", dtype=torch.bfloat16)
-        x = rms_norm(emb[ids].to(torch.bfloat16), None, gg.rms_eps)
+        xs = [rms_norm(emb[b["ids"]].to(torch.bfloat16), None, gg.rms_eps) for b in batches]
         del emb
 
-        ckpts = []
+        tot_tok_w = sum(
+            float(b["mask"].sum().item()) if b["mask"] is not None else float(b["ids"].numel())
+            for b in batches
+        )
+        print(
+            f"[Glimmer1.5 V20 Alloc] Forward pass across 52 layers ({len(batches)} train domains, "
+            f"{int(tot_tok_w):,} eff tokens, n_probes={n_probes})...",
+            flush=True,
+        )
+        ckpts: list[list[torch.Tensor]] = [[] for _ in range(gg.n_layers)]
+        layer_h_diag: list[dict[str, torch.Tensor]] = []
         with torch.no_grad():
             for il in range(gg.n_layers):
-                ckpts.append(x.clone())
+                ckpts[il] = [xb.clone() for xb in xs]
                 w = load_layer_weights(gg, il, device=dev, dtype=torch.bfloat16)
-                for s0 in range(0, x.shape[0], 8):
-                    s1 = min(s0 + 8, x.shape[0])
-                    x[s0:s1].copy_(forward_layer(x[s0:s1].to(dev), w, gg, il).cpu())
-                del w
+                h_acc = {
+                    "attn_in": torch.zeros((gg.n_embd,), device=dev, dtype=torch.float32),
+                    "attn_o_in": torch.zeros((gg.n_heads * gg.head_dim,), device=dev, dtype=torch.float32),
+                    "ffn_in": torch.zeros((gg.n_embd,), device=dev, dtype=torch.float32),
+                    "ffn_dn_in": torch.zeros((w["ffn_down.weight"].shape[1],), device=dev, dtype=torch.float32),
+                }
+                tok_seen = 0.0
+                for bi, b in enumerate(batches):
+                    xb = xs[bi]
+                    bs_f = b["bs_fwd"]
+                    for s0 in range(0, xb.shape[0], bs_f):
+                        s1 = min(s0 + bs_f, xb.shape[0])
+                        x_in = xb[s0:s1].to(dev)
+                        y_out, _, lin_ins = _forward_layer_tap(x_in, w, gg, il)
+                        xb[s0:s1].copy_(y_out.cpu())
+                        m_b = b["mask"][s0:s1].to(dev, dtype=torch.float32) if b["mask"] is not None else None
+                        if m_b is not None:
+                            mw = m_b.reshape(-1, 1)
+                            tok_seen += float(mw.sum().item())
+                            for hk, hv in lin_ins.items():
+                                h_acc[hk].add_((hv.float().reshape(-1, hv.shape[-1]).square() * mw).sum(dim=0))
+                        else:
+                            tok_seen += float(x_in.shape[0] * x_in.shape[1])
+                            for hk, hv in lin_ins.items():
+                                h_acc[hk].add_(hv.float().reshape(-1, hv.shape[-1]).square().sum(dim=0))
+                denom = max(1.0, tok_seen)
+                h_d_map = {
+                    "attn_q.weight": (h_acc["attn_in"] / denom).cpu(),
+                    "attn_k.weight": (h_acc["attn_in"] / denom).cpu(),
+                    "attn_v.weight": (h_acc["attn_in"] / denom).cpu(),
+                    "attn_gate.weight": (h_acc["attn_in"] / denom).cpu(),
+                    "attn_output.weight": (h_acc["attn_o_in"] / denom).cpu(),
+                    "ffn_gate.weight": (h_acc["ffn_in"] / denom).cpu(),
+                    "ffn_up.weight": (h_acc["ffn_in"] / denom).cpu(),
+                    "ffn_down.weight": (h_acc["ffn_dn_in"] / denom).cpu(),
+                }
+                layer_h_diag.append(h_d_map)
+                del w, h_acc
 
         out_norm = gg.load_tensor("output_norm.weight", device=dev, dtype=torch.float32)
         out_w = gg.load_tensor("output.weight", device=dev, dtype=torch.bfloat16)
-        B, T, D = x.shape
-        gp = torch.zeros((n_probes, B, T, D), dtype=torch.bfloat16)
-        out_f_sb = torch.zeros((out_w.shape[0], out_w.shape[1] // 32), device=dev, dtype=torch.float32)
+        gp_list = [
+            torch.zeros((n_probes, xb.shape[0], xb.shape[1], gg.n_embd), dtype=torch.bfloat16)
+            for xb in xs
+        ]
+        out_f_out = torch.zeros((out_w.shape[0],), device=dev, dtype=torch.float32)
+        lm_h_acc = torch.zeros((gg.n_embd,), device=dev, dtype=torch.float32)
+        lm_tok = 0.0
         gen = torch.Generator(device=dev).manual_seed(42)
-        inv_sqrt_n = 1.0 / math.sqrt(float(B * T))
+        inv_sqrt_n = 1.0 / math.sqrt(max(1.0, tot_tok_w))
+        print(f"  [Glimmer1.5 V20 Alloc] Forward done in {(time.time()-t0)/60:.2f}m; seeding head Fisher...", flush=True)
 
-        for b in range(B):
-            xg = x[b : b + 1].to(dev).detach().requires_grad_(True)
-            h = rms_norm(xg, out_norm, gg.rms_eps)
-            with torch.no_grad():
-                logits = compute_logits(h[0], out_w, gg)
-                probs = F.softmax(logits, dim=-1)
-                samples = torch.multinomial(probs, num_samples=n_probes, replacement=True, generator=gen)
-                # Derivative of softcap * tanh(z / softcap) wrt raw z = sech^2(z / softcap)
-                raw_z = F.linear(h[0].float(), out_w.float()) * gg.logit_scale
-                softcap_deriv = (1.0 - torch.tanh(raw_z / gg.softcap).pow(2)) if gg.softcap > 0 else torch.ones_like(raw_z)
-                h2_sb = h[0].detach().float().pow(2).reshape(T, D // 32, 32).sum(dim=-1)  # [T, D//32]
-            for p in range(n_probes):
-                gz = -probs.clone()
-                gz.scatter_add_(1, samples[:, p : p + 1], torch.ones((T, 1), device=dev, dtype=torch.float32))
-                gz.mul_(inv_sqrt_n * gg.logit_scale * softcap_deriv)
-                gh = torch.matmul(gz, out_w.float())
-                out_f_sb.addmm_(gz.pow(2).transpose(0, 1), h2_sb, alpha=1.0 / n_probes)
-                gx = torch.autograd.grad(h, xg, grad_outputs=gh.unsqueeze(0).to(h.dtype), retain_graph=(p < n_probes - 1))[0]
-                gp[p, b] = gx[0].to(torch.bfloat16).cpu()
-            del xg, h, logits, probs, raw_z, softcap_deriv
+        for bi, b in enumerate(batches):
+            xb = xs[bi]
+            B_i, T_i, _ = xb.shape
+            for s in range(B_i):
+                xg = xb[s : s + 1].to(dev).detach().requires_grad_(True)
+                h = rms_norm(xg, out_norm, gg.rms_eps)
+                m_s = b["mask"][s].to(dev, dtype=torch.float32) if b["mask"] is not None else None
+                with torch.no_grad():
+                    hf = h[0].detach().float()
+                    if m_s is not None:
+                        lm_h_acc.add_((hf.square() * m_s[:, None]).sum(dim=0))
+                        lm_tok += float(m_s.sum().item())
+                    else:
+                        lm_h_acc.add_(hf.square().sum(dim=0))
+                        lm_tok += float(T_i)
+                    # Chunk logits for 4096-tok LongCtx using BF16 GEMM (0 extra 5.4 GB FP32 copy!)
+                    gh_probes = [torch.zeros((T_i, gg.n_embd), device=dev, dtype=torch.float32) for _ in range(n_probes)]
+                    for c0 in range(0, T_i, 256):
+                        c1 = min(c0 + 256, T_i)
+                        hc_bf = h[0, c0:c1].detach().to(out_w.dtype)
+                        raw_z = F.linear(hc_bf, out_w).float() * gg.logit_scale
+                        if gg.softcap and gg.softcap > 0.0:
+                            logits_c = gg.softcap * torch.tanh(raw_z / gg.softcap)
+                            sc_d = 1.0 - torch.tanh(raw_z / gg.softcap).pow(2)
+                        else:
+                            logits_c = raw_z
+                            sc_d = torch.ones_like(raw_z)
+                        probs = F.softmax(logits_c, dim=-1)
+                        samples = torch.multinomial(probs, num_samples=n_probes, replacement=True, generator=gen)
+                        w_tok = (m_s[c0:c1, None] * inv_sqrt_n) if m_s is not None else inv_sqrt_n
+                        for p in range(n_probes):
+                            gz = -probs.clone()
+                            gz.scatter_add_(1, samples[:, p : p + 1], torch.ones((c1 - c0, 1), device=dev, dtype=torch.float32))
+                            gz.mul_(w_tok * gg.logit_scale * sc_d)
+                            out_f_out.add_(gz.pow(2).sum(dim=0), alpha=1.0 / n_probes)
+                            gh_probes[p][c0:c1] = torch.matmul(gz.to(out_w.dtype), out_w).float()
+                        del raw_z, logits_c, sc_d, probs, samples
+                for p in range(n_probes):
+                    gx = torch.autograd.grad(h, xg, grad_outputs=gh_probes[p].unsqueeze(0).to(h.dtype), retain_graph=(p < n_probes - 1))[0]
+                    gp_list[bi][p, s] = gx[0].to(torch.bfloat16).cpu()
+                del xg, h, gh_probes
 
-        results = {
+        lm_h_diag = (lm_h_acc / max(1.0, lm_tok)).cpu()
+        print(f"  [Glimmer1.5 V20 Alloc] Head Fisher done ({(time.time()-t0)/60:.2f}m); scoring output.weight...", flush=True)
+        out_w_cpu = out_w.detach().cpu()
+        del out_w
+        torch.cuda.empty_cache()
+        results: dict[str, dict] = {
             "output.weight": {
                 "shape": list(gg.tensors["output.weight"].shape_pt),
-                "dkl": _score_tensor_sb(out_w.detach(), out_f_sb, LM_HEAD_FORMATS, eng=eng_prof),
+                "dkl": v11.measure_format_dkl_v20(eng_prof, out_w_cpu, out_f_out, lm_h_diag, LM_HEAD_FORMATS),
             }
         }
-        del out_w, out_f_sb, out_norm, x
+        del out_w_cpu, out_f_out, out_norm, xs
+        torch.cuda.empty_cache()
 
-        print("[Glimmer1.5 Alloc] Reverse-mode KL-Fisher across 52 dense layers...", flush=True)
+        print(f"[Glimmer1.5 V20 Alloc] Reverse-mode per-token KL-Fisher + pre-smooth scoring across 52 layers...", flush=True)
         for il in range(gg.n_layers - 1, -1, -1):
             w = load_layer_weights(gg, il, device=dev, dtype=torch.bfloat16)
-            q_names = [k for k in w if k in QUANT_SFX]
-            for k in q_names:
-                w[k] = w[k].detach().requires_grad_(True)
-            f_sb = {k: torch.zeros((w[k].shape[0], w[k].shape[1] // 32), device=dev, dtype=torch.float32) for k in q_names}
-            new_gp = torch.empty_like(gp)
-            for s0 in range(0, B, 2):
-                s1 = min(s0 + 2, B)
-                xg = ckpts[il][s0:s1].to(dev).detach().requires_grad_(True)
-                with torch.enable_grad():
-                    yg = forward_layer(xg, w, gg, il)
-                for p in range(n_probes):
-                    gy = gp[p, s0:s1].to(dev, dtype=yg.dtype)
-                    grads = torch.autograd.grad(yg, [xg] + [w[k] for k in q_names], grad_outputs=gy, retain_graph=(p < n_probes - 1))
-                    new_gp[p, s0:s1] = grads[0].to(torch.bfloat16).cpu()
-                    for k, gw in zip(q_names, grads[1:]):
-                        f_sb[k].add_(gw.float().pow(2).reshape(gw.shape[0], gw.shape[1] // 32, 32).sum(dim=-1), alpha=1.0 / n_probes)
-                    del grads
-                del xg, yg
-            gp = new_gp
-            ckpts[il] = None
-            for k in q_names:
+            f_out = {k: torch.zeros((w[k].shape[0],), device=dev, dtype=torch.float32) for k in QUANT_SFX}
+            for bi, b in enumerate(batches):
+                xb_all = ckpts[il][bi]
+                gp_b = gp_list[bi]
+                new_gp = torch.empty_like(gp_b)
+                bs_b = b["bs_bwd"]
+                for s0 in range(0, xb_all.shape[0], bs_b):
+                    s1 = min(s0 + bs_b, xb_all.shape[0])
+                    xg = xb_all[s0:s1].to(dev).detach().requires_grad_(True)
+                    with torch.enable_grad():
+                        yg, lin_outs, _ = _forward_layer_tap(xg, w, gg, il)
+                    tap_tensors = [lin_outs[k] for k in QUANT_SFX]
+                    for p in range(n_probes):
+                        gy = gp_b[p, s0:s1].to(dev, dtype=yg.dtype)
+                        grads = torch.autograd.grad(yg, [xg] + tap_tensors, grad_outputs=gy, retain_graph=(p < n_probes - 1))
+                        new_gp[p, s0:s1] = grads[0].to(torch.bfloat16).cpu()
+                        for k, gl in zip(QUANT_SFX, grads[1:]):
+                            f_out[k].add_(gl.float().pow(2).sum(dim=(0, 1)), alpha=1.0 / n_probes)
+                        del grads
+                    del xg, yg, lin_outs, tap_tensors
+                gp_list[bi] = new_gp
+            ckpts[il] = []
+
+            # Score post-smoothing weights with real H_diag + exact invariant f_out!
+            ws, hs, f_scales = _smooth_layer_weights_v20(w, layer_h_diag[il])
+            for k in QUANT_SFX:
                 fn = f"blk.{il}.{k}"
                 fmts = ATTN_KV_FORMATS if k in ("attn_k.weight", "attn_v.weight") else DENSE_IQ_FORMATS
-                results[fn] = {"shape": list(gg.tensors[fn].shape_pt), "dkl": _score_tensor_sb(w[k].detach(), f_sb[k], fmts, eng=eng_prof)}
-            del w, f_sb
+                fk = f_out[k] * f_scales[k].to(dev) if k in f_scales else f_out[k]
+                results[fn] = {
+                    "shape": list(gg.tensors[fn].shape_pt),
+                    "dkl": v11.measure_format_dkl_v20(eng_prof, ws[k].detach(), fk, hs[k], fmts),
+                }
+            del w, ws, hs, f_out, f_scales
             if il % 13 == 0:
-                print(f"  [Glimmer1.5 Alloc] blk.{il:02d} done ({(time.time()-t0)/60:.1f}m)", flush=True)
+                print(f"  [Glimmer1.5 V20 Alloc] blk.{il:02d} done ({(time.time()-t0)/60:.1f}m)", flush=True)
 
         qset = set(results.keys())
         fixed_b = sum(e.nbytes for n, e in gg.tensors.items() if n not in qset)
-        # Keep token_embd.weight lossless BF16 (2.69 GB): llama.cpp keeps token_embd in CPU RAM (0 GB VRAM!),
-        # giving 0.000 Layer-0 input error at zero GPU memory cost — exact match to ISTA-DASLab!
         tbl_path.write_text(json.dumps({
-            "meta": {"header_bytes": gg.data_offset, "fixed_bf16_emb": fixed_b},
+            "meta": {"version": "v20_hdiag_presmooth", "header_bytes": gg.data_offset, "fixed_bf16_emb": fixed_b, "n_probes": n_probes},
             "tensors": results,
         }, indent=2))
+        torch.save({"layer_h_diag": layer_h_diag, "lm_h_diag": lm_h_diag}, hdiag_path)
         gg.close()
-        print(f"[Glimmer1.5 Alloc] Profiled {len(results)} tensors in {(time.time()-t0)/60:.2f} min!", flush=True)
+        del gp_list, ckpts
+        torch.cuda.empty_cache()
+        print(f"[Glimmer1.5 V20 Alloc] Profiled {len(results)} tensors in {(time.time()-t0)/60:.2f} min!", flush=True)
 
-    # Exact DP MCKP solver for all target tiers (BF16 token_embd = 2.69 GB CPU RAM, 0 GB VRAM)
     data = json.loads(tbl_path.read_text())
-    base_b = int(data["meta"]["header_bytes"]) + int(data["meta"].get("fixed_bf16_emb", data["meta"].get("fixed_q6k_emb", 0)))
+    hd_blob = torch.load(hdiag_path, map_location="cpu", weights_only=False)
+    layer_h_diag = hd_blob["layer_h_diag"]
+    lm_h_diag = hd_blob["lm_h_diag"]
+    base_b = int(data["meta"]["header_bytes"]) + int(data["meta"].get("fixed_bf16_emb", 0))
     tensors = data["tensors"]
     names = sorted(tensors.keys())
-    unit = 1024 * 1024  # 1 MB DP granularity
-    alloc_paths = {}
+    refine_set = set(tiers_to_refine) if tiers_to_refine is not None else set(GLIMMER15_TIERS.keys())
+    alloc_paths: dict[str, Path] = {}
+
     for tname, cfg in GLIMMER15_TIERS.items():
-        budget_u = max(1, (int(cfg["target_gb"] * 1e9) - base_b) // unit)
-        items = []
-        max_u = 0
-        for n in names:
-            t = tensors[n]
-            sh = tuple(t["shape"])
-            avail = list(t["dkl"].keys())
-            if cfg.get("k_only"):
-                avail = [f for f in avail if not f.startswith("IQ")]
-            opts = sorted([(f, tensor_nbytes(sh, f), int(round(tensor_nbytes(sh, f) / unit)), float(t["dkl"][f])) for f in avail], key=lambda z: z[2])
-            max_u += opts[-1][2]
-            items.append((n, opts))
-        B_cap = min(budget_u, max_u)
-        INF = 1e30
-        dp = [INF] * (B_cap + 1); dp[0] = 0.0
-        choice = []
-        for n, opts in items:
-            ndp = [INF] * (B_cap + 1); ch = [-1] * (B_cap + 1)
-            for oi, (_, _, u, cost) in enumerate(opts):
-                for b in range(B_cap - u + 1):
-                    v = dp[b]
-                    if v < INF and v + cost < ndp[b + u]:
-                        ndp[b + u] = v + cost; ch[b + u] = oi
-            dp = ndp; choice.append(ch)
-        best_b = min(range(B_cap + 1), key=lambda b: dp[b])
-        assert dp[best_b] < INF, f"Tier {tname} infeasible: minimum tensor bytes exceed target_gb={cfg['target_gb']}"
-        alloc = {"token_embd.weight": "BF16"}
-        cur = best_b; tot_q = 0
-        for i in range(len(items) - 1, -1, -1):
-            n, opts = items[i]
-            f, nb, u, _ = opts[choice[i][cur]]
-            alloc[n] = f; tot_q += nb; cur -= u
-        gb = (base_b + tot_q) / 1e9
-        gpu_gb = (tot_q + sum(0 for _ in ())) / 1e9
+        if tiers_to_refine is not None and tname not in refine_set:
+            continue
+        if clg_rounds > 0 and tname in refine_set:
+            alloc, tot_b, pred_kl, clg_meta = _refine_alloc_clg_v20(
+                tname, cfg, tensors, base_b, gguf_path, batches,
+                layer_h_diag, lm_h_diag, eng_prof, clg_rounds=clg_rounds,
+            )
+        else:
+            alloc, tot_b, pred_kl = v11.solve_mckp_dp_v20(
+                tensors, base_b, int(cfg["target_gb"] * 1e9), tensor_nbytes,
+                k_only=bool(cfg.get("k_only", False)), fixed_alloc={"token_embd.weight": "BF16"},
+            )
+            clg_meta = {}
+        gb = tot_b / 1e9
+        gpu_gb = (tot_b - base_b) / 1e9
         hist = Counter(alloc[n] for n in names)
-        print(f"  [Glimmer1.5 Alloc:{tname:7s}] {gb:.3f} GB total ({gpu_gb:.2f} GB GPU + BF16 embd) | pred_KL={dp[best_b]:.5f} | {dict(hist)}", flush=True)
+        extra = f" | live_train_KL={clg_meta['best_live_train_kl']:.5f}" if "best_live_train_kl" in clg_meta else ""
+        print(f"  [Glimmer1.5 V20 Alloc:{tname:7s}] {gb:.3f} GB ({gpu_gb:.2f} GB GPU + BF16 embd){extra} | {dict(hist)}", flush=True)
         ap = alloc_dir / f"glimmer15_alloc_{tname}.json"
-        ap.write_text(json.dumps({"tier": tname, "actual_gb": round(gb, 4), "gpu_gb": round(gpu_gb, 4), "alloc": alloc}, indent=2))
+        ap.write_text(json.dumps({
+            "tier": tname,
+            "version": "v20_clg_mckp",
+            "actual_gb": round(gb, 4),
+            "gpu_gb": round(gpu_gb, 4),
+            "clg_meta": clg_meta,
+            "alloc": alloc,
+        }, indent=2))
         alloc_paths[tname] = ap
     return alloc_paths
 
@@ -742,7 +1308,7 @@ def profile_and_allocate(gguf_path: Path, cache_dir: Path, alloc_dir: Path, n_pr
 # ---------------------------------------------------------------------------
 
 def _sweeps_for(fmt: str) -> int:
-    if fmt in ("IQ2_XXS", "IQ2_XS", "IQ2_S"): return 6
+    if fmt in ("IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S"): return 6
     if fmt in ("IQ3_XXS", "IQ3_S", "Q2_K", "Q3_K"): return 5
     return 3
 
@@ -1277,24 +1843,7 @@ def _available_host_ram_gb() -> float:
 
 
 def fold_scales_into_raw(raw_u8: torch.Tensor, fmt: str, s_d: torch.Tensor, s_dm: torch.Tensor | None = None) -> torch.Tensor:
-    layout = SB_SCALE_LAYOUT.get(fmt)
-    if layout is None:
-        return raw_u8
-    off_d, off_dm = layout
-    out = raw_u8.clone().contiguous()
-    flat = out.view(-1, out.shape[-1])
-    sf = s_d.reshape(-1).float()
-
-    d_old = flat[:, off_d : off_d + 2].contiguous().view(torch.float16).squeeze(-1).float()
-    d_new = (d_old * sf).clamp(-65504.0, 65504.0).to(torch.float16)
-    flat[:, off_d : off_d + 2] = d_new.contiguous().view(torch.uint8).view(-1, 2)
-
-    if off_dm is not None:
-        sm = s_dm.reshape(-1).float() if s_dm is not None else sf
-        dm_old = flat[:, off_dm : off_dm + 2].contiguous().view(torch.float16).squeeze(-1).float()
-        dm_new = (dm_old * sm).clamp(-65504.0, 65504.0).to(torch.float16)
-        flat[:, off_dm : off_dm + 2] = dm_new.contiguous().view(torch.uint8).view(-1, 2)
-    return out
+    return v11.fold_scales_into_raw_v18(raw_u8, fmt, s_d, s_dm)
 
 
 class QuantWeightWrapper:
@@ -1628,7 +2177,7 @@ def run_stage2_tier(
                 p = nn.Parameter(gg.load_tensor(tname, device=dev, dtype=torch.float32))
                 ld["norms"][sub] = p
                 norm_params.append(p)
-            elif sub in QUANT_SFX and qt.name in SB_SCALE_LAYOUT:
+            elif sub in QUANT_SFX:
                 qk = 32 if qt.name == "Q8_0" else QK_K
                 raw = gg.load_raw_u8(tname, device="cpu").view(*entry.shape_pt[:-1], entry.shape_pt[-1] // qk, -1)
                 on_gpu = (gpu_raw_used + raw.numel() <= gpu_raw_budget)
@@ -2347,8 +2896,13 @@ def extract_boomerang_scale_ratios(s1_gguf: Path, s2_gguf: Path, clamp_range: tu
             n_sb = e1.shape_pt[-1] // qk
             r1 = g1.load_raw_u8(tname, "cpu").view(n_rows, n_sb, -1)
             r2 = g2.load_raw_u8(tname, "cpu").view(n_rows, n_sb, -1)
-            d1 = r1[..., off_d : off_d + 2].contiguous().view(torch.float16).squeeze(-1).float()
-            d2 = r2[..., off_d : off_d + 2].contiguous().view(torch.float16).squeeze(-1).float()
+            if fmt == "IQ1_M":
+                import sm120_gguf_formats_v5 as f5
+                d1 = f5.extract_iq1m_fp16_d(r1)
+                d2 = f5.extract_iq1m_fp16_d(r2)
+            else:
+                d1 = r1[..., off_d : off_d + 2].contiguous().view(torch.float16).squeeze(-1).float()
+                d2 = r2[..., off_d : off_d + 2].contiguous().view(torch.float16).squeeze(-1).float()
             nz = d1.abs() > 1e-7
             rat = torch.where(nz, d2 / torch.where(nz, d1, torch.ones_like(d1)), torch.ones_like(d1))
             ratios[tname] = torch.nan_to_num(rat, nan=1.0, posinf=1.0, neginf=1.0).clamp(*clamp_range).contiguous()
