@@ -1633,64 +1633,172 @@ def proximal_subblock_updates_k(
 
 
 # ===========================================================================
-# 8. Diverse Public Calibration (Tool-Calling JSON + Multilingual) & Optional On-Policy
+# 8. Diverse Public Calibration (Agentic Tool-Calls + JSON + Non-Thinking + 10-Lang)
 # ===========================================================================
+def _render_ud35_chat(tokenizer, messages: list[dict], tools: list | None = None) -> str:
+    """Format multi-turn messages (+ optional tool schemas) via the target model's native chat template,
+    falling back gracefully to clean structured text if the tokenizer lacks a chat/tools template."""
+    norm_msgs: list[dict] = []
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or m.get("from") or "user").lower()
+        if role == "human":
+            role = "user"
+        elif role in ("gpt", "model"):
+            role = "assistant"
+        elif role == "tool_response":
+            role = "tool"
+        content = m.get("content")
+        if content is None:
+            content = m.get("value") or ""
+        entry: dict = {"role": role, "content": str(content)}
+        if m.get("tool_calls"):
+            entry["tool_calls"] = m["tool_calls"]
+        if m.get("tool_call_id"):
+            entry["tool_call_id"] = m["tool_call_id"]
+        if m.get("name"):
+            entry["name"] = m["name"]
+        norm_msgs.append(entry)
+    if not norm_msgs:
+        return ""
+    if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+        if tools:
+            try:
+                return str(tokenizer.apply_chat_template(norm_msgs, tools=tools, tokenize=False, add_generation_prompt=False))
+            except Exception:
+                pass
+        try:
+            simple_msgs = [{"role": m["role"] if m["role"] in ("system", "user", "assistant") else "user", "content": m["content"] + (f"\n<tool_call>{m['tool_calls']}</tool_call>" if m.get("tool_calls") else "")} for m in norm_msgs]
+            return str(tokenizer.apply_chat_template(simple_msgs, tokenize=False, add_generation_prompt=False))
+        except Exception:
+            pass
+    parts = []
+    if tools:
+        parts.append(f"<tools>\n{tools}\n</tools>")
+    for m in norm_msgs:
+        tc = f"\n<tool_call>{m['tool_calls']}</tool_call>" if m.get("tool_calls") else ""
+        parts.append(f"{m['role'].upper()}:\n{m['content']}{tc}")
+    return "\n\n".join(parts)
+
+
 def stream_diverse_calib_chunks(
     tokenizer,
     seq_len: int = 512,
     n_tool: int = 32,
     n_multi: int = 32,
+    n_chat_direct: int = 16,
 ) -> torch.Tensor | None:
     """
-    Stream public, leak-free Tool-Calling JSON + Multilingual text chunks for calibration breadth
-    (zero BF16 generation compute — runs on any 16 GB consumer GPU in ~5-10s!).
+    UD3.5-grade leak-free (`split="train"` only) public calibration diversity slice:
+      1. Multi-turn Agentic Coding & Tool-Calling (`MoreThought/Fable-5.1-Max-Reasoning-Filtered-10000x`
+         + `aimar00/OpenFrontier-10K` Opus/Fable/Neon traces + `NousResearch/hermes-function-calling-v1`)
+      2. Strict Structured JSON Schema adherence (`NousResearch/hermes-function-calling-v1` `json_mode_singleturn`)
+      3. Multi-turn Non-Thinking direct instruction chat (`HuggingFaceH4/no_robots` `train`)
+         so GSQ / Stage 2 KL never drifts reasoning length or `preserve_thinking=False` behavior
+      4. 10-Language Multilingual Wikipedia (`de, fr, es, ja, zh, ko, ru, ar, pt, hi`)
+    Formatted through the target tokenizer's native `apply_chat_template` when available!
     Returns [N, seq_len] int64 tensor, or None if datasets are unreachable.
     """
+    from concurrent.futures import ThreadPoolExecutor
     from datasets import load_dataset
 
-    seqs: list[list[int]] = []
-
-    def _collect(ds_iter, text_fn, want: int):
-        got = 0
-        for row in ds_iter:
-            txt = text_fn(row)
-            if not txt or len(txt) < seq_len * 2:
-                continue
-            ids = tokenizer.encode(txt, add_special_tokens=True)
-            if len(ids) < seq_len:
-                continue
-            seqs.append(ids[:seq_len])
-            got += 1
-            if got >= want:
-                break
-
-    if n_tool > 0:
-        for repo, cfg, text_fn in [
-            ("Salesforce/xlam-function-calling-60k", None, lambda r: f"Tools:\n{r.get('tools','')}\n\nQuery:\n{r.get('query','')}\n\nCall:\n{r.get('answers','')}"),
-            ("glaiveai/glaive-function-calling-v2", None, lambda r: f"{r.get('system','')}\n\n{r.get('chat','')}"),
-        ]:
-            try:
-                ds = load_dataset(repo, cfg, split="train", streaming=True) if cfg else load_dataset(repo, split="train", streaming=True)
-                before = len(seqs)
-                _collect(iter(ds), text_fn, n_tool)
-                if len(seqs) - before >= n_tool // 2:
+    def _collect_from(repo: str, cfg: str | None, sp: str, text_fn, want: int, max_scan: int = 600) -> list[list[int]]:
+        out: list[list[int]] = []
+        try:
+            ds = load_dataset(repo, cfg, split=sp, streaming=True) if cfg else load_dataset(repo, split=sp, streaming=True)
+            scanned = 0
+            for row in ds:
+                scanned += 1
+                if scanned > max_scan:
                     break
-            except Exception:
-                continue
+                txt = text_fn(row)
+                if not txt or len(txt) < max(128, seq_len):
+                    continue
+                ids = tokenizer.encode(txt, add_special_tokens=True)
+                if len(ids) < seq_len:
+                    continue
+                out.append(ids[:seq_len])
+                if len(out) >= want:
+                    break
+        except Exception:
+            pass
+        return out
+
+    jobs: list[tuple[str, str | None, str, object, int]] = []
+    if n_tool > 0:
+        n_agent = max(4, n_tool // 3)
+        n_front = max(4, n_tool // 4)
+        n_json = max(4, n_tool // 4)
+        n_func = max(4, n_tool - n_agent - n_front - n_json)
+        jobs.extend([
+            (
+                "MoreThought/Fable-5.1-Max-Reasoning-Filtered-10000x",
+                None,
+                "train",
+                lambda r: _render_ud35_chat(tokenizer, (r.get("messages") or [])[:12], tools=r.get("tools")),
+                n_agent,
+            ),
+            (
+                "aimar00/OpenFrontier-10K",
+                None,
+                "train",
+                lambda r: _render_ud35_chat(
+                    tokenizer,
+                    r.get("messages")
+                    or [
+                        {"role": "user", "content": str(r.get("prompt") or "")},
+                        {
+                            "role": "assistant",
+                            "content": (
+                                f"<think>\n{r.get('reasoning')}\n</think>\n{r.get('solution') or ''}"
+                                if r.get("reasoning")
+                                else str(r.get("solution") or "")
+                            ),
+                        },
+                    ],
+                ),
+                n_front,
+            ),
+            (
+                "NousResearch/hermes-function-calling-v1",
+                "json_mode_singleturn",
+                "train",
+                lambda r: _render_ud35_chat(tokenizer, r.get("conversations") or []),
+                n_json,
+            ),
+            (
+                "NousResearch/hermes-function-calling-v1",
+                "func_calling_singleturn",
+                "train",
+                lambda r: _render_ud35_chat(tokenizer, r.get("conversations") or []),
+                n_func,
+            ),
+        ])
+
+    if n_chat_direct > 0:
+        jobs.append((
+            "HuggingFaceH4/no_robots",
+            None,
+            "train",
+            lambda r: _render_ud35_chat(tokenizer, (r.get("messages") or [])[:8]),
+            n_chat_direct,
+        ))
 
     if n_multi > 0:
-        for repo, cfg in [
-            ("wikimedia/wikipedia", "20231101.de"),
-            ("wikimedia/wikipedia", "20231101.fr"),
-            ("wikimedia/wikipedia", "20231101.es"),
-            ("wikimedia/wikipedia", "20231101.ja"),
-        ]:
-            per_lang = max(4, n_multi // 4)
-            try:
-                ds = load_dataset(repo, cfg, split="train", streaming=True)
-                _collect(iter(ds), lambda r: r.get("text") or "", per_lang)
-            except Exception:
-                continue
+        langs = ("de", "fr", "es", "ja", "zh", "ko", "ru", "ar", "pt", "hi")
+        per_lang = max(2, (n_multi + len(langs) - 1) // len(langs))
+        for lang in langs:
+            jobs.append(("wikimedia/wikipedia", f"20231101.{lang}", "train", lambda r: r.get("text") or "", per_lang))
+
+    if not jobs:
+        return None
+    # Parallel HF Hub parquet fetches (capped at 4 workers to avoid Hub throttling, deterministic slot order!)
+    seqs: list[list[int]] = []
+    with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as ex:
+        futs = [ex.submit(_collect_from, repo, cfg, sp, fn, want) for repo, cfg, sp, fn, want in jobs]
+        for fut in futs:
+            seqs.extend(fut.result())
 
     if not seqs:
         return None

@@ -1552,10 +1552,14 @@ def stream_long_reasoning_calib(
     n_4k: int = 4,
 ) -> dict[str, torch.Tensor]:
     """
-    Compact, strictly `split="train"` leak-free public long-context reasoning calibration builder
+    Compact, strictly `split="train"` leak-free UD3.5-grade long-context calibration builder
     (`16 x 2048 + 4 x 4096 = 49,152` tokens total — NO 16M-token blowup!).
-    Exercises SWA-2048 boundaries and Global NoPE long-range heads in Stage 1 Hessians & Stage 2 KL
-    at negligible extra runtime (~5-8%).
+    Balances:
+      - ~45% Frontier multi-teacher reasoning (Opus/Fable/Neon `aimar00/OpenFrontier-10K` + `OpenThoughts-114k`)
+      - ~35% Multi-turn agentic coding & native tool-calling (`MoreThought/Fable-5.1-Max-Reasoning-Filtered-10000x`)
+      - ~20% Non-thinking direct multi-turn chat & strict JSON (`no_robots` `train` + `hermes-function-calling-v1`)
+    Exercises SWA-2048 boundaries, Global NoPE long-range heads, native `<tool_call>` syntax, and both
+    thinking-ON / thinking-OFF regimes at negligible extra runtime (~5-8%).
     """
     from datasets import load_dataset
 
@@ -1563,38 +1567,107 @@ def stream_long_reasoning_calib(
         if want <= 0:
             return None
         seqs: list[list[int]] = []
-        sources = [
-            ("open-thoughts/OpenThoughts-114k", None, lambda r: _fmt_openthoughts(r), 0),
-            ("HuggingFaceH4/Bespoke-Stratos-17k", None, lambda r: _fmt_openthoughts(r), 0),
-            ("HuggingFaceTB/finemath", "finemath-4plus", lambda r: r.get("text") or "", 500),
-            ("HuggingFaceFW/fineweb-edu", "sample-10BT", lambda r: r.get("text") or "", 12000),
+        n_front = max(1, (want * 3) // 10)
+        n_agent = max(1, (want * 7) // 20)
+        n_ot = max(1, want // 5)
+        n_direct = max(1, want - n_front - n_agent - n_ot)
+
+        # Target-balanced primary sources (each capped to its quota so no single corpus dominates!)
+        quota_sources = [
+            (
+                "aimar00/OpenFrontier-10K",
+                None,
+                "train",
+                lambda r: _fmt_openfrontier(tokenizer, r, include_thinking=True),
+                200 if seq_len == 4096 else 0,
+                n_front,
+            ),
+            (
+                "MoreThought/Fable-5.1-Max-Reasoning-Filtered-10000x",
+                None,
+                "train",
+                lambda r: v11._render_ud35_chat(tokenizer, (r.get("messages") or [])[:24], tools=r.get("tools")),
+                200 if seq_len == 4096 else 0,
+                n_agent,
+            ),
+            (
+                "open-thoughts/OpenThoughts-114k",
+                "default",
+                "train",
+                lambda r: _fmt_openthoughts(r),
+                200 if seq_len == 4096 else 0,
+                n_ot,
+            ),
+            (
+                "HuggingFaceH4/no_robots",
+                None,
+                "train",
+                lambda r: v11._render_ud35_chat(tokenizer, (r.get("messages") or [])[:12]),
+                200 if seq_len == 4096 else 0,
+                max(1, n_direct // 2),
+            ),
+            (
+                "NousResearch/hermes-function-calling-v1",
+                "json_mode_singleturn",
+                "train",
+                lambda r: v11._render_ud35_chat(tokenizer, r.get("conversations") or []),
+                100 if seq_len == 4096 else 0,
+                max(1, n_direct - max(1, n_direct // 2)),
+            ),
         ]
-        for repo, cfg, text_fn, skip in sources:
-            if len(seqs) >= want:
-                break
+        # Fallbacks ONLY if any primary source was unreachable
+        fallback_sources = [
+            ("HuggingFaceH4/Bespoke-Stratos-17k", None, "train", lambda r: _fmt_openthoughts(r), 0, want),
+            ("HuggingFaceTB/finemath", "finemath-4plus", "train", lambda r: r.get("text") or "", 500, want),
+            ("HuggingFaceFW/fineweb-edu", "sample-10BT", "train", lambda r: r.get("text") or "", 12000, want),
+        ]
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _fetch_one(repo: str, cfg: str | None, sp: str, text_fn, skip: int, need_here: int) -> list[list[int]]:
+            out_local: list[list[int]] = []
             try:
-                ds = load_dataset(repo, cfg, split="train", streaming=True) if cfg else load_dataset(repo, split="train", streaming=True)
+                ds = load_dataset(repo, cfg, split=sp, streaming=True) if cfg else load_dataset(repo, split=sp, streaming=True)
                 seen = 0
                 buf: list[int] = []
                 for row in ds:
                     if seen < skip:
                         seen += 1
                         continue
+                    seen += 1
+                    if seen > skip + 800:
+                        break
                     txt = text_fn(row)
                     if not txt or len(txt) < 256:
                         continue
                     ids = tokenizer.encode(txt, add_special_tokens=True)
                     if len(ids) >= seq_len:
-                        seqs.append(ids[:seq_len])
+                        out_local.append(ids[:seq_len])
                     else:
                         buf.extend(ids)
-                        while len(buf) >= seq_len and len(seqs) < want:
-                            seqs.append(buf[:seq_len])
+                        while len(buf) >= seq_len and len(out_local) < need_here:
+                            out_local.append(buf[:seq_len])
                             buf = buf[seq_len:]
-                    if len(seqs) >= want:
+                    if len(out_local) >= need_here:
                         break
             except Exception:
-                continue
+                pass
+            return out_local
+
+        with ThreadPoolExecutor(max_workers=min(4, len(quota_sources))) as ex:
+            futs = [ex.submit(_fetch_one, repo, cfg, sp, fn, sk, q) for repo, cfg, sp, fn, sk, q in quota_sources]
+            for fut in futs:
+                if len(seqs) >= want:
+                    break
+                for s in fut.result():
+                    seqs.append(s)
+                    if len(seqs) >= want:
+                        break
+
+        for repo, cfg, sp, text_fn, skip, quota in fallback_sources:
+            if len(seqs) >= want:
+                break
+            seqs.extend(_fetch_one(repo, cfg, sp, text_fn, skip, min(quota, want - len(seqs))))
         if not seqs:
             return None
         return torch.tensor(seqs[:want], dtype=torch.long)
@@ -1607,6 +1680,26 @@ def stream_long_reasoning_calib(
     if s4k is not None:
         out["reason_4096"] = s4k
     return out
+
+
+def _fmt_openfrontier(tokenizer, row: dict, *, include_thinking: bool = True) -> str:
+    """Format `aimar00/OpenFrontier-10K` (Opus/Fable/Neon multi-teacher) via native chat template."""
+    msgs = row.get("messages")
+    if isinstance(msgs, list) and msgs:
+        return v11._render_ud35_chat(tokenizer, msgs)
+    prompt = str(row.get("prompt") or "").strip()
+    sol = str(row.get("solution") or "").strip()
+    reas = str(row.get("reasoning") or "").strip()
+    if include_thinking and reas:
+        ans = f"<think>\n{reas}\n</think>\n{sol}".strip()
+    else:
+        ans = sol or reas
+    if not prompt and not ans:
+        return ""
+    return v11._render_ud35_chat(
+        tokenizer,
+        [{"role": "user", "content": prompt}, {"role": "assistant", "content": ans}],
+    )
 
 
 def _fmt_openthoughts(row: dict) -> str:

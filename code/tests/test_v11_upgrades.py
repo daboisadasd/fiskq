@@ -640,6 +640,22 @@ def main():
         assert len(kv_f2) == 0, "Should not lock heavy 1:1 MHA KV tensors!"
         print(f"[PASS 23] V22 Model-Agnostic Tiny-GQA Q8_0 KV Floor (GQA=104 locked, MHA=0 locked) OK!")
 
+        # 24. V22.2 UD3.5-grade Calibration Formatters (native chat template + tool_calls + OpenFrontier + fallback)
+        class _DummyTok:
+            chat_template = "dummy"
+            def apply_chat_template(self, msgs, tools=None, tokenize=False, add_generation_prompt=False):
+                t_tag = f"<T:{len(tools)}>" if tools else ""
+                return t_tag + "|".join(f"{m['role']}:{m['content']}" for m in msgs)
+        dt = _DummyTok()
+        s_tc = v11._render_ud35_chat(dt, [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "", "tool_calls": [{"name": "read"}]}], tools=[{"name": "read"}])
+        assert s_tc.startswith("<T:1>user:hi|assistant:"), f"Tool template render failed: {s_tc}"
+        s_of_on = v22._fmt_openfrontier(dt, {"prompt": "2+2?", "reasoning": "add", "solution": "4"}, include_thinking=True)
+        s_of_off = v22._fmt_openfrontier(dt, {"prompt": "2+2?", "reasoning": "add", "solution": "4"}, include_thinking=False)
+        assert "<think>" in s_of_on and "<think>" not in s_of_off and "4" in s_of_off
+        s_fb = v11._render_ud35_chat(object(), [{"from": "human", "value": "q"}, {"from": "gpt", "value": "a"}], tools=[{"name": "t"}])
+        assert "<tools>" in s_fb and "USER:\nq" in s_fb and "ASSISTANT:\na" in s_fb
+        print(f"[PASS 24] V22.2 UD3.5-grade Calibration Formatters (tools/OpenFrontier/thinking-toggle/fallback) OK!")
+
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 
 

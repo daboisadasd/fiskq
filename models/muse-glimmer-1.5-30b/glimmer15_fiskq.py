@@ -464,9 +464,9 @@ def build_teacher_caches(gguf_path: Path, model_dir: Path, cache_dir: Path, topk
     lc_all = _stream_docs(load_dataset("HuggingFaceFW/fineweb-edu", "sample-10BT", split="train", streaming=True), tok, lambda r: r.get("text", ""), 4096, 12, skip_docs=5000)
     chat_splits = v11.build_reasoning_chat_splits(tok, n_train=48, n_val=16, max_len=1024, boundary_weight=3.0)
 
-    div_cal = v11.stream_diverse_calib_chunks(tok, seq_len=512, n_tool=24, n_multi=24)
+    div_cal = v11.stream_diverse_calib_chunks(tok, seq_len=512, n_tool=24, n_multi=24, n_chat_direct=16)
     cal_parts = [fw_all[:128], code_all[:64], math_all[:64]] + ([div_cal] if div_cal is not None else [])
-    calib_512 = torch.cat(cal_parts, dim=0)  # 256..304 x 512 (general + code + math + tool + multilingual!)
+    calib_512 = torch.cat(cal_parts, dim=0)  # 256..328 x 512 (general + code + math + agentic/tool/JSON/non-think + 10-lang!)
     torch.save(calib_512, calib_p)
     # Compact leak-free long-context public reasoning calib (~49K tokens: 16x2048 + 4x4096 -> SWA-2048 + Global NoPE!)
     lr_cal_p = cache_dir / "calib_glimmer15_long_reason.pt"

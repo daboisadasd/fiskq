@@ -675,13 +675,19 @@ def build_teacher_caches(bf16_gguf: Path, hf_dir: Path, cache_dir: Path) -> None
     lc_va, _ = _stream_chunks(lc_it, tok, lambda r: r["text"], 4096, 8, skip_docs=100)
     lc_cal = lc_tr[:4].reshape(-1, 512)  # 32 chunks
 
-    # Public diverse Tool-Calling JSON + Multilingual calibration slices
-    div_cal = v11.stream_diverse_calib_chunks(tok, seq_len=512, n_tool=32, n_multi=32)
+    # Public diverse UD3.5-grade Agentic Tool-Calling + JSON + Non-Thinking + 10-Lang calibration slices
+    div_cal = v11.stream_diverse_calib_chunks(tok, seq_len=512, n_tool=32, n_multi=32, n_chat_direct=16)
     if div_cal is not None and div_cal.shape[0] > 0:
-        calib = torch.cat([fw_cal, cm_cal, lc_cal, div_cal], dim=0)[:512]
+        calib = torch.cat([fw_cal, cm_cal, lc_cal, div_cal], dim=0)
     else:
         calib = torch.cat([fw_cal, cm_cal, lc_cal], dim=0)
     torch.save(calib, cal_p)
+    # Compact leak-free long-context agentic + reasoning + JSON calibration (~49K tokens: 16x2048 + 4x4096)
+    lr_cal_p = cache_dir / "calib_qwen35_long_reason.pt"
+    if not lr_cal_p.exists():
+        lr_cal = v22.stream_long_reasoning_calib(tok, n_2k=16, n_4k=4)
+        if lr_cal:
+            torch.save(lr_cal, lr_cal_p)
 
     chat_tr_meta, chat_va_meta = _stream_chat_chunks(tok, seq_len=512, n_tr=32, n_va=16)
 
