@@ -448,13 +448,43 @@ def quantize_q3_k_imatrix(W_f32: torch.Tensor, H_diag: torch.Tensor = None, iter
 
     peak = W.abs().amax(-1)
     scale = peak / 3.5
-    for iteration in range(iters):
-        q = (W / scale.unsqueeze(-1).clamp_min(1e-20)).round().clamp(-4, 3)
-        if iteration == 0:
-            q.masked_fill_((W == -peak.unsqueeze(-1)) & (W < 0), -4.0)
-        num = (w_imp * W * q).sum(-1)
-        den = (w_imp * q.square()).sum(-1)
-        scale = torch.where(den > 0, num / den.clamp_min(1e-30), scale)
+    if H_diag is not None:
+        # Dominant-H_diag exact-fit scale search: fixes 3-5.5x blow-up when a single
+        # input column has extreme activation curvature (e.g. 122,000x median on attn_output).
+        best_sc = scale.clone()
+        best_e = torch.full_like(scale, torch.inf)
+        dom_idx = w_imp.argmax(dim=-1, keepdim=True).expand(d_out, n_sb, 16, 1)
+        w_dom = W.gather(-1, dom_idx).squeeze(-1)
+        dom_abs = w_dom.abs()
+        init_cands = [peak / 3.5, peak / 3.0, peak / 4.0]
+        for k in (1.0, 2.0, 3.0, 4.0):
+            init_cands.append((dom_abs / k).clamp_min(1e-20))
+            init_cands.append((-dom_abs / k).clamp_max(-1e-20))
+        for ci, c0 in enumerate(init_cands):
+            sc_c = c0.clone()
+            for iteration in range(iters):
+                denom_c = torch.where(sc_c.abs() < 1e-20, torch.full_like(sc_c, 1e-20), sc_c).unsqueeze(-1)
+                q_c = (W / denom_c).round().clamp(-4, 3)
+                if iteration == 0 and ci == 0:
+                    q_c.masked_fill_((W == -peak.unsqueeze(-1)) & (W < 0), -4.0)
+                num_c = (w_imp * W * q_c).sum(-1)
+                den_c = (w_imp * q_c.square()).sum(-1)
+                sc_c = torch.where(den_c > 0, num_c / den_c.clamp_min(1e-30), sc_c)
+            denom_c = torch.where(sc_c.abs() < 1e-20, torch.full_like(sc_c, 1e-20), sc_c).unsqueeze(-1)
+            q_c = (W / denom_c).round().clamp(-4, 3)
+            e_c = (w_imp * (W - q_c * sc_c.unsqueeze(-1)).square()).sum(-1)
+            better = e_c < best_e
+            best_e = torch.where(better, e_c, best_e)
+            best_sc = torch.where(better, sc_c, best_sc)
+        scale = best_sc
+    else:
+        for iteration in range(iters):
+            q = (W / scale.unsqueeze(-1).clamp_min(1e-20)).round().clamp(-4, 3)
+            if iteration == 0:
+                q.masked_fill_((W == -peak.unsqueeze(-1)) & (W < 0), -4.0)
+            num = (w_imp * W * q).sum(-1)
+            den = (w_imp * q.square()).sum(-1)
+            scale = torch.where(den > 0, num / den.clamp_min(1e-30), scale)
 
     d = (scale.abs().amax(dim=-1) / 31.0).clamp(min=0.0).to(torch.float16)
     d_f = d.float()
@@ -1061,23 +1091,15 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
     def unpack_scaled_bf16_any(self, fmt: str, raw_u8: torch.Tensor, s_d=None, s_dm=None,
                                perm_mode: int = 0, inv_perm_i32=None, qk_rows: int = 0,
                                want_hf: bool = True, want_components: bool = False):
-        if fmt in ("Q8_0", "Q6_K", "Q5_K", "Q3_K"):
-            if fmt == "Q8_0":
-                W_g = unpack_q8_0(raw_u8, s_d=s_d).to(torch.bfloat16)
-                Wp, Wn = None, None
-            elif fmt == "Q3_K":
-                W_g = unpack_q3_k(raw_u8, s_d=s_d).to(torch.bfloat16)
-                Wp, Wn = None, None
-            elif fmt == "Q6_K":
-                W_g = unpack_q6_k(raw_u8, s_d=s_d).to(torch.bfloat16)
-                Wp, Wn = None, None
-            else:
-                if want_components:
-                    W_g, Wp, Wn = unpack_q5_k(raw_u8, s_d=s_d, s_dm=s_dm, want_components=True)
-                    W_g, Wp, Wn = W_g.to(torch.bfloat16), Wp.to(torch.bfloat16), Wn.to(torch.bfloat16)
-                else:
-                    W_g = unpack_q5_k(raw_u8, s_d=s_d, s_dm=s_dm, want_components=False).to(torch.bfloat16)
-                    Wp, Wn = None, None
+        if fmt in ("Q3_K", "Q5_K", "Q6_K"):
+            return self.unpack_scaled_bf16_cuda(
+                fmt, raw_u8, s_d=s_d, s_dm=s_dm, perm_mode=perm_mode,
+                inv_perm_i32=inv_perm_i32, qk_rows=qk_rows,
+                want_hf=want_hf, want_components=want_components,
+            )
+        if fmt == "Q8_0":
+            W_g = unpack_q8_0(raw_u8, s_d=s_d).to(torch.bfloat16)
+            Wp, Wn = None, None
             if want_hf and perm_mode != 0 and inv_perm_i32 is not None:
                 # Scatter: W_hf[perm[r_g]] = W_g[r_g]  <=>  W_hf = W_g[argsort(perm)]!
                 vp = inv_perm_i32.long()

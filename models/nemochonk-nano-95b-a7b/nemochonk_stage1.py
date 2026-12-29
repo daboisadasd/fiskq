@@ -48,7 +48,7 @@ DEFAULT_OUT_DIR = Path(os.environ.get("NEMOCHONK_OUT_DIR", "/content/out_nemocho
 
 
 def _sweeps_for(fmt: str) -> int:
-    if fmt in ("IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S"):
+    if fmt in ("IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S"):
         return 6
     if fmt in ("IQ3_XXS", "IQ3_S", "Q2_K", "Q3_K"):
         return 4

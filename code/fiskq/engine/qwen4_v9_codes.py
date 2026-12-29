@@ -39,6 +39,32 @@ def _unpack_k_scales_6bit(raw_u8: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
 
 
 @torch.no_grad()
+def extract_q2k_codes_and_steps(raw_u8: torch.Tensor, s_d: torch.Tensor | None = None):
+    """Returns (q [R, n_sb, 16, 16] int32 in 0..3, step [R, n_sb, 16, 1] float32)."""
+    R, n_sb, bb = raw_u8.shape
+    assert bb == 84
+    d = raw_u8[..., 80:82].contiguous().view(torch.float16).squeeze(-1).float()
+    if s_d is not None:
+        d = (d * s_d).clamp(-65504.0, 65504.0).to(torch.float16).float()
+    sc = (raw_u8[..., 0:16].to(torch.int32) & 0x0F).float()
+    step = (d.unsqueeze(-1) * sc).unsqueeze(-1)  # (R, n_sb, 16, 1)
+    qs = raw_u8[..., 16:80].to(torch.int32).view(R, n_sb, 2, 32)
+    sh = torch.tensor([0, 2, 4, 6], device=raw_u8.device, dtype=torch.int32).view(1, 1, 1, 4, 1)
+    q = ((qs.unsqueeze(3) >> sh) & 3).reshape(R, n_sb, 16, 16).contiguous()
+    return q, step
+
+
+@torch.no_grad()
+def write_q2k_codes(raw_u8: torch.Tensor, q: torch.Tensor, inplace: bool = False) -> torch.Tensor:
+    out = raw_u8 if inplace else raw_u8.clone()
+    R, n_sb = out.shape[:2]
+    qi = q.to(torch.int32).clamp(0, 3).view(R, n_sb, 2, 4, 32)
+    sh = torch.tensor([0, 2, 4, 6], device=out.device, dtype=torch.int32).view(1, 1, 1, 4, 1)
+    out[..., 16:80] = (qi << sh).sum(dim=3).reshape(R, n_sb, 64).to(torch.uint8)
+    return out
+
+
+@torch.no_grad()
 def extract_q3k_codes_and_steps(raw_u8: torch.Tensor, s_d: torch.Tensor | None = None):
     """Returns (q [R, n_sb, 16, 16] int32 in -4..3, step [R, n_sb, 16, 1] float32)."""
     R, n_sb, bb = raw_u8.shape

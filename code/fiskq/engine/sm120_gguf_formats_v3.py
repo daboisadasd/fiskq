@@ -316,6 +316,64 @@ extern "C" __global__ void scale_grad_bf16_k(
     }
 }
 
+extern "C" __global__ void scale_grad_bf16_sub_k(
+    const unsigned short* __restrict__ dW,
+    const unsigned short* __restrict__ base_a,
+    const unsigned short* __restrict__ base_b,
+    float* __restrict__ g_sub_a,
+    float* __restrict__ g_sub_b,
+    int n_sb_tot, int n_sub, int has_b
+) {
+    // 1 warp per QK_K=256 superblock -> 32 lanes x 1 uint4 (8 BF16 weights) = 256 weights in 1 coalesced LDG.E.128!
+    const int sb = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (sb >= n_sb_tot) return;
+    const int lane = threadIdx.x & 31;
+    const long long off4 = ((long long)sb * 256LL + (long long)lane * 8LL) >> 3;
+    const uint4 v_dw = reinterpret_cast<const uint4*>(dW)[off4];
+    const uint4 v_ba = reinterpret_cast<const uint4*>(base_a)[off4];
+    unsigned int dw_u[4] = {v_dw.x, v_dw.y, v_dw.z, v_dw.w};
+    unsigned int ba_u[4] = {v_ba.x, v_ba.y, v_ba.z, v_ba.w};
+    float acc_a = 0.0f, acc_b = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float dw0 = __uint_as_float((dw_u[k] & 0xFFFFu) << 16);
+        float dw1 = __uint_as_float(dw_u[k] & 0xFFFF0000u);
+        float a0  = __uint_as_float((ba_u[k] & 0xFFFFu) << 16);
+        float a1  = __uint_as_float(ba_u[k] & 0xFFFF0000u);
+        acc_a = fmaf(dw0, a0, fmaf(dw1, a1, acc_a));
+    }
+    if (has_b) {
+        const uint4 v_bb = reinterpret_cast<const uint4*>(base_b)[off4];
+        unsigned int bb_u[4] = {v_bb.x, v_bb.y, v_bb.z, v_bb.w};
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float dw0 = __uint_as_float((dw_u[k] & 0xFFFFu) << 16);
+            float dw1 = __uint_as_float(dw_u[k] & 0xFFFF0000u);
+            float b0  = __uint_as_float((bb_u[k] & 0xFFFFu) << 16);
+            float b1  = __uint_as_float(bb_u[k] & 0xFFFF0000u);
+            acc_b = fmaf(dw0, b0, fmaf(dw1, b1, acc_b));
+        }
+    }
+    // n_sub == 16 -> 2 lanes/subblock (shfl xor 1); n_sub == 8 -> 4 lanes/subblock (shfl xor 1, 2)
+    acc_a += __shfl_down_sync(0xffffffffu, acc_a, 1);
+    if (has_b) acc_b += __shfl_down_sync(0xffffffffu, acc_b, 1);
+    if (n_sub == 8) {
+        acc_a += __shfl_down_sync(0xffffffffu, acc_a, 2);
+        if (has_b) acc_b += __shfl_down_sync(0xffffffffu, acc_b, 2);
+        if ((lane & 3) == 0) {
+            int sub = lane >> 2;
+            g_sub_a[(long long)sb * 8LL + sub] = acc_a;
+            if (has_b) g_sub_b[(long long)sb * 8LL + sub] = acc_b;
+        }
+    } else {
+        if ((lane & 1) == 0) {
+            int sub = lane >> 1;
+            g_sub_a[(long long)sb * 16LL + sub] = acc_a;
+            if (has_b) g_sub_b[(long long)sb * 16LL + sub] = acc_b;
+        }
+    }
+}
+
 extern "C" __global__ void search_even_parity(
     const float* __restrict__ weights, const float* __restrict__ importance, const float* __restrict__ scales,
     const unsigned char* __restrict__ grid, void* indices, unsigned char* signs, float* nums, float* dens,
@@ -637,6 +695,119 @@ extern "C" __global__ void imatrix_search_iq1s(
     }
     num_p_out[gid] = np; den_p_out[gid] = dp;
     num_m_out[gid] = nm; den_m_out[gid] = dm;
+}
+
+// Blackwell Warp-Cooperative 4+4 Meet-in-the-Middle LUT IQ1_S Search (float2 LDS.64, 1-cycle uint4 LUT load, exact FP32!)
+extern "C" __global__ void imatrix_search_iq1s_lut(
+    const float* __restrict__ W_all,              // (d_out, d_in)
+    const float* __restrict__ H_diag,             // (d_in,)
+    const float* __restrict__ dl_all,             // (d_out, n_sb, 8)
+    const unsigned long long* __restrict__ d_grid,// (2048,) packed int8x8
+    const unsigned short* __restrict__ d_pairs,   // (2048,) precomputed lo|(hi<<8)
+    short* __restrict__ qidx_p_out,               // (d_out, n_sb, 32)
+    short* __restrict__ qidx_m_out,               // (d_out, n_sb, 32)
+    float* __restrict__ num_p_out,                // (d_out, n_sb, 32)
+    float* __restrict__ den_p_out,                // (d_out, n_sb, 32)
+    float* __restrict__ num_m_out,                // (d_out, n_sb, 32)
+    float* __restrict__ den_m_out,                // (d_out, n_sb, 32)
+    int d_out, int n_sb
+) {
+    __shared__ __align__(16) unsigned short s_pairs[2048];
+    __shared__ float2 s_c[8][8][3];
+    __shared__ float2 s_lut_lo[8][81];
+    __shared__ float2 s_lut_hi[8][81];
+
+    // 256 threads * 16 bytes (uint4) = 4096 bytes = all 2048 pairs in ONE LDG.E.128!
+    reinterpret_cast<uint4*>(s_pairs)[threadIdx.x] = reinterpret_cast<const uint4*>(d_pairs)[threadIdx.x];
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long long total_groups = (long long)d_out * n_sb * 32;
+    const long long gid0 = (long long)blockIdx.x * 32 + warp;
+
+    for (long long gid = gid0; gid < total_groups && gid < (long long)(blockIdx.x + 1) * 32; gid += 8) {
+        const int g_in_sb = (int)(gid & 31);
+        const long long sb_flat = gid >> 5;
+        const int sb_in_row = (int)(sb_flat % n_sb);
+        const int col_off = (sb_in_row * 32 + g_in_sb) * 8;
+
+        const float dl = fmaxf(dl_all[sb_flat * 8 + (g_in_sb >> 2)], 1e-8f);
+        const float dl2 = dl * dl;
+
+        float wj = 0.0f, ij = 0.0f;
+        if (lane < 8) {
+            wj = W_all[gid * 8 + lane];
+            ij = H_diag[col_off + lane];
+            float b = ij * dl2;
+            float ap = 2.0f * ij * dl * (0.125f * dl - wj);
+            float am = 2.0f * ij * dl * (-0.125f * dl - wj);
+            s_c[warp][lane][0] = make_float2(b - ap, b - am);
+            s_c[warp][lane][1] = make_float2(0.0f, 0.0f);
+            s_c[warp][lane][2] = make_float2(b + ap, b + am);
+        }
+        __syncwarp();
+
+        for (int k = lane; k < 81; k += 32) {
+            int d0 = k % 3; int t = k / 3;
+            int d1 = t % 3; t /= 3;
+            int d2 = t % 3; int d3 = t / 3;
+            float2 a0 = s_c[warp][0][d0], a1 = s_c[warp][1][d1], a2 = s_c[warp][2][d2], a3 = s_c[warp][3][d3];
+            float2 b0 = s_c[warp][4][d0], b1 = s_c[warp][5][d1], b2 = s_c[warp][6][d2], b3 = s_c[warp][7][d3];
+            s_lut_lo[warp][k] = make_float2((a0.x + a1.x) + (a2.x + a3.x), (a0.y + a1.y) + (a2.y + a3.y));
+            s_lut_hi[warp][k] = make_float2((b0.x + b1.x) + (b2.x + b3.x), (b0.y + b1.y) + (b2.y + b3.y));
+        }
+        __syncwarp();
+
+        const float2* lut_lo = s_lut_lo[warp];
+        const float2* lut_hi = s_lut_hi[warp];
+
+        float best_sp = 1e38f, best_sm = 1e38f;
+        int best_cp = 0, best_cm = 0;
+        #pragma unroll 4
+        for (int c = lane; c < 2048; c += 32) {
+            unsigned short pr = s_pairs[c];
+            float2 vl = lut_lo[pr & 0xFFu];
+            float2 vh = lut_hi[pr >> 8];
+            float sp = vl.x + vh.x;
+            float sm = vl.y + vh.y;
+            if (sp < best_sp) { best_sp = sp; best_cp = c; }
+            if (sm < best_sm) { best_sm = sm; best_cm = c; }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ovp = __shfl_xor_sync(0xffffffff, best_sp, off);
+            int   oip = __shfl_xor_sync(0xffffffff, best_cp, off);
+            if (ovp < best_sp || (ovp == best_sp && oip < best_cp)) { best_sp = ovp; best_cp = oip; }
+            float ovm = __shfl_xor_sync(0xffffffff, best_sm, off);
+            int   oim = __shfl_xor_sync(0xffffffff, best_cm, off);
+            if (ovm < best_sm || (ovm == best_sm && oim < best_cm)) { best_sm = ovm; best_cm = oim; }
+        }
+
+        float np = 0.0f, dp = 0.0f, nm = 0.0f, dm = 0.0f;
+        if (lane < 8) {
+            unsigned long long gp = d_grid[best_cp];
+            unsigned long long gm = d_grid[best_cm];
+            float yp = (float)(signed char)((gp >> (8 * lane)) & 0xFFULL) + 0.125f;
+            float ym = (float)(signed char)((gm >> (8 * lane)) & 0xFFULL) - 0.125f;
+            float iw = ij * wj;
+            np = iw * yp; dp = ij * yp * yp;
+            nm = iw * ym; dm = ij * ym * ym;
+        }
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            np += __shfl_xor_sync(0xffffffff, np, off);
+            dp += __shfl_xor_sync(0xffffffff, dp, off);
+            nm += __shfl_xor_sync(0xffffffff, nm, off);
+            dm += __shfl_xor_sync(0xffffffff, dm, off);
+        }
+        if (lane == 0) {
+            qidx_p_out[gid] = (short)best_cp;
+            qidx_m_out[gid] = (short)best_cm;
+            num_p_out[gid] = np; den_p_out[gid] = dp;
+            num_m_out[gid] = nm; den_m_out[gid] = dm;
+        }
+    }
 }
 
 // A1. Register-Resident Fused Q2_K Lloyd-Max imatrix Kernel (1 thread = 16 weights, all iters in registers!)
@@ -1433,7 +1604,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1s_superblock_cd_v3(
     int d_out, int d_in, int sb_idx, int n_sb,
     const unsigned char* __restrict__ active_rows
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ signed char s_grid_soa[8][2048];
     __shared__ float s_Q8[WARPS][8][8];
@@ -1761,7 +1932,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq2xxs_superblock_cd_v3(
     int d_out, int d_in, int sb_idx, int n_sb, int polish_signs,
     const unsigned char* __restrict__ active_rows
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ unsigned char s_grid_soa[8][256];
     __shared__ unsigned char s_ksigns[128];
@@ -2126,7 +2297,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq2xs_superblock_cd_v3(
     int d_out, int d_in, int sb_idx, int n_sb, int polish_signs,
     const unsigned char* __restrict__ active_rows
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ unsigned char s_grid_soa[8][512];
     __shared__ unsigned char s_ksigns[128];
@@ -2483,7 +2654,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq2s_superblock_cd_v3(
     int d_out, int d_in, int sb_idx, int n_sb,
     const unsigned char* __restrict__ active_rows
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ unsigned char s_grid_soa[8][1024];
     __shared__ float s_Q8[WARPS][8][8];
@@ -2822,7 +2993,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq3xxs_superblock_cd_v3(
     int d_out, int d_in, int sb_idx, int n_sb, int polish_signs,
     const unsigned char* __restrict__ active_rows
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ unsigned char s_grid_soa[4][256];
     __shared__ unsigned char s_ksigns[128];
@@ -3211,7 +3382,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq3s_superblock_cd_v3(
     const unsigned short* shortlist, const float* radii,
     const unsigned char* __restrict__ active_rows
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ unsigned char s_grid_soa[4][512];
     __shared__ float s_bufA[WARPS][8];
@@ -3574,7 +3745,7 @@ extern "C" __global__ __launch_bounds__(256, 3) void iq4xs_superblock_cd_v3(
     int d_out, int d_in, int sb_idx, int n_sb,
     const unsigned char* __restrict__ active_rows
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ float s_kv[16];
 
@@ -3804,7 +3975,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void q4k_superblock_cd_v3(
     int d_out, int d_in, int sb_idx, int n_sb,
     const unsigned char* __restrict__ active_rows
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ float s_v[WARPS][256];
 
@@ -4150,6 +4321,10 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
         i64_cpu = torch.tensor([x if x < (1 << 63) else x - (1 << 64) for x in iq1s_vals], dtype=torch.int64)
         self.d_grid1s_u64 = i64_cpu.to(device).contiguous()
         self.grid1s_f32 = i64_cpu.view(torch.int8).reshape(2048, 8).float().to(device).contiguous()
+        _t1s = i64_cpu.view(torch.int8).reshape(2048, 8).to(torch.int32) + 1
+        _lo_p = _t1s[:, 0] + 3 * (_t1s[:, 1] + 3 * (_t1s[:, 2] + 3 * _t1s[:, 3]))
+        _hi_p = _t1s[:, 4] + 3 * (_t1s[:, 5] + 3 * (_t1s[:, 6] + 3 * _t1s[:, 7]))
+        self.d_grid1s_pairs_u16 = (_lo_p | (_hi_p << 8)).to(torch.uint16).to(device).contiguous()
 
         self._grms_1s   = float((self.grid1s_f32 * self.grid1s_f32 + 0.125 * 0.125).mean().sqrt().item())
         self._grms_2xxs = float((self.grid2xxs_f32 * self.grid2xxs_f32).mean().sqrt().item())
@@ -4221,6 +4396,7 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                 ("fn_even_parity", b"search_even_parity"),
                 ("fn_even_parity84", b"search_even_parity84"),
                 ("fn_im_iq1s",   b"imatrix_search_iq1s"),
+                ("fn_im_iq1s_lut", b"imatrix_search_iq1s_lut"),
                 ("fn_im_q2k",    b"imatrix_q2k_subblocks"),
                 ("fn_im_q4k",    b"imatrix_q4k_subblocks"),
                 ("fn_rs_q2k",    b"imatrix_resnap_q2k"),
@@ -4239,6 +4415,7 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                 ("fn_iq4xs_v3",  b"iq4xs_superblock_cd_v3"),
                 ("fn_q4k_v3",    b"q4k_superblock_cd_v3"),
                 ("fn_scale_grad_bf16", b"scale_grad_bf16_k"),
+                ("fn_scale_grad_bf16_sub", b"scale_grad_bf16_sub_k"),
             ]
             for attr, sym in names:
                 fn = ctypes.c_void_p()
@@ -4264,7 +4441,40 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
 
     # ---- Fused SMEM / Register-Resident imatrix initializers (All 9 formats!) ----
     @torch.no_grad()
-    def _imatrix_iq1s_v3(self, W_fp32, H_diag, iters=3, return_stats=False):
+    def scale_grad_bf16_sub(self, dW: torch.Tensor, base_a: torch.Tensor, n_sub: int, base_b: torch.Tensor | None = None):
+        """1-pass uint4 LDG.E.128 BF16 sub-block dot product -> (g_sub_a, g_sub_b_or_None) of shape (nr, n_sb, n_sub)."""
+        assert n_sub in (8, 16) and dW.dtype == torch.bfloat16 and base_a.dtype == torch.bfloat16
+        dW_c = dW.contiguous()
+        ba_c = base_a.contiguous()
+        has_b = 1 if base_b is not None else 0
+        bb_c = base_b.contiguous() if base_b is not None else ba_c
+        nr, d_in = dW_c.shape
+        n_sb = d_in // QK_K
+        n_sb_tot = nr * n_sb
+        g_a = torch.empty((nr, n_sb, n_sub), device=dW_c.device, dtype=torch.float32)
+        g_b = torch.empty((nr, n_sb, n_sub), device=dW_c.device, dtype=torch.float32) if has_b else None
+        warps_per_blk = 8
+        grid = ((n_sb_tot + warps_per_blk - 1) // warps_per_blk, 1, 1)
+        block = (warps_per_blk * 32, 1, 1)
+        args = [
+            ctypes.c_uint64(dW_c.data_ptr()),
+            ctypes.c_uint64(ba_c.data_ptr()),
+            ctypes.c_uint64(bb_c.data_ptr()),
+            ctypes.c_uint64(g_a.data_ptr()),
+            ctypes.c_uint64(g_b.data_ptr() if g_b is not None else 0),
+            ctypes.c_int(n_sb_tot),
+            ctypes.c_int(n_sub),
+            ctypes.c_int(has_b),
+        ]
+        c_args = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
+        with torch.cuda.device(self.device):
+            stream = ctypes.c_void_p(torch.cuda.current_stream(self.device).cuda_stream)
+            rc = self.base_kernels.cuda.cuLaunchKernel(self.fn_scale_grad_bf16_sub, grid[0], 1, 1, block[0], 1, 1, 0, stream, c_args, None)
+        if rc != 0:
+            raise RuntimeError(f"scale_grad_bf16_sub_k failed rc={rc}")
+        return g_a, g_b
+
+    def _imatrix_iq1s_v3(self, W_fp32, H_diag, iters=3, return_stats=False, use_lut=True):
         dev = W_fp32.device
         d_out, d_in = W_fp32.shape
         n_sb = d_in // QK_K
@@ -4289,14 +4499,33 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
 
         for _ in range(iters):
             dl = (d.unsqueeze(-1) * (2.0 * ls + 1.0)).contiguous()
-            self._launch_1d(self.fn_im_iq1s, total_groups, [
-                ctypes.c_uint64(W_c.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
-                ctypes.c_uint64(dl.data_ptr()), ctypes.c_uint64(self.d_grid1s_u64.data_ptr()),
-                ctypes.c_uint64(qp.data_ptr()), ctypes.c_uint64(qm.data_ptr()),
-                ctypes.c_uint64(np_g.data_ptr()), ctypes.c_uint64(dp_g.data_ptr()),
-                ctypes.c_uint64(nm_g.data_ptr()), ctypes.c_uint64(dm_g.data_ptr()),
-                ctypes.c_int(d_out), ctypes.c_int(n_sb),
-            ])
+            if use_lut:
+                self._launch_1d(
+                    self.fn_im_iq1s_lut,
+                    ((total_groups + 31) // 32) * 256,
+                    [
+                        ctypes.c_uint64(W_c.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
+                        ctypes.c_uint64(dl.data_ptr()), ctypes.c_uint64(self.d_grid1s_u64.data_ptr()),
+                        ctypes.c_uint64(self.d_grid1s_pairs_u16.data_ptr()),
+                        ctypes.c_uint64(qp.data_ptr()), ctypes.c_uint64(qm.data_ptr()),
+                        ctypes.c_uint64(np_g.data_ptr()), ctypes.c_uint64(dp_g.data_ptr()),
+                        ctypes.c_uint64(nm_g.data_ptr()), ctypes.c_uint64(dm_g.data_ptr()),
+                        ctypes.c_int(d_out), ctypes.c_int(n_sb),
+                    ],
+                )
+            else:
+                self._launch_1d(
+                    self.fn_im_iq1s,
+                    total_groups,
+                    [
+                        ctypes.c_uint64(W_c.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
+                        ctypes.c_uint64(dl.data_ptr()), ctypes.c_uint64(self.d_grid1s_u64.data_ptr()),
+                        ctypes.c_uint64(qp.data_ptr()), ctypes.c_uint64(qm.data_ptr()),
+                        ctypes.c_uint64(np_g.data_ptr()), ctypes.c_uint64(dp_g.data_ptr()),
+                        ctypes.c_uint64(nm_g.data_ptr()), ctypes.c_uint64(dm_g.data_ptr()),
+                        ctypes.c_int(d_out), ctypes.c_int(n_sb),
+                    ],
+                )
             num_p = np_g.view(d_out, n_sb, 8, 4).sum(dim=-1)
             den_p = dp_g.view(d_out, n_sb, 8, 4).sum(dim=-1).clamp(min=1e-20)
             num_m = nm_g.view(d_out, n_sb, 8, 4).sum(dim=-1)

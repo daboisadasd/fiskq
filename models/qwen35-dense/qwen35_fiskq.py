@@ -60,6 +60,7 @@ for p in (
 
 from fiskq import multi_gpu as mgpu
 from fiskq import v11_upgrades as v11
+from fiskq import v22_gsq_rco as v22
 from fiskq.engine import nvrtc_nvfp4 as nv4
 
 if torch.cuda.is_available():
@@ -90,13 +91,14 @@ QWEN35_9B_TIERS = {
 }
 REF_BF16_GB = 17.92
 
-DENSE_IQ_FORMATS = ["IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K", "IQ3_XXS", "Q3_K", "IQ3_S", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
+DENSE_IQ_FORMATS = ["IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K", "IQ3_XXS", "Q3_K", "IQ3_S", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 DENSE_K_FORMATS  = ["Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 ATTN_KV_FORMATS  = ["Q5_K", "Q6_K", "Q8_0"]  # tiny KV projections — protect at high precision!
 EMBD_FORMATS     = ["IQ3_S", "Q3_K", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 EMBD_K_FORMATS   = ["Q3_K", "Q4_K", "Q5_K", "Q6_K", "Q8_0"]
 
 _RATE_DIST = {
+    "IQ1_S": 0.1350, "IQ1_M": 0.1050,
     "IQ2_XXS": 0.0680, "IQ2_XS": 0.0495, "IQ2_S": 0.0365, "Q2_K": 0.0410,
     "IQ3_XXS": 0.0195, "Q3_K": 0.0155, "IQ3_S": 0.0128,
     "IQ4_XS": 0.0046, "Q4_K": 0.0038, "Q5_K": 0.00105, "Q6_K": 0.00027, "Q8_0": 0.000032,
@@ -121,6 +123,7 @@ SSM_FROZEN_SFX = (
 )
 
 SB_SCALE_LAYOUT = {
+    "IQ1_S":   (0, None),
     "IQ1_M":   (-1, None),
     "IQ2_XXS": (0, None),
     "IQ2_XS":  (0, None),
@@ -1084,6 +1087,13 @@ def solve_mckp_tier(sens_path: Path, tier_name: str, target_gb: float, k_only: b
     budget_bytes = int(target_gb * 1e9) - fixed_bytes
     assert budget_bytes > 0, f"Target {target_gb} GB smaller than fixed overhead {fixed_bytes/1e9:.2f} GB"
 
+    # V22 Model-Agnostic Tiny-GQA Q8_0 KV Floor (pins tiny attn_k/attn_v to Q8_0 when <= 1.0% of budget)
+    _kv_meta = {k: {"shape": tensors[k]["shape"], "dkl": tensors[k]["dkl"]} for k in tensors if tensors[k].get("group") == "attn_kv"}
+    _kv_q8_locked, _ = v22.apply_tiny_kv_q8_floor(
+        _kv_meta, int(target_gb * 1e9),
+        lambda sh, f: int(sh[0] * sh[1] * (34 if f == "Q8_0" else q4f.FORMAT_META_QWEN4[f]["bytes"]) // (32 if f == "Q8_0" else QK_K)),
+        max_budget_frac=0.010,
+    )
     # Build convex-hull marginal efficiency items per tensor (exact MCKP Lagrange relaxation)
     names = sorted(tensors.keys())
     opts: dict[str, list[tuple[str, int, float]]] = {}
@@ -1092,6 +1102,9 @@ def solve_mckp_tier(sens_path: Path, tier_name: str, target_gb: float, k_only: b
         grp = info["group"]
         dkl_m = info["dkl"]
         byt_m = info["bytes"]
+        if k in _kv_q8_locked and "Q8_0" in dkl_m and "Q8_0" in byt_m:
+            opts[k] = [("Q8_0", int(byt_m["Q8_0"]), float(dkl_m["Q8_0"]))]
+            continue
         if grp == "embd":
             allowed = EMBD_K_FORMATS if k_only else EMBD_FORMATS
         elif grp == "attn_kv":
@@ -1190,7 +1203,8 @@ def run_stage1_tier(
     scale_mul_map: dict[str, torch.Tensor] | None = None,
     out_gguf_override: Path | None = None,
     brecq_window: int = 2,
-    brecq_steps: int = 20,
+    brecq_steps: int = 24,
+    use_gsq: bool = True,
 ) -> Path:
     t0 = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1265,6 +1279,8 @@ def run_stage1_tier(
     brecq_mb = 2 if vram_gb < 20.0 else 8
     cur_layer_raw_cpu: dict[str, torch.Tensor] = {}
     cur_layer_fmt_map: dict[str, str] = {}
+    cur_layer_w_fp_cpu: dict[str, torch.Tensor] = {}
+    cur_layer_h_diag_cpu: dict[str, torch.Tensor] = {}
     prev_brecq: dict[str, Any] | None = None
     brecq_wins = 0
 
@@ -1286,6 +1302,9 @@ def run_stage1_tier(
             sub = ".".join(tname.split(".")[2:])
             cur_layer_raw_cpu[sub] = r_cpu
             cur_layer_fmt_map[sub] = fmt
+            if use_gsq:
+                cur_layer_w_fp_cpu[sub] = W_eff.to(torch.bfloat16).cpu()
+                cur_layer_h_diag_cpu[sub] = Hd.detach().cpu()
         return wq
 
     def _quant_proj_group(il_g: int, projs: list[str], w_fp_map: dict[str, torch.Tensor], w_q_map: dict[str, torch.Tensor], Hr: torch.Tensor, Hd: torch.Tensor, Heff: torch.Tensor) -> None:
@@ -1358,6 +1377,8 @@ def run_stage1_tier(
         t_l = time.time()
         cur_layer_raw_cpu = {}
         cur_layer_fmt_map = {}
+        cur_layer_w_fp_cpu = {}
+        cur_layer_h_diag_cpu = {}
         x_q_in_full = X_q.clone() if eff_brecq_win >= 2 else None
         x_q_in_sub = X_q[: brecq_fit_n + brecq_chk_n].clone() if eff_brecq_win >= 1 else None
         w_fp_cpu = next_layer_fut.result()
@@ -1588,12 +1609,22 @@ def run_stage1_tier(
             y_fit_b = X_fp[:brecq_fit_n]
             x_chk_b = x_q_in_sub[brecq_fit_n : brecq_fit_n + brecq_chk_n]
             y_chk_b = X_fp[brecq_fit_n : brecq_fit_n + brecq_chk_n]
-            st_1l = brecq_steps if (eff_brecq_win == 1 or il == 0) else max(8, brecq_steps // 2)
-            cur_raw_u, _, cur_norms_dev, acc_1l, _, _ = v11.brecq_reconstruct_block_s1(
-                eng, _fwd_q35_cur, cur_layer_raw_cpu, cur_layer_fmt_map, cur_fixed_cpu, cur_norm_keys,
-                x_fit_b, y_fit_b, x_chk_b, y_chk_b,
-                device=dev, steps=st_1l, micro_bs=brecq_mb,
-            )
+            st_1l = brecq_steps if (eff_brecq_win == 1 or il == 0 or use_gsq) else max(8, brecq_steps // 2)
+            if use_gsq:
+                cur_raw_u, _, cur_norms_dev, acc_1l, _, _ = v22.gsq_reconstruct_block_s1(
+                    eng, _fwd_q35_cur, cur_layer_raw_cpu, cur_layer_fmt_map, cur_fixed_cpu, cur_norm_keys,
+                    x_fit_b, y_fit_b, x_chk_b, y_chk_b,
+                    w_fp_map=cur_layer_w_fp_cpu, h_diag_map=cur_layer_h_diag_cpu,
+                    device=dev, steps=st_1l, micro_bs=brecq_mb,
+                )
+            else:
+                cur_raw_u, _, cur_norms_dev, acc_1l, _, _ = v11.brecq_reconstruct_block_s1(
+                    eng, _fwd_q35_cur, cur_layer_raw_cpu, cur_layer_fmt_map, cur_fixed_cpu, cur_norm_keys,
+                    x_fit_b, y_fit_b, x_chk_b, y_chk_b,
+                    device=dev, steps=st_1l, micro_bs=brecq_mb,
+                )
+            cur_layer_w_fp_cpu = {}
+            cur_layer_h_diag_cpu = {}
             brecq_did_upd = False
             brecq_upd_prev = False
             if acc_1l:
@@ -1804,7 +1835,7 @@ class _ApplyScale2Fn(torch.autograd.Function):
 class _ApplySubblockSTEFn(torch.autograd.Function):
     """Memory-lean V19 STE forward/backward for combined super-block (s_d, s_dm) + sub-block (ls, ms)."""
     @staticmethod
-    def forward(ctx, wp_or_w: torch.Tensor, wn: torch.Tensor | None, s_d: torch.Tensor, s_dm: torch.Tensor | None, sub_ste: v11.SubblockSTEState, shape_pt: tuple[int, ...]):
+    def forward(ctx, wp_or_w: torch.Tensor, wn: torch.Tensor | None, s_d: torch.Tensor, s_dm: torch.Tensor | None, sub_ste: v11.SubblockSTEState, shape_pt: tuple[int, ...], eng=None):
         n_rows = 1
         for d in shape_pt[:-1]:
             n_rows *= d
@@ -1820,13 +1851,14 @@ class _ApplySubblockSTEFn(torch.autograd.Function):
             out[r0:r1] = sub_ste.apply_chunk(
                 w_2d[r0:r1], (wn_2d[r0:r1] if wn_2d is not None else None),
                 sd_2d[r0:r1], (sm_2d[r0:r1] if sm_2d is not None else None),
-                r0, r1, detached=True,
+                r0, r1, detached=True, eng=eng,
             )
         ctx.save_for_backward(w_2d, (wn_2d if wn_2d is not None else torch.empty(0, device=wp_or_w.device)), s_d, (s_dm if s_dm is not None else torch.empty(0, device=wp_or_w.device)))
         ctx.has_wn = (wn_2d is not None and s_dm is not None)
         ctx.sub_ste = sub_ste
         ctx.n_rows = n_rows
         ctx.cols = cols
+        ctx.eng = eng
         return out.view(*shape_pt)
 
     @staticmethod
@@ -1844,14 +1876,14 @@ class _ApplySubblockSTEFn(torch.autograd.Function):
             r1 = min(r0 + chunk, n_rows)
             sub_ste.accumulate_grads_chunk(
                 g_2d[r0:r1], w_2d[r0:r1], (wn_2d[r0:r1] if has_wn else None),
-                s_d, (s_dm if has_wn else None), r0, r1, g_sd, g_sm,
+                s_d, (s_dm if has_wn else None), r0, r1, g_sd, g_sm, eng=ctx.eng,
             )
         g_sd = g_sd.view_as(s_d)
         g_sd.mul_((s_d >= 0.5) & (s_d <= 2.0))
         if has_wn and g_sm is not None:
             g_sm = g_sm.view_as(s_dm)
             g_sm.mul_((s_dm >= 0.5) & (s_dm <= 2.0))
-        return None, None, g_sd, g_sm, None, None
+        return None, None, g_sd, g_sm, None, None, None
 
 
 class QuantWeightWrapper:
@@ -2012,7 +2044,7 @@ class QuantWeightWrapper:
                             w[r0:r1] = self.eng.unpack_scaled_bf16_any(self.fmt, raw_g[r0:r1])[0]
                 w = w.view(*self.shape_pt)
         if self.sub_ste is not None and self.sub_ste.enabled and self.s_d is not None:
-            return _ApplySubblockSTEFn.apply((wp if use_split else w), (wn if use_split else None), self.s_d, (self.s_dm if use_split else None), self.sub_ste, self.shape_pt)
+            return _ApplySubblockSTEFn.apply((wp if use_split else w), (wn if use_split else None), self.s_d, (self.s_dm if use_split else None), self.sub_ste, self.shape_pt, self.eng)
         if use_split:
             return _ApplyScale2Fn.apply(wp, wn, self.s_d, self.s_dm, self.shape_pt)
         if self.s_d is None:

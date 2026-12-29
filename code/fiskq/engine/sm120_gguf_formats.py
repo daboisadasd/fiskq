@@ -120,7 +120,7 @@ extern "C" __global__ void iq4xs_superblock_cd_strided(
     const float* __restrict__ d_kv4,         // (16,) kvalues_iq4nl as float
     int d_out, int d_in, int sb_idx, int n_sb
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ float s_kv[16];
 
@@ -343,7 +343,7 @@ extern "C" __global__ void iq3s_superblock_cd_strided(
     const unsigned int* __restrict__ d_grid, // (512,) packed uint32 iq3s_grid
     int d_out, int d_in, int sb_idx, int n_sb
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ unsigned char s_grid[512][4];
     __shared__ float s_bufA[WARPS][8];
@@ -702,7 +702,7 @@ extern "C" __global__ void iq2s_superblock_cd_strided(
     const unsigned long long* __restrict__ d_grid,// (1024,) packed uint64 iq2s_grid
     int d_out, int d_in, int sb_idx, int n_sb
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ unsigned char s_grid8[1024][8];
     __shared__ float s_Q8[WARPS][8][8];

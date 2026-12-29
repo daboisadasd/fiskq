@@ -125,7 +125,7 @@ extern "C" __global__ void iq2xxs_superblock_cd_strided(
     const unsigned char* __restrict__ d_ksigns,   // (128,) ksigns_iq2xs
     int d_out, int d_in, int sb_idx, int n_sb
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ unsigned char s_grid8[256][8];
     __shared__ unsigned char s_ksigns[128];
@@ -501,7 +501,7 @@ extern "C" __global__ void iq2xs_superblock_cd_strided(
     const unsigned char* __restrict__ d_ksigns,   // (128,) ksigns_iq2xs
     int d_out, int d_in, int sb_idx, int n_sb
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ unsigned char s_grid8[512][8];
     __shared__ unsigned char s_ksigns[128];
@@ -869,7 +869,7 @@ extern "C" __global__ void q4k_superblock_cd_strided(
     float* __restrict__ D_out,               // (d_out, 256)
     int d_out, int d_in, int sb_idx, int n_sb
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
 
     const int tid     = threadIdx.x;

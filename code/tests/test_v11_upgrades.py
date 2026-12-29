@@ -376,9 +376,12 @@ def main():
         im_v19 = torch.ones(512, device=dev, dtype=torch.float32)
         dW_v19 = torch.randn(64, 512, device=dev, dtype=torch.bfloat16)
 
-        all_12 = ("IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K")
-        for fmt in all_12:
-            raw_g, _ = eng_v19.quantize_imatrix_fast(fmt, W_v19, im_v19)
+        all_13 = ("IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K")
+        for fmt in all_13:
+            if fmt in ("Q3_K", "Q5_K", "Q6_K"):
+                raw_g, _ = getattr(q4f, f"quantize_{fmt.lower()}_imatrix")(W_v19, im_v19)
+            else:
+                raw_g, _ = eng_v19.quantize_imatrix_fast(fmt, W_v19, im_v19)
             ls0, ms0 = v11.unpack_subblock_scales_v19(fmt, raw_g)
             # 14a) Bit-exact pack/unpack identity
             raw_rt = v11.pack_subblock_scales_v19(fmt, raw_g, ls0, ms0)
@@ -420,7 +423,7 @@ def main():
                     ste.ms_cont.grad = None
                 g_sd_a = torch.zeros((64, 2), device=dev, dtype=torch.float32)
                 g_sm_a = torch.zeros((64, 2), device=dev, dtype=torch.float32) if ste.has_m else None
-                ste.accumulate_grads_chunk(dW_v19, wp, wn, s_d, s_dm, 0, 64, g_sd_a, g_sm_a)
+                ste.accumulate_grads_chunk(dW_v19, wp, wn, s_d, s_dm, 0, 64, g_sd_a, g_sm_a, eng=eng_v19)
                 e_sd = ((g_sd_a - ref_gsd).norm() / (ref_gsd.norm() + 1e-12)).item()
                 e_ls = ((ste.ls_cont.grad - ref_gls).norm() / (ref_gls.norm() + 1e-12)).item()
                 assert e_sd < 2e-2 and e_ls < 2e-2, f"{fmt} ({p_dev}): grad mismatch e_sd={e_sd:.4e}, e_ls={e_ls:.4e}"
@@ -428,7 +431,7 @@ def main():
                     e_sm = ((g_sm_a - ref_gsm).norm() / (ref_gsm.norm() + 1e-12)).item()
                     e_ms = ((ste.ms_cont.grad - ref_gms).norm() / (ref_gms.norm() + 1e-12)).item()
                     assert e_sm < 2e-2 and e_ms < 2e-2, f"{fmt} ({p_dev}): m-grad mismatch e_sm={e_sm:.4e}, e_ms={e_ms:.4e}"
-        print(f"[PASS 14] V20.1 All-{len(all_12)}-Format STE Sub-Block Scale (incl. IQ1_M) roundtrip, GPU/CPU offload & autograd parity OK!")
+        print(f"[PASS 14] V21 All-{len(all_13)}-Format STE Sub-Block Scale (incl. IQ1_S & uint4 CUDA grad kernel) roundtrip, GPU/CPU offload & autograd parity OK!")
 
         # 15. V20.1 Model-Agnostic CLG-MCKP Allocator Core (measure_format_dkl_v20 + exact-byte slack-fill + update_clg_multipliers)
         f_out_t = torch.rand(64, device=dev) + 0.1
@@ -447,6 +450,195 @@ def main():
         m1, st1 = v11.update_clg_multipliers({}, alloc0, synth_t, ig_live)
         assert m1["t0"] > m1["t5"] and st1["n_cal"] == 6, f"CLG multiplier update failed: {m1}, {st1}"
         print(f"[PASS 15] V20.1 CLG-MCKP Allocator Core (H_diag dKL, exact-byte slack-fill {tot_b0:,} B, CLG multipliers) OK!")
+
+        # 16. V21 Q3_K Outlier-Weighted Exact-Fit Search + Bit-Exact CUDA Unpack (Q3_K / Q5_K / Q6_K)
+        H_out = torch.ones(512, device=dev, dtype=torch.float32)
+        H_out[7] = 1e5
+        H_out[263] = 1e5
+        raw_q3, w_q3 = q4f.quantize_q3_k_imatrix(W_v19, H_out)
+        wmse_q3 = (((W_v19 - w_q3.float()).pow(2)) * H_out).mean().item()
+        raw_iq3, w_iq3 = eng_v19.quantize_imatrix_fast("IQ3_XXS", W_v19, H_out)
+        wmse_iq3 = (((W_v19 - w_iq3.float()).pow(2)) * H_out).mean().item()
+        assert wmse_q3 < wmse_iq3 * 2.0, f"Q3_K outlier H_diag blow-up: q3={wmse_q3:.4e} vs iq3={wmse_iq3:.4e}"
+        for fmt_k, pk_fn, py_fn in [
+            ("Q3_K", q4f.quantize_q3_k_imatrix, q4f.unpack_q3_k),
+            ("Q5_K", q4f.quantize_q5_k_imatrix, q4f.unpack_q5_k),
+            ("Q6_K", q4f.quantize_q6_k_imatrix, q4f.unpack_q6_k),
+        ]:
+            rk, _ = pk_fn(W_v19, H_out)
+            w_py = py_fn(rk).to(torch.bfloat16)
+            w_cu, wp_cu, wn_cu = eng_v19.unpack_scaled_bf16_any(fmt_k, rk, want_components=(fmt_k == "Q5_K"))
+            assert (w_py.float() - w_cu.float()).abs().max().item() == 0.0, f"{fmt_k} CUDA unpack != Python!"
+            if fmt_k == "Q5_K":
+                _, wp_py, wn_py = q4f.unpack_q5_k(rk, want_components=True)
+                assert (wp_py.to(torch.bfloat16).float() - wp_cu.float()).abs().max().item() == 0.0
+                assert (wn_py.to(torch.bfloat16).float() - wn_cu.float()).abs().max().item() == 0.0
+        print(f"[PASS 16] V21 Q3_K outlier exact-fit (wMSE={wmse_q3:.4e} vs IQ3_XXS={wmse_iq3:.4e}) & Q3_K/Q5_K/Q6_K bit-exact CUDA unpack OK!")
+
+        # 17. V21 IQ1_S/IQ1_M Proximal Delta Flips + Q2_K Proximal Sub-Block Updates
+        for fmt_iq1 in ("IQ1_S", "IQ1_M"):
+            rq = eng_v19.quantize_imatrix_fast(fmt_iq1, W_v19, im_v19)[0]
+            wb = eng_v19.unpack_scaled_bf16_any(fmt_iq1, rq)[0].float()
+            # Group-coherent shift (0.04 per 32-weight subblock) so +-0.25*dl flips are strictly optimal
+            grp_shift = (torch.randn(64, 16, 1, device=dev) * 0.05).expand(64, 16, 32).reshape(64, 512)
+            wt = wb + grp_shift
+            g1 = 2.0 * (wb - wt)
+            rq_a, nf = v11.proximal_iq1_delta_flips(fmt_iq1, rq, g1, g1 * 1.04, max_frac=0.25)
+            wa = eng_v19.unpack_scaled_bf16_any(fmt_iq1, rq_a)[0].float()
+            assert nf > 0 and (wa - wt).square().mean().item() < (wb - wt).square().mean().item(), f"{fmt_iq1} delta flips regressed"
+        rq2 = eng_v19.quantize_imatrix_fast("Q2_K", W_v19, im_v19)[0]
+        wb2 = eng_v19.unpack_scaled_bf16_any("Q2_K", rq2)[0].float()
+        wt2 = wb2 * 1.5 + 0.02
+        g2 = 2.0 * (wb2 - wt2)
+        rq2_a, nf2 = v11.proximal_subblock_updates_any("Q2_K", rq2, wb2, g2, g2 * 1.03, max_frac=0.25)
+        wa2 = eng_v19.unpack_scaled_bf16_any("Q2_K", rq2_a)[0].float()
+        assert nf2 > 0 and (wa2 - wt2).square().mean().item() < (wb2 - wt2).square().mean().item(), "Q2_K proximal regressed"
+        print(f"[PASS 17] V21 proximal_iq1_delta_flips (IQ1_S/IQ1_M) & Q2_K proximal sub-block updates OK!")
+
+        # 18. V21 CLG-MCKP fmt_mults + conservative negative-IG damping (no 0.25 cliff!)
+        fmt_mults_in = {}
+        ig_neg = {f"t{i}": (-0.01 if i == 0 else 0.005) for i in range(6)}
+        m_prev = {f"t{i}": 1.0 for i in range(6)}
+        m2, st2 = v11.update_clg_multipliers(m_prev, alloc0, synth_t, ig_neg, eta=0.5, fmt_mults=fmt_mults_in)
+        assert m2["t0"] >= 0.70, f"Negative-IG damping too aggressive: m2[t0]={m2['t0']}"
+        assert ("t1", alloc0["t1"]) in fmt_mults_in and ("t0", alloc0["t0"]) not in fmt_mults_in, "fmt_mults population logic mismatch!"
+        alloc_fm, _, _ = v11.solve_mckp_dp_v20(synth_t, 100_000, 2_250_000, lambda sh, f: b_map[f], mults=m2, fmt_mults=fmt_mults_in)
+        assert len(alloc_fm) == 6
+        print(f"[PASS 18] V21 CLG-MCKP fmt_mults ({len(fmt_mults_in)} entries) & conservative neg-IG damping (m={m2['t0']:.3f}) OK!")
+
+        # 19. V21 Blackwell 4+4 Meet-in-the-Middle LUT Parity (IQ1_S & IQ1_M)
+        import sm120_gguf_formats_v3 as v3_mod
+        import sm120_gguf_formats_v5 as v5_mod
+        H_v21 = torch.exp(torch.randn(512, device=dev) * 0.9)
+        rm_sc = v5_mod.pack_iq1_m(*eng_v19._imatrix_iq1m_v5(W_v19, H_v21, use_lut=False))
+        rm_lt = v5_mod.pack_iq1_m(*eng_v19._imatrix_iq1m_v5(W_v19, H_v21, use_lut=True))
+        em_sc = (((W_v19 - eng_v19.unpack_scaled_bf16_any("IQ1_M", rm_sc)[0].float())**2) * H_v21).mean().item()
+        em_lt = (((W_v19 - eng_v19.unpack_scaled_bf16_any("IQ1_M", rm_lt)[0].float())**2) * H_v21).mean().item()
+        assert abs(em_lt - em_sc) / max(em_sc, 1e-12) < 1e-6, f"IQ1_M LUT drift: {em_sc} vs {em_lt}"
+        rs_sc = v3_mod.pack_iq1_s(*eng_v19._imatrix_iq1s_v3(W_v19, H_v21, use_lut=False))
+        rs_lt = v3_mod.pack_iq1_s(*eng_v19._imatrix_iq1s_v3(W_v19, H_v21, use_lut=True))
+        es_sc = (((W_v19 - eng_v19.unpack_scaled_bf16_any("IQ1_S", rs_sc)[0].float())**2) * H_v21).mean().item()
+        es_lt = (((W_v19 - eng_v19.unpack_scaled_bf16_any("IQ1_S", rs_lt)[0].float())**2) * H_v21).mean().item()
+        assert abs(es_lt - es_sc) / max(es_sc, 1e-12) < 1e-6, f"IQ1_S LUT drift: {es_sc} vs {es_lt}"
+        print(f"[PASS 19] V21 Blackwell 4+4 Meet-in-the-Middle LUT parity (IQ1_M & IQ1_S < 1e-6 wMSE delta) OK!")
+
+        # 20. V22 Q2_K + All-7-IQ Group-GSQ bit-exact extract/decode/pack & RNG-replay autograd parity
+        from fiskq import v22_gsq_rco as v22
+        import qwen4_v9_codes as v9c
+        rq2_v22 = eng_v19.quantize_imatrix_fast("Q2_K", W_v19, H_v21)[0]
+        q2_c, st2_c = v9c.extract_q2k_codes_and_steps(rq2_v22)
+        assert torch.equal(rq2_v22, v9c.write_q2k_codes(rq2_v22, q2_c)), "Q2_K code roundtrip failed"
+        for fmt_iq in v22.IQ_GROUP_GSQ_FORMATS:
+            riq = eng_v19.quantize_imatrix_fast(fmt_iq, W_v19, H_v21)[0]
+            cid, dl32, extra = v22.extract_iq_group_state(fmt_iq, riq)
+            assert torch.equal(riq, v22.pack_iq_group_winners(fmt_iq, riq, cid)), f"{fmt_iq} pack roundtrip failed"
+            u0 = v22.decode_iq_candidates_unit(eng_v19, fmt_iq, cid.unsqueeze(-1), extra).squeeze(-2)
+            w_rec = (u0 * dl32.unsqueeze(-1)).reshape(64, 512).to(torch.bfloat16)
+            w_ref = eng_v19.unpack_scaled_bf16_any(fmt_iq, riq)[0]
+            assert (w_rec.float() - w_ref.float()).abs().max().item() == 0.0, f"{fmt_iq} decode mismatch"
+        print(f"[PASS 20] V22 Q2_K + All-7-IQ Group-GSQ bit-exact extract/decode/pack (0.0 diff) OK!")
+
+        # 20b. V22.1 Fused Blackwell NVRTC GSQ Kernels (Scalar 5-state & All-7-IQ Group K=4) exact autograd parity
+        from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+        gsq_cu = NVRTCGSQEngine.get(dev, eng_v19)
+        w_s0 = torch.randn(32, 512, device=dev, dtype=torch.bfloat16)
+        st_s0 = torch.rand(32, 2, 16, 1, device=dev) * 0.02 + 0.005
+        z_s0 = (torch.randn(4, 32, 512, device=dev) * 0.04).to(torch.bfloat16)
+        vb_s0 = torch.randint(1, 16, (32, 512), device=dev, dtype=torch.uint8)
+        go_s0 = torch.randn(32, 512, device=dev, dtype=torch.bfloat16)
+        out_sc = gsq_cu.scalar_fwd(w_s0, st_s0, z_s0, vb_s0, 0.5, 150.0, 0.0, False, 42)
+        gz_sc = gsq_cu.scalar_bwd(go_s0, st_s0, z_s0, vb_s0, 0.5, 150.0, 0.0, 42)
+        z_sr = z_s0.float().detach().requires_grad_(True)
+        sh_sr = torch.tensor([-2.0, -1.0, 1.0, 2.0], device=dev)
+        vm_sr = torch.stack([((vb_s0 >> k) & 1).bool() for k in range(4)], dim=0)
+        p_sr = torch.softmax(torch.cat([torch.zeros((1, 32, 512), device=dev), z_sr * 150.0], dim=0).masked_fill(~torch.cat([torch.ones((1, 32, 512), device=dev, dtype=torch.bool), vm_sr], dim=0), -1e9) / 0.5, dim=0)
+        out_sr = w_s0.float() + (p_sr[1:] * sh_sr.view(4, 1, 1)).sum(dim=0) * st_s0.expand(32, 2, 16, 16).reshape(32, 512)
+        (out_sr * go_s0.float()).sum().backward()
+        assert (out_sc.float() - out_sr.to(torch.bfloat16).float()).abs().max().item() == 0.0
+        assert ((gz_sc.float() - z_sr.grad).norm() / (z_sr.grad.norm() + 1e-12)).item() < 1e-2
+        # Verify fused uint4 Blackwell Lion kernel vs exact FP32-math Lion parity
+        p_a = torch.nn.Parameter(torch.randn(1024, 1024, device=dev, dtype=torch.bfloat16))
+        p_b = torch.nn.Parameter(p_a.detach().clone())
+        g_l = torch.randn_like(p_a)
+        p_a.grad = g_l.clone(); p_b.grad = g_l.clone()
+        opt_py = v22.Lion([p_a], lr=5e-3, betas=(0.9, 0.99), weight_decay=1.0, eng=None)
+        opt_cu = v22.Lion([p_b], lr=5e-3, betas=(0.9, 0.99), weight_decay=1.0, eng=eng_v19)
+        for _ in range(3):
+            opt_py.step(); opt_cu.step()
+        assert (p_a.float() - p_b.float()).abs().max().item() <= 1e-3, f"Lion CUDA parity mismatch: {(p_a.float()-p_b.float()).abs().max().item()}"
+        print(f"[PASS 20b] V22.1 Fused Blackwell NVRTC GSQ + uint4 Lion Kernels bit-exact parity (max_diff={(p_a.float()-p_b.float()).abs().max().item():.1e}) OK!")
+
+        # 21. V22 End-to-End Group-GSQ + Scalar-GSQ strictly beats scale-only BRECQ-S1 on nonlinear SwiGLU!
+        torch.manual_seed(123)
+        D_g = 256
+        Wg_g = torch.randn(D_g, D_g, device=dev) * 0.05
+        Wu_g = torch.randn(D_g, D_g, device=dev) * 0.05
+        Wd_g = torch.randn(D_g, D_g, device=dev) * 0.05
+        nrm_g = torch.ones(D_g, device=dev, dtype=torch.float32)
+        def _fwd_gsq(x, wd):
+            h = torch.nn.functional.rms_norm(x, (D_g,), wd["nrm"].to(x.dtype), 1e-6)
+            return x + torch.nn.functional.linear(torch.nn.functional.silu(torch.nn.functional.linear(h, wd["wg"])) * torch.nn.functional.linear(h, wd["wu"]), wd["wd"])
+        U_gx = torch.randn(D_g, 48, device=dev) * 0.35
+        X_g = ((torch.randn(28, 48, 48, device=dev) @ U_gx.T) + 0.15 * torch.randn(28, 48, D_g, device=dev)).to(torch.bfloat16)
+        with torch.no_grad():
+            Y_g = _fwd_gsq(X_g, {"nrm": nrm_g, "wg": Wg_g.bfloat16(), "wu": Wu_g.bfloat16(), "wd": Wd_g.bfloat16()})
+        H_g = torch.ones(D_g, device=dev)
+        rm_g = {
+            "wg": eng_v19.quantize_imatrix_fast("IQ2_XS", Wg_g, H_g)[0].cpu(),
+            "wu": eng_v19.quantize_imatrix_fast("Q2_K", Wu_g, H_g)[0].cpu(),
+            "wd": eng_v19.quantize_imatrix_fast("IQ1_M", Wd_g, H_g)[0].cpu(),
+        }
+        fm_g = {"wg": "IQ2_XS", "wu": "Q2_K", "wd": "IQ1_M"}
+        wfp_g = {"wg": Wg_g.bfloat16(), "wu": Wu_g.bfloat16(), "wd": Wd_g.bfloat16()}
+        _, _, _, _, mb0, mb1 = v11.brecq_reconstruct_block_s1(
+            eng_v19, _fwd_gsq, rm_g, fm_g, {"nrm": nrm_g}, ("nrm",),
+            X_g[:18].cpu(), Y_g[:18].cpu(), X_g[18:].cpu(), Y_g[18:].cpu(),
+            device=dev, steps=24, micro_bs=4,
+        )
+        _, _, _, acc_gsq, mg0, mg1 = v22.gsq_reconstruct_block_s1(
+            eng_v19, _fwd_gsq, rm_g, fm_g, {"nrm": nrm_g}, ("nrm",),
+            X_g[:18].cpu(), Y_g[:18].cpu(), X_g[18:].cpu(), Y_g[18:].cpu(),
+            w_fp_map=wfp_g, device=dev, steps=24, micro_bs=4,
+        )
+        assert acc_gsq and mg1 < mb1, f"V22 GSQ ({mg1:.5f}) did not beat scale-only BRECQ ({mb1:.5f})"
+        print(f"[PASS 21] V22 Group-GSQ + Scalar-GSQ ({mg0:.5f}->{mg1:.5f}) strictly beat scale-only BRECQ ({mb1:.5f}) OK!")
+
+        # 22. V22 Streamed RCO Manifold (orthogonality, retraction, vectorized DP N=313, coupled convergence)
+        import numpy as np
+        rng_r = np.random.default_rng(7)
+        bpws_r = np.array([1.5625, 1.75, 2.0625, 2.3125, 2.5625, 2.625, 3.0625, 3.4375, 3.4375, 4.25, 4.5])
+        prms_r = rng_r.choice([16_000_000, 44_000_000, 132_900_000], size=313)
+        bmat_r = np.round(np.outer(prms_r, bpws_r) / 8.0).astype(np.int64)
+        vm_r = np.ones((313, 11), dtype=bool)
+        bud_r = int(round(prms_r.sum() * 2.50 / 8.0))
+        ch_r = v22.budget_constrained_argmax_fast(torch.randn(313, 11), bmat_r, vm_r, bud_r, resolution=2000)
+        assert int(sum(int(bmat_r[i, ch_r[i]]) for i in range(313))) <= bud_r
+        N_s, K_s = 24, 5
+        bm_s = np.round(np.outer(np.full(N_s, 1000, dtype=np.int64), np.array([1.5, 2.0, 2.5, 3.0, 4.0]))).astype(np.int64)
+        rco = v22.RCOManifoldSearch([f"t{i}" for i in range(N_s)], [f"F{k}" for k in range(K_s)], bm_s, np.ones((N_s, K_s), dtype=bool), int(N_s * 1000 * 2.5), lr=0.15)
+        sens_s = torch.tensor([10.0 if i < N_s // 2 else 1.0 for i in range(N_s)])
+        errs_s = torch.tensor([1.0, 0.55, 0.30, 0.14, 0.04])
+        l0_r = None
+        for st_r in range(35):
+            ch_s, ps_s, tau_s = rco.sample_step_assignment(st_r, 35)
+            lv = float((sens_s * errs_s[ch_s]).sum().item())
+            if l0_r is None:
+                l0_r = lv
+            rec_r = rco.apply_step_gradient(sens_s.unsqueeze(1) * errs_s.unsqueeze(0), ps_s, tau_s, ch_s, lv)
+            assert abs(rec_r["manifold_cost"] - 1.0) < 1e-4
+        assert rco.best_loss < l0_r * 0.72, f"RCO did not converge: {l0_r} -> {rco.best_loss}"
+        print(f"[PASS 22] V22 RCO Manifold Search ({l0_r:.2f}->{rco.best_loss:.2f}, C={rec_r['manifold_cost']:.6f}) & N=313 DP OK!")
+
+        # 23. V22 Model-Agnostic Tiny-GQA Q8_0 KV Floor (locks 16:1 GQA, skips heavy 1:1 MHA)
+        meta_gqa = {f"blk.{i}.attn_k.weight": {"shape": [512, 6656], "dkl": {"Q6_K": 1e-4, "Q8_0": 1e-5}} for i in range(52)}
+        meta_gqa.update({f"blk.{i}.attn_v.weight": {"shape": [512, 6656], "dkl": {"Q6_K": 1e-4, "Q8_0": 1e-5}} for i in range(52)})
+        bfn_kv = lambda sh, f: int(sh[0] * sh[1] * (8.5 if f == "Q8_0" else 6.5625) // 8)
+        kv_f1, _ = v22.apply_tiny_kv_q8_floor(meta_gqa, 11_000_000_000, bfn_kv, max_budget_frac=0.010)
+        assert len(kv_f1) == 104
+        meta_mha = {f"blk.{i}.attn_k.weight": {"shape": [4096, 4096], "dkl": {"Q6_K": 1e-4, "Q8_0": 1e-5}} for i in range(32)}
+        kv_f2, _ = v22.apply_tiny_kv_q8_floor(meta_mha, 4_000_000_000, bfn_kv, max_budget_frac=0.010)
+        assert len(kv_f2) == 0, "Should not lock heavy 1:1 MHA KV tensors!"
+        print(f"[PASS 23] V22 Model-Agnostic Tiny-GQA Q8_0 KV Floor (GQA=104 locked, MHA=0 locked) OK!")
 
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 

@@ -272,6 +272,123 @@ extern "C" __global__ void imatrix_search_iq1m(
 }
 
 // =========================================================================
+// 1b. Blackwell Warp-Cooperative 4+4 Meet-in-the-Middle LUT IQ1_M Search!
+//     (float2 LDS.64, 1-cycle uint4 LUT load, 4 groups/warp, exact FP32!)
+// =========================================================================
+extern "C" __global__ void imatrix_search_iq1m_lut(
+    const float* __restrict__ W_all,              // (d_out, d_in)
+    const float* __restrict__ H_diag,             // (d_in,)
+    const float* __restrict__ dl_all,             // (d_out, n_sb, 16)
+    const unsigned long long* __restrict__ d_grid,// (2048,) packed int8x8
+    const unsigned short* __restrict__ d_pairs,   // (2048,) precomputed lo|(hi<<8)
+    short* __restrict__ qidx_out,                 // (d_out, n_sb, 32)
+    unsigned char* __restrict__ neg_out,          // (d_out, n_sb, 32)
+    float* __restrict__ num_out,                  // (d_out, n_sb, 32)
+    float* __restrict__ den_out,                  // (d_out, n_sb, 32)
+    int d_out, int n_sb
+) {
+    __shared__ __align__(16) unsigned short s_pairs[2048];
+    __shared__ float2 s_c[WARPS][8][3];
+    __shared__ float2 s_lut_lo[WARPS][81];
+    __shared__ float2 s_lut_hi[WARPS][81];
+
+    reinterpret_cast<uint4*>(s_pairs)[threadIdx.x] = reinterpret_cast<const uint4*>(d_pairs)[threadIdx.x];
+    __syncthreads();
+
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const long long total_groups = (long long)d_out * n_sb * 32;
+    const long long gid0 = (long long)blockIdx.x * 32 + warp;
+
+    for (long long gid = gid0; gid < total_groups && gid < (long long)(blockIdx.x + 1) * 32; gid += WARPS) {
+        const int g_in_sb = (int)(gid & 31);
+        const long long sb_flat = gid >> 5;
+        const int sb_in_row = (int)(sb_flat % n_sb);
+        const int col_off = (sb_in_row * 32 + g_in_sb) * 8;
+
+        const float dl = fmaxf(dl_all[sb_flat * 16 + (g_in_sb >> 1)], 1e-8f);
+        const float dl2 = dl * dl;
+
+        float wj = 0.0f, ij = 0.0f;
+        float bp = 0.0f, bm = 0.0f;
+        if (lane < 8) {
+            wj = W_all[gid * 8 + lane];
+            ij = H_diag[col_off + lane];
+            float dp0 = 0.125f * dl - wj;
+            float dm0 = -0.125f * dl - wj;
+            bp = ij * dp0 * dp0;
+            bm = ij * dm0 * dm0;
+            float b = ij * dl2;
+            float ap = 2.0f * ij * dl * dp0;
+            float am = 2.0f * ij * dl * dm0;
+            s_c[warp][lane][0] = make_float2(b - ap, b - am);
+            s_c[warp][lane][1] = make_float2(0.0f, 0.0f);
+            s_c[warp][lane][2] = make_float2(b + ap, b + am);
+        }
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            bp += __shfl_xor_sync(0xffffffff, bp, off);
+            bm += __shfl_xor_sync(0xffffffff, bm, off);
+        }
+        const float base_p = __shfl_sync(0xffffffff, bp, 0);
+        const float base_m = __shfl_sync(0xffffffff, bm, 0);
+        __syncwarp();
+
+        for (int k = lane; k < 81; k += 32) {
+            int d0 = k % 3; int t = k / 3;
+            int d1 = t % 3; t /= 3;
+            int d2 = t % 3; int d3 = t / 3;
+            float2 a0 = s_c[warp][0][d0], a1 = s_c[warp][1][d1], a2 = s_c[warp][2][d2], a3 = s_c[warp][3][d3];
+            float2 b0 = s_c[warp][4][d0], b1 = s_c[warp][5][d1], b2 = s_c[warp][6][d2], b3 = s_c[warp][7][d3];
+            s_lut_lo[warp][k] = make_float2((a0.x + a1.x) + (a2.x + a3.x), (a0.y + a1.y) + (a2.y + a3.y));
+            s_lut_hi[warp][k] = make_float2((b0.x + b1.x) + (b2.x + b3.x), (b0.y + b1.y) + (b2.y + b3.y));
+        }
+        __syncwarp();
+
+        const float2* lut_lo = s_lut_lo[warp];
+        const float2* lut_hi = s_lut_hi[warp];
+
+        float best_sp = 1e38f, best_sm = 1e38f;
+        int best_cp = 0, best_cm = 0;
+        #pragma unroll 4
+        for (int c = lane; c < 2048; c += 32) {
+            unsigned short pr = s_pairs[c];
+            float2 vl = lut_lo[pr & 0xFFu];
+            float2 vh = lut_hi[pr >> 8];
+            float sp = vl.x + vh.x;
+            float sm = vl.y + vh.y;
+            if (sp < best_sp) { best_sp = sp; best_cp = c; }
+            if (sm < best_sm) { best_sm = sm; best_cm = c; }
+        }
+        warp_reduce_min_v5(best_sp, best_cp);
+        warp_reduce_min_v5(best_sm, best_cm);
+
+        const bool pick_neg = (base_m + best_sm) < (base_p + best_sp);
+        const int best_c = pick_neg ? best_cm : best_cp;
+        const float delta = pick_neg ? -0.125f : 0.125f;
+
+        float num = 0.0f, den = 0.0f;
+        if (lane < 8) {
+            unsigned long long g_bits = d_grid[best_c];
+            float y = (float)(signed char)((g_bits >> (8 * lane)) & 0xFFULL) + delta;
+            num = ij * wj * y;
+            den = ij * y * y;
+        }
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            num += __shfl_xor_sync(0xffffffff, num, off);
+            den += __shfl_xor_sync(0xffffffff, den, off);
+        }
+        if (lane == 0) {
+            qidx_out[gid] = (short)best_c;
+            neg_out[gid] = pick_neg ? (unsigned char)1 : (unsigned char)0;
+            num_out[gid] = num;
+            den_out[gid] = den;
+        }
+    }
+}
+
+// =========================================================================
 // 2. IQ1_M Full-Hessian Superblock CD-VP Kernel (32 independent deltas, 16 3-bit scales!)
 // =========================================================================
 extern "C" __global__ __launch_bounds__(256, 2) void iq1m_superblock_cd_v5(
@@ -285,7 +402,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1m_superblock_cd_v5(
     const unsigned long long* __restrict__ d_grid,// (2048,)
     int d_out, int d_in, int sb_idx, int n_sb
 ) {
-    __shared__ float s_H16[16][256];
+    __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ signed char s_grid_soa[8][2048];
     __shared__ float s_Q8[WARPS][8][8];
@@ -876,7 +993,7 @@ extern "C" __global__ void unpack_gguf_v5_bf16(
                 pos_v[j] = dl0 * u; hf_v[j] = dl1 * u;
             }
         }
-    } else {
+    } else if (fmt_id == 9) {
         // Q4_K (144B): d(0..1), dmin(2..3), scales(4..15), qs(16..143)
         has_neg = true;
         float d0 = fp16_bits_to_f32(load_u16_unaligned(blk));
@@ -905,6 +1022,86 @@ extern "C" __global__ void unpack_gguf_v5_bf16(
             neg_v[j] = ml0;
             hf_v[j]  = dl1 * q + ml1;
         }
+    } else if (fmt_id == 10) {
+        // Q3_K (110B): hmask(0..31), qs(32..95), scales(96..107), d(108..109)
+        float d0 = fp16_bits_to_f32(load_u16_unaligned(blk + 108));
+        float d1 = ste_fp16_scale(d0, sd_m);
+        int sb16 = g >> 1;  // 0..15
+        int lo4 = (sb16 < 8) ? (blk[96 + sb16] & 0xF) : ((blk[96 + sb16 - 8] >> 4) & 0xF);
+        int hi2 = (blk[104 + (sb16 & 3)] >> (2 * (sb16 >> 2))) & 3;
+        float sc = (float)((lo4 | (hi2 << 4)) - 32);
+        float dl0 = d0 * sc, dl1 = d1 * sc;
+        int w0 = g * 8;
+        int qs_half = w0 >> 7;
+        int qs_sh = ((w0 >> 5) & 3) * 2;
+        int hm_sh = w0 >> 5;
+        int idx32 = w0 & 31;
+        const unsigned char* qp = blk + 32 + qs_half * 32 + idx32;
+        const unsigned char* hp = blk + idx32;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int ql = (qp[j] >> qs_sh) & 3;
+            int hb = (hp[j] >> hm_sh) & 1;
+            float q = (float)(ql - ((1 - hb) << 2));
+            pos_v[j] = dl0 * q;
+            hf_v[j]  = dl1 * q;
+        }
+    } else if (fmt_id == 11) {
+        // Q5_K (176B): d(0..1), dmin(2..3), scales(4..15), qh(16..47), qs(48..175)
+        has_neg = true;
+        float d0 = fp16_bits_to_f32(load_u16_unaligned(blk));
+        float dm0 = fp16_bits_to_f32(load_u16_unaligned(blk + 2));
+        float d1 = ste_fp16_scale(d0, sd_m);
+        float dm1 = ste_fp16_scale(dm0, sdm_m);
+        int ib = g >> 2;
+        int in_32 = g & 3;
+        int sc_i, mn_i;
+        if (ib < 4) {
+            sc_i = blk[4 + ib] & 63;
+            mn_i = blk[8 + ib] & 63;
+        } else {
+            int k = ib - 4;
+            sc_i = (blk[12 + k] & 0xF) | ((blk[4 + k] >> 6) << 4);
+            mn_i = (blk[12 + k] >> 4)  | ((blk[8 + k] >> 6) << 4);
+        }
+        float dl0 = d0 * (float)sc_i, dl1 = d1 * (float)sc_i;
+        float ml0 = -dm0 * (float)mn_i, ml1 = -dm1 * (float)mn_i;
+        const unsigned char* qp = blk + 48 + (ib >> 1) * 32 + in_32 * 8;
+        const unsigned char* hp = blk + 16 + in_32 * 8;
+        bool hi_nib = (ib & 1) != 0;
+        unsigned char hm_mask = (unsigned char)(1u << ib);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int ql = hi_nib ? ((qp[j] >> 4) & 0xF) : (qp[j] & 0xF);
+            int qh = (hp[j] & hm_mask) ? 16 : 0;
+            float q = (float)(ql + qh);
+            pos_v[j] = dl0 * q;
+            neg_v[j] = ml0;
+            hf_v[j]  = dl1 * q + ml1;
+        }
+    } else {
+        // Q6_K (210B): ql(0..127), qh(128..191), scales(192..207), d(208..209)
+        float d0 = fp16_bits_to_f32(load_u16_unaligned(blk + 208));
+        float d1 = ste_fp16_scale(d0, sd_m);
+        int half = g >> 4;          // 0..1
+        int l128 = (g & 15) * 8;    // 0, 8, ..., 120
+        int quad = l128 >> 5;       // 0..3
+        int l = l128 & 31;          // 0, 8, 16, 24
+        int sb_idx = half * 8 + (l128 >> 4);
+        float sc = (float)((int)((signed char)blk[192 + sb_idx]));
+        float dl0 = d0 * sc, dl1 = d1 * sc;
+        const unsigned char* qp = blk + half * 64 + ((quad & 1) ? 32 : 0) + l;
+        const unsigned char* hp = blk + 128 + half * 32 + l;
+        bool hi_nib = (quad >= 2);
+        int qh_sh = 2 * quad;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int ql = hi_nib ? ((qp[j] >> 4) & 0xF) : (qp[j] & 0xF);
+            int qh = (hp[j] >> qh_sh) & 3;
+            float q = (float)((ql | (qh << 4)) - 32);
+            pos_v[j] = dl0 * q;
+            hf_v[j]  = dl1 * q;
+        }
     }
 
     if (out_hf != nullptr) {
@@ -930,6 +1127,7 @@ extern "C" __global__ void unpack_gguf_v5_bf16(
 FMT_TO_ID_V5 = {
     "IQ1_S": 0, "IQ1_M": 1, "IQ2_XXS": 2, "IQ2_XS": 3, "IQ2_S": 4,
     "Q2_K": 5, "IQ3_XXS": 6, "IQ3_S": 7, "IQ4_XS": 8, "Q4_K": 9,
+    "Q3_K": 10, "Q5_K": 11, "Q6_K": 12,
 }
 
 KVALUES_IQ4NL_LIST = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
@@ -976,7 +1174,7 @@ class SM120V5TenFormatEngine(f3.SM120FastEightFormatEngine):
             if not (cuda.cuModuleLoadData(ctypes.byref(self.v5_mod), ctypes.cast(cbuf, ctypes.c_void_p)) == 0):
                 raise RuntimeError("cuModuleLoadData failed")
             self._v5_fns = {}
-            for kname in ("imatrix_search_iq1m", "iq1m_superblock_cd_v5", "unpack_gguf_v5_bf16"):
+            for kname in ("imatrix_search_iq1m", "imatrix_search_iq1m_lut", "iq1m_superblock_cd_v5", "unpack_gguf_v5_bf16"):
                 fn = ctypes.c_void_p()
                 if not (cuda.cuModuleGetFunction(ctypes.byref(fn), self.v5_mod, kname.encode()) == 0):
                     raise RuntimeError("cuModuleGetFunction failed")
@@ -1037,7 +1235,7 @@ class SM120V5TenFormatEngine(f3.SM120FastEightFormatEngine):
         dev = raw_gpu.device
         out_hf = torch.empty((d_out, d_in), device=dev, dtype=torch.bfloat16) if want_hf else None
         out_pos = torch.empty((d_out, d_in), device=dev, dtype=torch.bfloat16) if want_components else None
-        has_dm = fmt in ("Q2_K", "Q4_K")
+        has_dm = fmt in ("Q2_K", "Q4_K", "Q5_K")
         out_neg = torch.empty((d_out, d_in), device=dev, dtype=torch.bfloat16) if (want_components and has_dm) else None
 
         g64, g32 = self._grid_ptrs_for(fmt)
@@ -1076,14 +1274,15 @@ class SM120V5TenFormatEngine(f3.SM120FastEightFormatEngine):
         return super().unpack(fmt, raw)
 
     @torch.no_grad()
-    def _imatrix_iq1m_v5(self, W_fp32: torch.Tensor, H_diag: torch.Tensor, iters: int = 4, return_stats: bool = False):
+    def _imatrix_iq1m_v5(self, W_fp32: torch.Tensor, H_diag: torch.Tensor, iters: int = 4, return_stats: bool = False, use_lut: bool = True):
         d_out, d_in = W_fp32.shape
         n_sb = d_in // QK_K
         dev = W_fp32.device
         W_c = W_fp32.contiguous()
         H_c = H_diag.contiguous()
         W_sb16 = W_c.view(d_out, n_sb, 16, 16)
-        dl = W_sb16.abs().mean(dim=-1).mul_(1.25).clamp(min=1e-6).contiguous()
+        H_sb16 = H_c.clamp(min=1e-12).view(1, n_sb, 16, 16)
+        dl = ((W_sb16.abs() * H_sb16).sum(dim=-1) / H_sb16.sum(dim=-1).clamp(min=1e-12)).mul_(1.25).clamp(min=1e-6).contiguous()
 
         qidx = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.int16)
         neg32 = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.uint8)
@@ -1091,27 +1290,47 @@ class SM120V5TenFormatEngine(f3.SM120FastEightFormatEngine):
         den_g = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.float32)
 
         total_groups = d_out * n_sb * 32
-        blocks = (total_groups + 255) // 256
+        blocks_scalar = (total_groups + 255) // 256
+        blocks_lut = (total_groups + 31) // 32
         ls16 = torch.zeros((d_out, n_sb, 16), device=dev, dtype=torch.uint8)
         d = torch.zeros((d_out, n_sb), device=dev, dtype=torch.float32)
 
         for _ in range(iters):
-            self._launch_v5(
-                "imatrix_search_iq1m",
-                (blocks, 1, 1), (256, 1, 1),
-                [
-                    ctypes.c_void_p(W_c.data_ptr()),
-                    ctypes.c_void_p(H_c.data_ptr()),
-                    ctypes.c_void_p(dl.data_ptr()),
-                    ctypes.c_void_p(self.d_grid1s_u64.data_ptr()),
-                    ctypes.c_void_p(qidx.data_ptr()),
-                    ctypes.c_void_p(neg32.data_ptr()),
-                    ctypes.c_void_p(num_g.data_ptr()),
-                    ctypes.c_void_p(den_g.data_ptr()),
-                    ctypes.c_int(d_out),
-                    ctypes.c_int(n_sb),
-                ],
-            )
+            if use_lut:
+                self._launch_v5(
+                    "imatrix_search_iq1m_lut",
+                    (blocks_lut, 1, 1), (256, 1, 1),
+                    [
+                        ctypes.c_void_p(W_c.data_ptr()),
+                        ctypes.c_void_p(H_c.data_ptr()),
+                        ctypes.c_void_p(dl.data_ptr()),
+                        ctypes.c_void_p(self.d_grid1s_u64.data_ptr()),
+                        ctypes.c_void_p(self.d_grid1s_pairs_u16.data_ptr()),
+                        ctypes.c_void_p(qidx.data_ptr()),
+                        ctypes.c_void_p(neg32.data_ptr()),
+                        ctypes.c_void_p(num_g.data_ptr()),
+                        ctypes.c_void_p(den_g.data_ptr()),
+                        ctypes.c_int(d_out),
+                        ctypes.c_int(n_sb),
+                    ],
+                )
+            else:
+                self._launch_v5(
+                    "imatrix_search_iq1m",
+                    (blocks_scalar, 1, 1), (256, 1, 1),
+                    [
+                        ctypes.c_void_p(W_c.data_ptr()),
+                        ctypes.c_void_p(H_c.data_ptr()),
+                        ctypes.c_void_p(dl.data_ptr()),
+                        ctypes.c_void_p(self.d_grid1s_u64.data_ptr()),
+                        ctypes.c_void_p(qidx.data_ptr()),
+                        ctypes.c_void_p(neg32.data_ptr()),
+                        ctypes.c_void_p(num_g.data_ptr()),
+                        ctypes.c_void_p(den_g.data_ptr()),
+                        ctypes.c_int(d_out),
+                        ctypes.c_int(n_sb),
+                    ],
+                )
             num16 = num_g.view(d_out, n_sb, 16, 2).sum(dim=-1)
             den16 = den_g.view(d_out, n_sb, 16, 2).sum(dim=-1)
             dl_opt = (num16 / (den16 + 1e-12)).clamp(min=0.0)
@@ -1123,6 +1342,10 @@ class SM120V5TenFormatEngine(f3.SM120FastEightFormatEngine):
             d_num = (num16 * mult).sum(dim=-1)
             d_den = (den16 * mult * mult).sum(dim=-1)
             d = (d_num / (d_den + 1e-12)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
+            # Re-snap 3-bit sub-block scales ls16 to refitted super-block scale d!
+            ls_f = (((dl_opt / d.unsqueeze(-1).clamp(min=1e-12)) - 1.0) * 0.5).round().clamp(0, 7)
+            ls16 = ls_f.to(torch.uint8)
+            mult = 2.0 * ls_f + 1.0
             dl = (d.unsqueeze(-1) * mult).contiguous()
 
         if return_stats:

@@ -965,6 +965,7 @@ def solve_mckp_dp_v20(
     *,
     k_only: bool = False,
     mults: dict[str, float] | None = None,
+    fmt_mults: dict[tuple[str, str], float] | None = None,
     unit_bytes: int = 1024 * 1024,
     fixed_alloc: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], int, float]:
@@ -989,7 +990,12 @@ def solve_mckp_dp_v20(
                 avail = k_avail
         m = float(mults.get(n, 1.0)) if mults is not None else 1.0
         raw_opts = [
-            (f, int(tensor_nbytes_fn(sh, f)), int(round(tensor_nbytes_fn(sh, f) / float(eff_unit))), float(t["dkl"][f]) * m)
+            (
+                f,
+                int(tensor_nbytes_fn(sh, f)),
+                int(round(tensor_nbytes_fn(sh, f) / float(eff_unit))),
+                float(t["dkl"][f]) * m * (float(fmt_mults.get((n, f), 1.0)) if fmt_mults is not None else 1.0),
+            )
             for f in avail
         ]
         # Prune strictly dominated options by EXACT byte size (never drop small formats due to DP unit rounding!)
@@ -1148,6 +1154,7 @@ def update_clg_multipliers(
     min_mult: float = 0.25,
     max_mult: float = 4.50,
     min_pred: float = 2e-5,
+    fmt_mults: dict[tuple[str, str], float] | None = None,
 ) -> tuple[dict[str, float], dict[str, float]]:
     """
     Closed-Loop Live-Gradient (`CLG-MCKP`) sensitivity calibration (model-agnostic).
@@ -1187,11 +1194,19 @@ def update_clg_multipliers(
     for n, r in raw_ratios.items():
         old_m = float(cur_mults.get(n, 1.0))
         if r <= 0.0:
-            target_m = float(min_mult)
+            # Soft conservative damping on negative/canceling IG (avoids 4x thrashing!)
+            target_m = max(float(min_mult), old_m * 0.72)
         else:
             target_m = max(float(min_mult), min(float(max_mult), (r / med_r) ** float(gamma)))
         # Damped geometric update in log-multiplier space for smooth fixed-point convergence
         new_mults[n] = float((old_m ** (1.0 - eta)) * (target_m ** eta))
+        if fmt_mults is not None and r > 0.0:
+            # Per-(tensor, format) residual captures nonlinear low-bit cliffs (e.g. attn_q at IQ1_M)
+            key = (n, alloc[n])
+            rel_err = (r / med_r) / max(new_mults[n], 1e-4)
+            old_fm = float(fmt_mults.get(key, 1.0))
+            tgt_fm = max(0.50, min(2.50, rel_err ** (0.45 * float(gamma))))
+            fmt_mults[key] = float((old_fm ** (1.0 - 0.5 * eta)) * (tgt_fm ** (0.5 * eta)))
 
     # Normalize geometric mean of calibrated multipliers to 1.0 so uncalibrated tiny/lossless
     # tensors stay on the exact same KL scale!
@@ -1316,6 +1331,187 @@ def _apply_top_frac_mask(valid: torch.Tensor, gain: torch.Tensor, max_frac: floa
     mask = torch.zeros_like(flat_g, dtype=torch.bool)
     mask.scatter_(0, keep, True)
     return mask.view_as(valid)
+
+
+@torch.no_grad()
+def proximal_iq1_delta_flips(
+    fmt: str,
+    raw_u8: torch.Tensor,
+    ga: torch.Tensor,
+    gb: torch.Tensor,
+    *,
+    mu_scale: float = 3.0,
+    min_rel_gain: float = 1e-2,
+    max_frac: float | None = 0.02,
+) -> tuple[torch.Tensor, int]:
+    """
+    2-fold consensus discrete neg_delta (+0.125 <-> -0.125) bit flips for stock IQ1_S / IQ1_M.
+    Flipping neg_delta shifts every weight in the group by exact constant dW = (+-0.25) * d * (2*ls + 1).
+    Zero extra GGUF bytes, 100% stock llama.cpp compatible!
+    """
+    R, n_sb, bb = raw_u8.shape
+    if fmt == "IQ1_S" and bb == 50:
+        d = raw_u8[..., 0:2].contiguous().view(torch.float16).squeeze(-1).float().unsqueeze(-1)
+        qh = raw_u8[..., 34:50].contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        ls = ((qh >> 12) & 7).float()
+        neg = ((qh >> 15) & 1).bool()
+        dl = d * (2.0 * ls + 1.0)  # [R, n_sb, 8]
+        # Flipping neg=0 (+0.125->-0.125): dW = -0.25*dl; neg=1 (-0.125->+0.125): dW = +0.25*dl
+        dW = torch.where(neg, 0.25 * dl, -0.25 * dl)
+        ga_sum = ga.float().reshape(R, n_sb, 8, 32).sum(dim=-1)
+        gb_sum = gb.float().reshape(R, n_sb, 8, 32).sum(dim=-1)
+        g_a, g_b = ga_sum * dW, gb_sum * dW
+        g_m = 0.5 * (g_a + g_b)
+        g_dis = 0.5 * (g_a - g_b).abs()
+        dW2 = (32.0 * dW.square()).clamp_min(1e-18)
+        g_rms = g_m.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+        mu = mu_scale * (g_rms / dW2.mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12))
+        gain = -g_m - g_dis - 0.5 * mu * dW2
+        ok = (g_a < 0.0) & (g_b < 0.0) & torch.isfinite(gain) & (gain > min_rel_gain * g_rms)
+        ok = _apply_top_frac_mask(ok, gain, max_frac)
+        n_upd = int(ok.sum().item())
+        if n_upd == 0:
+            return raw_u8, 0
+        out = raw_u8.clone().contiguous()
+        qh_new = qh ^ (ok.to(torch.int32) << 15)
+        out[..., 34:50] = qh_new.to(torch.int16).contiguous().view(torch.uint8).view(R, n_sb, 16)
+        return out, n_upd
+    if fmt == "IQ1_M" and bb == 56:
+        sc = raw_u8[..., 48:56].contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        d_u16 = ((sc[..., 0] >> 12) & 0xF) | ((sc[..., 1] >> 8) & 0xF0) | ((sc[..., 2] >> 4) & 0xF00) | (sc[..., 3] & 0xF000)
+        d = d_u16.to(torch.int16).contiguous().view(torch.float16).float().unsqueeze(-1)
+        ls16, _ = unpack_subblock_scales_v19("IQ1_M", raw_u8)
+        dl32 = (d * (2.0 * ls16.float() + 1.0)).repeat_interleave(2, dim=-1)  # [R, n_sb, 32]
+        qhb = raw_u8[..., 32:48].to(torch.int32)
+        neg_lo = (qhb & 0x08) != 0
+        neg_hi = (qhb & 0x80) != 0
+        neg = torch.stack([neg_lo, neg_hi], dim=-1).reshape(R, n_sb, 32)
+        dW = torch.where(neg, 0.25 * dl32, -0.25 * dl32)
+        ga_sum = ga.float().reshape(R, n_sb, 32, 8).sum(dim=-1)
+        gb_sum = gb.float().reshape(R, n_sb, 32, 8).sum(dim=-1)
+        g_a, g_b = ga_sum * dW, gb_sum * dW
+        g_m = 0.5 * (g_a + g_b)
+        g_dis = 0.5 * (g_a - g_b).abs()
+        dW2 = (8.0 * dW.square()).clamp_min(1e-18)
+        g_rms = g_m.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+        mu = mu_scale * (g_rms / dW2.mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12))
+        gain = -g_m - g_dis - 0.5 * mu * dW2
+        ok = (g_a < 0.0) & (g_b < 0.0) & torch.isfinite(gain) & (gain > min_rel_gain * g_rms)
+        ok = _apply_top_frac_mask(ok, gain, max_frac)
+        n_upd = int(ok.sum().item())
+        if n_upd == 0:
+            return raw_u8, 0
+        out = raw_u8.clone().contiguous()
+        ok2 = ok.reshape(R, n_sb, 16, 2).to(torch.int32)
+        qhb_new = qhb ^ (ok2[..., 0] << 3) ^ (ok2[..., 1] << 7)
+        out[..., 32:48] = qhb_new.to(torch.uint8)
+        return out, n_upd
+    return raw_u8, 0
+
+
+@torch.no_grad()
+def proximal_subblock_updates_any(
+    fmt: str,
+    raw_u8: torch.Tensor,
+    w_q_cur: torch.Tensor,
+    ga: torch.Tensor,
+    gb: torch.Tensor,
+    *,
+    mu_scale: float = 3.0,
+    min_rel_gain: float = 1e-2,
+    max_frac: float | None = 0.02,
+) -> tuple[torch.Tensor, int]:
+    """2-fold consensus proximal integer sub-block scale step across all 13 QK_K=256 formats."""
+    if fmt in ("Q3_K", "Q4_K", "Q5_K", "Q6_K"):
+        return proximal_subblock_updates_k(fmt, raw_u8, ga, gb, mu_scale=mu_scale, min_rel_gain=min_rel_gain, max_frac=max_frac)
+    if fmt == "Q2_K":
+        if int(raw_u8.shape[-1]) != 84:
+            return raw_u8, 0
+        R, n_sb, _ = raw_u8.shape
+        sc_i, m_i = unpack_subblock_scales_v19("Q2_K", raw_u8)
+        sc, m = sc_i.float(), m_i.float()
+        d = raw_u8[..., 80:82].contiguous().view(torch.float16).squeeze(-1).float().unsqueeze(-1)
+        dmin = raw_u8[..., 82:84].contiguous().view(torch.float16).squeeze(-1).float().unsqueeze(-1)
+        ga_b = ga.float().reshape(R, n_sb, 16, 16)
+        gb_b = gb.float().reshape(R, n_sb, 16, 16)
+        wq_b = w_q_cur.float().reshape(R, n_sb, 16, 16)
+        # Extract positive component w_pos = w_q + dmin*m -> dW/d(sc) = w_pos / sc (when sc > 0)
+        w_pos = wq_b + (dmin * m).unsqueeze(-1)
+        valid_sc = sc > 0.5
+        dW_sc = torch.where(valid_sc.unsqueeze(-1), w_pos / sc.clamp_min(1.0).unsqueeze(-1), torch.zeros_like(w_pos))
+        gsc_a = (ga_b * dW_sc).sum(dim=-1)
+        gsc_b = (gb_b * dW_sc).sum(dim=-1)
+        gsc_m = 0.5 * (gsc_a + gsc_b)
+        gsc_dis = 0.5 * (gsc_a - gsc_b).abs()
+        dsc = (sc - torch.sign(gsc_m)).clamp(0.0, 15.0) - sc
+        dW2_sc = dW_sc.square().sum(dim=-1).clamp_min(1e-18)
+        gsc_rms = gsc_m.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+        mu_sc = mu_scale * (gsc_rms / dW2_sc.mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12))
+        gain_sc = -gsc_m * dsc - gsc_dis * dsc.abs() - 0.5 * mu_sc * dsc.square() * dW2_sc
+        ok_sc = valid_sc & (dsc != 0) & (gsc_a * dsc < 0.0) & (gsc_b * dsc < 0.0) & torch.isfinite(gain_sc) & (gain_sc > min_rel_gain * gsc_rms)
+        ok_sc = _apply_top_frac_mask(ok_sc, gain_sc, max_frac)
+        gm_a = -(ga_b.sum(dim=-1) * dmin)
+        gm_b = -(gb_b.sum(dim=-1) * dmin)
+        gm_m = 0.5 * (gm_a + gm_b)
+        gm_dis = 0.5 * (gm_a - gm_b).abs()
+        dm = (m - torch.sign(gm_m)).clamp(0.0, 15.0) - m
+        dW2_m = (16.0 * dmin.square()).expand_as(m).clamp_min(1e-18)
+        gm_rms = gm_m.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+        mu_m = mu_scale * (gm_rms / dW2_m.mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12))
+        gain_m = -gm_m * dm - gm_dis * dm.abs() - 0.5 * mu_m * dm.square() * dW2_m
+        ok_m = (dm != 0) & (gm_a * dm < 0.0) & (gm_b * dm < 0.0) & torch.isfinite(gain_m) & (gain_m > min_rel_gain * gm_rms)
+        ok_m = _apply_top_frac_mask(ok_m, gain_m, max_frac)
+        n_upd = int(ok_sc.sum().item()) + int(ok_m.sum().item())
+        if n_upd == 0:
+            return raw_u8, 0
+        sc_new = torch.where(ok_sc, sc + dsc, sc).round().to(torch.int32)
+        m_new = torch.where(ok_m, m + dm, m).round().to(torch.int32)
+        return pack_subblock_scales_v19("Q2_K", raw_u8, sc_new, m_new, inplace=False), n_upd
+
+    spec = SUBBLOCK_SCALE_SPECS_V19.get(fmt)
+    if spec is None or bool(spec.get("has_m", False)):
+        return raw_u8, 0
+    if int(raw_u8.shape[-1]) != int(spec["blk_bytes"]):
+        return raw_u8, 0
+    unpacked = unpack_subblock_scales_v19(fmt, raw_u8)
+    if unpacked is None:
+        return raw_u8, 0
+    ls_i, _ = unpacked
+    R, n_sb, _ = raw_u8.shape
+    n_sub = int(spec["n_sub"])
+    qk_sub = int(spec["qk_sub"])
+    lo_b = float(spec["lo"])
+    hi_b = float(spec["hi"])
+    offset = float(spec["offset"])
+    slope = float(spec["slope"])
+    ls = ls_i.float()
+    eff = slope * ls + offset
+    valid = eff.abs() > 1e-6
+    ratio = torch.where(valid, slope / torch.where(valid, eff, torch.ones_like(eff)), torch.zeros_like(eff))
+    wq_b = w_q_cur.float().reshape(R, n_sb, n_sub, qk_sub)
+    ga_b = ga.float().reshape(R, n_sb, n_sub, qk_sub)
+    gb_b = gb.float().reshape(R, n_sb, n_sub, qk_sub)
+    dW_unit = wq_b * ratio.unsqueeze(-1)
+    g_a = (ga_b * dW_unit).sum(dim=-1)
+    g_b = (gb_b * dW_unit).sum(dim=-1)
+    g_m = 0.5 * (g_a + g_b)
+    g_dis = 0.5 * (g_a - g_b).abs()
+    step = -torch.sign(g_m)
+    ls_cand = (ls + step).clamp(lo_b, hi_b)
+    dls = ls_cand - ls
+    dW2 = dW_unit.square().sum(dim=-1).clamp_min(1e-18)
+    g_rms = g_m.square().mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+    dW_rms = dW2.mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-12)
+    mu = mu_scale * (g_rms / dW_rms)
+    gain = -g_m * dls - g_dis * dls.abs() - 0.5 * mu * dls.square() * dW2
+    ok = valid & (dls != 0) & (g_a * dls < 0.0) & (g_b * dls < 0.0) & torch.isfinite(gain) & (gain > min_rel_gain * g_rms)
+    ok = _apply_top_frac_mask(ok, gain, max_frac)
+    n_upd = int(ok.sum().item())
+    if n_upd == 0:
+        return raw_u8, 0
+    ls_new = torch.where(ok, ls_cand, ls).round().to(torch.int32)
+    out = pack_subblock_scales_v19(fmt, raw_u8, ls_new, None, inplace=False)
+    return out, n_upd
 
 
 @torch.no_grad()
@@ -1806,6 +2002,7 @@ def apply_vo_hadamard(
 SB_SCALE_LAYOUT_V18: dict[str, tuple[int, int | None, int]] = {
     # fmt: (off_d_bytes, off_dm_bytes_or_None, block_qk); -1 = IQ1_M packed FP16 d in scales[0:8]
     "IQ1_S":   (0,   None, QK_K),
+    "IQ1_S":   (0,   None, QK_K),
     "IQ1_M":   (-1,  None, QK_K),
     "IQ2_XXS": (0,   None, QK_K),
     "IQ2_XS":  (0,   None, QK_K),
@@ -1826,6 +2023,7 @@ SB_SCALE_LAYOUT_V18: dict[str, tuple[int, int | None, int]] = {
 # Bit-exact stock GGML sub-block integer scale specs across all 12 QK_K=256 formats (incl. IQ1_M).
 # Each entry maps fmt -> dict(blk_bytes, n_sub, qk_sub, has_m, lo, hi, offset, slope, lr).
 SUBBLOCK_SCALE_SPECS_V19: dict[str, dict[str, Any]] = {
+    "IQ1_S":   {"blk_bytes": 50,  "n_sub": 8,  "qk_sub": 32, "has_m": False, "lo": 0.0,    "hi": 7.0,   "offset": 1.0, "slope": 2.0, "lr": 0.03},
     "IQ1_M":   {"blk_bytes": 56,  "n_sub": 16, "qk_sub": 16, "has_m": False, "lo": 0.0,    "hi": 7.0,   "offset": 1.0, "slope": 2.0, "lr": 0.03},
     "IQ2_XXS": {"blk_bytes": 66,  "n_sub": 8,  "qk_sub": 32, "has_m": False, "lo": 0.0,    "hi": 15.0,  "offset": 0.5, "slope": 1.0, "lr": 0.04},
     "IQ2_XS":  {"blk_bytes": 74,  "n_sub": 16, "qk_sub": 16, "has_m": False, "lo": 0.0,    "hi": 15.0,  "offset": 0.5, "slope": 1.0, "lr": 0.04},
@@ -1852,6 +2050,9 @@ def unpack_subblock_scales_v19(fmt: str, raw_u8: torch.Tensor) -> tuple[torch.Te
     if spec is None or int(raw_u8.shape[-1]) != int(spec["blk_bytes"]):
         return None
     lead = raw_u8.shape[:-1]
+    if fmt == "IQ1_S":
+        qh = raw_u8[..., 34:50].contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        return ((qh >> 12) & 7).contiguous(), None
     if fmt == "IQ1_M":
         # 4 x uint16 words at bytes [48:56]; low 12 bits hold 4 x 3-bit scales (top 4 bits hold FP16 d)
         sc = raw_u8[..., 48:56].contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
@@ -1930,6 +2131,11 @@ def pack_subblock_scales_v19(
     lo_b, hi_b = int(spec["lo"]), int(spec["hi"])
     li = ls.to(device=dev, dtype=torch.int32).clamp(lo_b, hi_b)
 
+    if fmt == "IQ1_S":
+        qh = out[..., 34:50].contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        qh_new = (qh & ~(7 << 12)) | ((li & 7) << 12)
+        out[..., 34:50] = qh_new.to(torch.int16).contiguous().view(torch.uint8).view(*out.shape[:-1], 16)
+        return out
     if fmt == "IQ1_M":
         sc_top = out[..., 48:56].contiguous().view(torch.int16).to(torch.int32) & 0xF000
         lv = li.view(*out.shape[:-1], 4, 4) & 7
@@ -2088,6 +2294,7 @@ class SubblockSTEState:
         r1: int,
         *,
         detached: bool = False,
+        eng=None,
     ) -> torch.Tensor:
         """Apply combined super-block `(s_d, s_dm)` + STE sub-block `(ls, ms)` to unpacked BF16 chunk."""
         dev = w_or_wp.device
@@ -2096,20 +2303,38 @@ class SubblockSTEState:
         rd, _, _ = self._ste_factor_ratio_d(r0, r1, dev, detached=detached)
         if sd_chunk is not None:
             sd_v = (sd_chunk.detach() if detached else sd_chunk).clamp(0.5, 2.0).view(nr, n_sb, 1)
-            eff_d = (rd * sd_v).unsqueeze(-1)
+            eff_d_3 = rd * sd_v
         else:
-            eff_d = rd.unsqueeze(-1)
-        wp4 = w_or_wp.view(nr, n_sb, self.n_sub, self.qk_sub).float()
-        if self.has_m and wn is not None and self.ms_cont is not None:
+            eff_d_3 = rd
+        want_m = bool(self.has_m and wn is not None and self.ms_cont is not None)
+        eff_m_3 = None
+        if want_m:
             rm, _, _ = self._ste_factor_ratio_m(r0, r1, dev, detached=detached)
             if sm_chunk is not None:
                 sm_v = (sm_chunk.detach() if detached else sm_chunk).clamp(0.5, 2.0).view(nr, n_sb, 1)
-                eff_m = (rm * sm_v).unsqueeze(-1)
+                eff_m_3 = rm * sm_v
             else:
-                eff_m = rm.unsqueeze(-1)
+                eff_m_3 = rm
+        if (
+            detached
+            and eng is not None
+            and hasattr(eng, "base_kernels")
+            and dev.type == "cuda"
+            and w_or_wp.dtype == torch.bfloat16
+            and self.n_sub in (8, 16)
+            and (not want_m or wn.dtype == torch.bfloat16)
+        ):
+            from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+            return NVRTCGSQEngine.get(dev, eng).apply_subblock_ste_bf16(
+                w_or_wp.view(nr, n_sb * QK_K), eff_d_3,
+                (wn.view(nr, n_sb * QK_K) if want_m else None),
+                eff_m_3,
+            )
+        wp4 = w_or_wp.view(nr, n_sb, self.n_sub, self.qk_sub).float()
+        if want_m:
             wn4 = wn.view(nr, n_sb, self.n_sub, self.qk_sub).float()
-            return (wp4 * eff_d + wn4 * eff_m).to(torch.bfloat16).view(nr, n_sb * QK_K)
-        return (wp4 * eff_d).to(torch.bfloat16).view(nr, n_sb * QK_K)
+            return (wp4 * eff_d_3.unsqueeze(-1) + wn4 * eff_m_3.unsqueeze(-1)).to(torch.bfloat16).view(nr, n_sb * QK_K)
+        return (wp4 * eff_d_3.unsqueeze(-1)).to(torch.bfloat16).view(nr, n_sb * QK_K)
 
     @torch.no_grad()
     def accumulate_grads_chunk(
@@ -2123,6 +2348,7 @@ class SubblockSTEState:
         r1: int,
         g_sd_out: torch.Tensor | None = None,
         g_sm_out: torch.Tensor | None = None,
+        eng=None,
     ) -> None:
         """
         Single-pass exact analytical gradient accumulation for BOTH super-block `(s_d, s_dm)`
@@ -2132,9 +2358,22 @@ class SubblockSTEState:
         dev = dw_chunk.device
         nr = r1 - r0
         n_sb = dw_chunk.numel() // (nr * QK_K)
-        dw4 = dw_chunk.view(nr, n_sb, self.n_sub, self.qk_sub).float()
-        wp4 = w_or_wp.view(nr, n_sb, self.n_sub, self.qk_sub).float()
-        g_sub_d = (dw4 * wp4).sum(dim=-1)
+        use_cu = (
+            eng is not None
+            and hasattr(eng, "scale_grad_bf16_sub")
+            and dw_chunk.is_cuda
+            and dw_chunk.dtype == torch.bfloat16
+            and w_or_wp.dtype == torch.bfloat16
+            and self.n_sub in (8, 16)
+        )
+        g_sub_m_pre = None
+        if use_cu:
+            want_m = bool(self.has_m and wn is not None and self.ms_cont is not None and wn.dtype == torch.bfloat16)
+            g_sub_d, g_sub_m_pre = eng.scale_grad_bf16_sub(dw_chunk, w_or_wp, self.n_sub, base_b=(wn if want_m else None))
+        else:
+            dw4 = dw_chunk.view(nr, n_sb, self.n_sub, self.qk_sub).float()
+            wp4 = w_or_wp.view(nr, n_sb, self.n_sub, self.qk_sub).float()
+            g_sub_d = (dw4 * wp4).sum(dim=-1)
 
         rd, inv_d, act_d = self._ste_factor_ratio_d(r0, r1, dev, detached=True)
         sd_val = s_d.detach().reshape(-1, n_sb)[r0:r1].to(dev).clamp(0.5, 2.0) if s_d is not None else torch.ones((nr, n_sb), device=dev)
@@ -2149,8 +2388,12 @@ class SubblockSTEState:
         self.ls_cont.grad[r0:r1].add_(g_ls.to(device=self.ls_cont.device))
 
         if self.has_m and wn is not None and self.ms_cont is not None:
-            wn4 = wn.view(nr, n_sb, self.n_sub, self.qk_sub).float()
-            g_sub_m = (dw4 * wn4).sum(dim=-1)
+            if g_sub_m_pre is not None:
+                g_sub_m = g_sub_m_pre
+            else:
+                dw4 = dw_chunk.view(nr, n_sb, self.n_sub, self.qk_sub).float()
+                wn4 = wn.view(nr, n_sb, self.n_sub, self.qk_sub).float()
+                g_sub_m = (dw4 * wn4).sum(dim=-1)
             rm, inv_m, act_m = self._ste_factor_ratio_m(r0, r1, dev, detached=True)
             sm_val = s_dm.detach().reshape(-1, n_sb)[r0:r1].to(dev).clamp(0.5, 2.0) if s_dm is not None else torch.ones((nr, n_sb), device=dev)
             if g_sm_out is not None:
@@ -2271,7 +2514,7 @@ class _BrecqSubblockSTEFn(torch.autograd.Function):
     """Chunked BF16-saved STE forward/backward for _BrecqWeightWrap (saves ~8 GB FP32 VRAM on 30B 2-layer BRECQ-S1!)."""
 
     @staticmethod
-    def forward(ctx, w_base: torch.Tensor, wn: torch.Tensor | None, s_d: torch.Tensor, s_dm: torch.Tensor | None, sub_ste: SubblockSTEState, R: int, D: int):
+    def forward(ctx, w_base: torch.Tensor, wn: torch.Tensor | None, s_d: torch.Tensor, s_dm: torch.Tensor | None, sub_ste: SubblockSTEState, R: int, D: int, eng=None):
         w_2d = w_base.reshape(R, D)
         wn_2d = wn.reshape(R, D) if wn is not None else None
         out = torch.empty((R, D), device=w_base.device, dtype=torch.bfloat16)
@@ -2281,13 +2524,14 @@ class _BrecqSubblockSTEFn(torch.autograd.Function):
             out[r0:r1] = sub_ste.apply_chunk(
                 w_2d[r0:r1], (wn_2d[r0:r1] if wn_2d is not None else None),
                 s_d[r0:r1], (s_dm[r0:r1] if s_dm is not None else None),
-                r0, r1, detached=True,
+                r0, r1, detached=True, eng=eng,
             )
         ctx.save_for_backward(w_2d, (wn_2d if wn_2d is not None else torch.empty(0, device=w_base.device)), s_d, (s_dm if s_dm is not None else torch.empty(0, device=w_base.device)))
         ctx.has_wn = (wn_2d is not None and s_dm is not None)
         ctx.sub_ste = sub_ste
         ctx.R = R
         ctx.D = D
+        ctx.eng = eng
         return out
 
     @staticmethod
@@ -2305,12 +2549,12 @@ class _BrecqSubblockSTEFn(torch.autograd.Function):
             r1 = min(r0 + chunk, R)
             sub_ste.accumulate_grads_chunk(
                 g_2d[r0:r1], w_2d[r0:r1], (wn_2d[r0:r1] if has_wn else None),
-                s_d, (s_dm if has_wn else None), r0, r1, g_sd, g_sm,
+                s_d, (s_dm if has_wn else None), r0, r1, g_sd, g_sm, eng=ctx.eng,
             )
         g_sd.mul_((s_d >= 0.5) & (s_d <= 2.0))
         if has_wn and g_sm is not None:
             g_sm.mul_((s_dm >= 0.5) & (s_dm <= 2.0))
-        return None, None, g_sd, g_sm, None, None, None
+        return None, None, g_sd, g_sm, None, None, None, None
 
 
 class _BrecqWeightWrap:
@@ -2352,7 +2596,7 @@ class _BrecqWeightWrap:
     def materialize(self) -> torch.Tensor:
         if self.sub_ste is not None and self.sub_ste.enabled and self.s_d is not None:
             w_base = self.wp if self.has_dm else self.w0
-            return _BrecqSubblockSTEFn.apply(w_base, (self.wn if self.has_dm else None), self.s_d, (self.s_dm if self.has_dm else None), self.sub_ste, self.R, self.D)
+            return _BrecqSubblockSTEFn.apply(w_base, (self.wn if self.has_dm else None), self.s_d, (self.s_dm if self.has_dm else None), self.sub_ste, self.R, self.D, self.eng)
         if self.has_dm and self.s_d is not None and self.s_dm is not None:
             sd = self.s_d.clamp(0.5, 2.0).unsqueeze(-1)
             sm = self.s_dm.clamp(0.5, 2.0).unsqueeze(-1)
