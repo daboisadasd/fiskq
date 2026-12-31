@@ -403,8 +403,15 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1m_superblock_cd_v5(
     int d_out, int d_in, int sb_idx, int n_sb
 ) {
     __shared__ float s_H16[16][260];
-    __shared__ float s_u[WARPS][256];
-    __shared__ signed char s_grid_soa[8][2048];
+    __shared__ __align__(16) unsigned short s_pairs[2048];
+    __shared__ __align__(16) float4 s_c4[81];
+    __shared__ __align__(16) float2 s_L[WARPS][81];
+    __shared__ __align__(16) float2 s_R[WARPS][81];
+    __shared__ union {
+        float u[WARPS][256];
+        float4 V[WARPS][81];
+    } smem_uv;
+    #define s_u smem_uv.u
     __shared__ float s_Q8[WARPS][8][8];
     __shared__ float s_a8_p[WARPS][8];
     __shared__ float s_a8_m[WARPS][8];
@@ -420,14 +427,29 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1m_superblock_cd_v5(
     const long long r64 = (long long)r;
     const long long col_off = (long long)sb_idx * 256;
 
+    if (tid < 81) {
+        int p0 = tid;
+        int d0 = p0 % 3; p0 /= 3;
+        int d1 = p0 % 3; p0 /= 3;
+        int d2 = p0 % 3; p0 /= 3;
+        int d3 = p0;
+        s_c4[tid] = make_float4((float)(d0 - 1), (float)(d1 - 1), (float)(d2 - 1), (float)(d3 - 1));
+    }
     #pragma unroll
     for (int t = 0; t < 8; ++t) {
         int idx = t * 256 + tid;
         unsigned long long v = d_grid[idx];
-        #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            s_grid_soa[b][idx] = (signed char)((v >> (8 * b)) & 0xFFULL);
-        }
+        int c0 = (int)(signed char)(v & 0xFFULL) + 1;
+        int c1 = (int)(signed char)((v >> 8) & 0xFFULL) + 1;
+        int c2 = (int)(signed char)((v >> 16) & 0xFFULL) + 1;
+        int c3 = (int)(signed char)((v >> 24) & 0xFFULL) + 1;
+        int c4 = (int)(signed char)((v >> 32) & 0xFFULL) + 1;
+        int c5 = (int)(signed char)((v >> 40) & 0xFFULL) + 1;
+        int c6 = (int)(signed char)((v >> 48) & 0xFFULL) + 1;
+        int c7 = (int)(signed char)((v >> 56) & 0xFFULL) + 1;
+        int plo = c0 + 3 * (c1 + 3 * (c2 + 3 * c3));
+        int phi = c4 + 3 * (c5 + 3 * (c6 + 3 * c7));
+        s_pairs[idx] = (unsigned short)(plo | (phi << 8));
     }
     __syncthreads();
 
@@ -447,16 +469,17 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1m_superblock_cd_v5(
         d_r      = d_all[r64 * n_sb + sb_idx];
         dl_lane  = d_r * (2.0f * (float)ls_lane + 1.0f);
         delta_lane = neg_lane ? -0.125f : 0.125f;
+        unsigned long long gv0 = d_grid[qidx];
         #pragma unroll
         for (int c = 0; c < 8; ++c) {
             g[c]  = g_ptr[c];
-            cg[c] = (float)s_grid_soa[c][qidx];
+            cg[c] = (float)(signed char)((gv0 >> (8 * c)) & 0xFFULL);
             w[c]  = dl_lane * (cg[c] + delta_lane);
             dw[c] = 0.0f;
         }
     }
 
-    // Step 1: Joint 2048-codeword x 2-delta exact 8D quadratic search across all 32 groups!
+    // Step 1: Exact 4+4 Quadratic Meet-in-the-Middle joint 2048 x 2-delta 8D quadratic search!
     for (int tile = 0; tile < 16; ++tile) {
         const int r0 = tile * 16;
         #pragma unroll
@@ -481,7 +504,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1m_superblock_cd_v5(
             __syncwarp();
 
             if (valid_r && lane < 8 && dl_grp > 1e-12f) {
-                // Remove full current group weight w -> g0 = g - H_88 * w
                 float hw = 0.0f;
                 float hsum = 0.0f;
                 #pragma unroll
@@ -492,9 +514,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1m_superblock_cd_v5(
                 }
                 float g0 = s_bufA[warp_id][lane] - hw;
                 float dl2 = dl_grp * dl_grp;
-                // Candidate y = dl * (c + delta):
-                // E(c, delta) = dl^2 (c+d)^T H (c+d) + 2 dl g0^T (c+d)
-                //             = c^T Q c + (2 dl g0 + 2 dl^2 delta H*1)^T c + (2 dl delta g0^T 1 + dl^2 delta^2 1^T H 1)
                 s_a8_p[warp_id][lane] = 2.0f * dl_grp * g0 + 0.25f * dl2 * hsum;
                 s_a8_m[warp_id][lane] = 2.0f * dl_grp * g0 - 0.25f * dl2 * hsum;
                 s_Q8[warp_id][lane][lane] = dl2 * s_H16[rloc + lane][base + lane];
@@ -502,12 +521,6 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1m_superblock_cd_v5(
                 for (int m = lane + 1; m < 8; ++m) {
                     s_Q8[warp_id][lane][m] = 2.0f * dl2 * s_H16[rloc + lane][base + m];
                 }
-                if (lane == 0) {
-                    // Difference between delta=-0.125 and delta=+0.125 constant terms:
-                    // C(-0.125) - C(+0.125) = -0.5 * dl * sum(g0)
-                    // Computed below via warp-lane 0..7 sum!
-                }
-                // Store 2*dl*g0 in s_bufA for constant delta offset reduction
                 s_bufA[warp_id][lane] = g0;
             }
             __syncwarp();
@@ -515,7 +528,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1m_superblock_cd_v5(
                 float sg0 = 0.0f;
                 #pragma unroll
                 for (int m = 0; m < 8; ++m) sg0 += s_bufA[warp_id][m];
-                s_delta_diff[warp_id] = -0.5f * dl_grp * sg0;  // C(-0.125) - C(+0.125)
+                s_delta_diff[warp_id] = -0.5f * dl_grp * sg0;
             }
             __syncwarp();
 
@@ -523,29 +536,43 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1m_superblock_cd_v5(
             int best_pack = (old_neg << 11) | old_qidx;
             float my_old_qsc = 1e30f;
             if (valid_r && dl_grp > 1e-12f) {
-                float ap0 = s_a8_p[warp_id][0], ap1 = s_a8_p[warp_id][1], ap2 = s_a8_p[warp_id][2], ap3 = s_a8_p[warp_id][3];
-                float ap4 = s_a8_p[warp_id][4], ap5 = s_a8_p[warp_id][5], ap6 = s_a8_p[warp_id][6], ap7 = s_a8_p[warp_id][7];
-                float am0 = s_a8_m[warp_id][0], am1 = s_a8_m[warp_id][1], am2 = s_a8_m[warp_id][2], am3 = s_a8_m[warp_id][3];
-                float am4 = s_a8_m[warp_id][4], am5 = s_a8_m[warp_id][5], am6 = s_a8_m[warp_id][6], am7 = s_a8_m[warp_id][7];
                 float ddiff = s_delta_diff[warp_id];
+                for (int p = lane; p < 81; p += 32) {
+                    float4 cv = s_c4[p];
+                    float c0 = cv.x, c1 = cv.y, c2 = cv.z, c3 = cv.w;
+                    float qlo = fmaf(c0, fmaf(c0, s_Q8[warp_id][0][0], fmaf(c1, s_Q8[warp_id][0][1], fmaf(c2, s_Q8[warp_id][0][2], c3 * s_Q8[warp_id][0][3]))),
+                                fmaf(c1, fmaf(c1, s_Q8[warp_id][1][1], fmaf(c2, s_Q8[warp_id][1][2], c3 * s_Q8[warp_id][1][3])),
+                                fmaf(c2, fmaf(c2, s_Q8[warp_id][2][2], c3 * s_Q8[warp_id][2][3]),
+                                     c3 * c3 * s_Q8[warp_id][3][3])));
+                    float qhi = fmaf(c0, fmaf(c0, s_Q8[warp_id][4][4], fmaf(c1, s_Q8[warp_id][4][5], fmaf(c2, s_Q8[warp_id][4][6], c3 * s_Q8[warp_id][4][7]))),
+                                fmaf(c1, fmaf(c1, s_Q8[warp_id][5][5], fmaf(c2, s_Q8[warp_id][5][6], c3 * s_Q8[warp_id][5][7])),
+                                fmaf(c2, fmaf(c2, s_Q8[warp_id][6][6], c3 * s_Q8[warp_id][6][7]),
+                                     c3 * c3 * s_Q8[warp_id][7][7])));
+                    float lp = qlo + fmaf(c0, s_a8_p[warp_id][0], fmaf(c1, s_a8_p[warp_id][1], fmaf(c2, s_a8_p[warp_id][2], c3 * s_a8_p[warp_id][3])));
+                    float lm = qlo + ddiff + fmaf(c0, s_a8_m[warp_id][0], fmaf(c1, s_a8_m[warp_id][1], fmaf(c2, s_a8_m[warp_id][2], c3 * s_a8_m[warp_id][3])));
+                    float rp = qhi + fmaf(c0, s_a8_p[warp_id][4], fmaf(c1, s_a8_p[warp_id][5], fmaf(c2, s_a8_p[warp_id][6], c3 * s_a8_p[warp_id][7])));
+                    float rm = qhi + fmaf(c0, s_a8_m[warp_id][4], fmaf(c1, s_a8_m[warp_id][5], fmaf(c2, s_a8_m[warp_id][6], c3 * s_a8_m[warp_id][7])));
+                    float v0 = fmaf(c0, s_Q8[warp_id][0][4], fmaf(c1, s_Q8[warp_id][0][5], fmaf(c2, s_Q8[warp_id][0][6], c3 * s_Q8[warp_id][0][7])));
+                    float v1 = fmaf(c0, s_Q8[warp_id][1][4], fmaf(c1, s_Q8[warp_id][1][5], fmaf(c2, s_Q8[warp_id][1][6], c3 * s_Q8[warp_id][1][7])));
+                    float v2 = fmaf(c0, s_Q8[warp_id][2][4], fmaf(c1, s_Q8[warp_id][2][5], fmaf(c2, s_Q8[warp_id][2][6], c3 * s_Q8[warp_id][2][7])));
+                    float v3 = fmaf(c0, s_Q8[warp_id][3][4], fmaf(c1, s_Q8[warp_id][3][5], fmaf(c2, s_Q8[warp_id][3][6], c3 * s_Q8[warp_id][3][7])));
+                    s_L[warp_id][p] = make_float2(lp, lm);
+                    s_R[warp_id][p] = make_float2(rp, rm);
+                    smem_uv.V[warp_id][p] = make_float4(v0, v1, v2, v3);
+                }
+                __syncwarp();
                 for (int t = 0; t < 64; ++t) {
                     int idx = t * 32 + lane;
-                    float c0 = (float)s_grid_soa[0][idx], c1 = (float)s_grid_soa[1][idx];
-                    float c2 = (float)s_grid_soa[2][idx], c3 = (float)s_grid_soa[3][idx];
-                    float c4 = (float)s_grid_soa[4][idx], c5 = (float)s_grid_soa[5][idx];
-                    float c6 = (float)s_grid_soa[6][idx], c7 = (float)s_grid_soa[7][idx];
-                    float q = 0.0f;
-                    if (c0 != 0.0f) q = fmaf(c0, fmaf(c0, s_Q8[warp_id][0][0], fmaf(c1, s_Q8[warp_id][0][1], fmaf(c2, s_Q8[warp_id][0][2], fmaf(c3, s_Q8[warp_id][0][3], fmaf(c4, s_Q8[warp_id][0][4], fmaf(c5, s_Q8[warp_id][0][5], fmaf(c6, s_Q8[warp_id][0][6], c7 * s_Q8[warp_id][0][7]))))))), q);
-                    if (c1 != 0.0f) q = fmaf(c1, fmaf(c1, s_Q8[warp_id][1][1], fmaf(c2, s_Q8[warp_id][1][2], fmaf(c3, s_Q8[warp_id][1][3], fmaf(c4, s_Q8[warp_id][1][4], fmaf(c5, s_Q8[warp_id][1][5], fmaf(c6, s_Q8[warp_id][1][6], c7 * s_Q8[warp_id][1][7])))))), q);
-                    if (c2 != 0.0f) q = fmaf(c2, fmaf(c2, s_Q8[warp_id][2][2], fmaf(c3, s_Q8[warp_id][2][3], fmaf(c4, s_Q8[warp_id][2][4], fmaf(c5, s_Q8[warp_id][2][5], fmaf(c6, s_Q8[warp_id][2][6], c7 * s_Q8[warp_id][2][7]))))), q);
-                    if (c3 != 0.0f) q = fmaf(c3, fmaf(c3, s_Q8[warp_id][3][3], fmaf(c4, s_Q8[warp_id][3][4], fmaf(c5, s_Q8[warp_id][3][5], fmaf(c6, s_Q8[warp_id][3][6], c7 * s_Q8[warp_id][3][7])))), q);
-                    if (c4 != 0.0f) q = fmaf(c4, fmaf(c4, s_Q8[warp_id][4][4], fmaf(c5, s_Q8[warp_id][4][5], fmaf(c6, s_Q8[warp_id][4][6], c7 * s_Q8[warp_id][4][7]))), q);
-                    if (c5 != 0.0f) q = fmaf(c5, fmaf(c5, s_Q8[warp_id][5][5], fmaf(c6, s_Q8[warp_id][5][6], c7 * s_Q8[warp_id][5][7])), q);
-                    if (c6 != 0.0f) q = fmaf(c6, fmaf(c6, s_Q8[warp_id][6][6], c7 * s_Q8[warp_id][6][7]), q);
-                    if (c7 != 0.0f) q = fmaf(c7 * c7, s_Q8[warp_id][7][7], q);
-
-                    float sc_p = q + fmaf(c0, ap0, fmaf(c1, ap1, fmaf(c2, ap2, fmaf(c3, ap3, fmaf(c4, ap4, fmaf(c5, ap5, fmaf(c6, ap6, c7 * ap7)))))));
-                    float sc_m = q + ddiff + fmaf(c0, am0, fmaf(c1, am1, fmaf(c2, am2, fmaf(c3, am3, fmaf(c4, am4, fmaf(c5, am5, fmaf(c6, am6, c7 * am7)))))));
+                    unsigned short pr = s_pairs[idx];
+                    int plo = pr & 0xFFu;
+                    int phi = pr >> 8;
+                    float4 cl = s_c4[plo];
+                    float4 vv = smem_uv.V[warp_id][phi];
+                    float2 lv = s_L[warp_id][plo];
+                    float2 rv = s_R[warp_id][phi];
+                    float cross = fmaf(cl.x, vv.x, fmaf(cl.y, vv.y, fmaf(cl.z, vv.z, cl.w * vv.w)));
+                    float sc_p = lv.x + rv.x + cross;
+                    float sc_m = lv.y + rv.y + cross;
                     if (idx == old_qidx) my_old_qsc = old_neg ? sc_m : sc_p;
                     if (sc_p < best_qsc) { best_qsc = sc_p; best_pack = idx; }
                     if (sc_m < best_qsc) { best_qsc = sc_m; best_pack = 2048 | idx; }
@@ -562,9 +589,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1m_superblock_cd_v5(
                     qidx = new_qidx;
                     neg_lane = new_neg;
                     delta_lane = new_neg ? -0.125f : 0.125f;
+                    unsigned long long gvn = d_grid[new_qidx];
                     #pragma unroll
                     for (int m = 0; m < 8; ++m) {
-                        cg[m] = (float)s_grid_soa[m][new_qidx];
+                        cg[m] = (float)(signed char)((gvn >> (8 * m)) & 0xFFULL);
                         float wn = dl_lane * (cg[m] + delta_lane);
                         float d_val = wn - w[m];
                         w[m] = wn; dw[m] += d_val;
@@ -717,6 +745,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1m_superblock_cd_v5(
         for (int c = 0; c < 8; ++c) d_ptr[c] = dw[c];
     }
 }
+#undef s_u
 
 // =========================================================================
 // 3. FUSED 1-PASS SM_120 UNPACK KERNELS (ALL 10 STOCK GGUF FORMATS -> BF16)

@@ -1605,8 +1605,15 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1s_superblock_cd_v3(
     const unsigned char* __restrict__ active_rows
 ) {
     __shared__ float s_H16[16][260];
-    __shared__ float s_u[WARPS][256];
-    __shared__ signed char s_grid_soa[8][2048];
+    __shared__ __align__(16) unsigned short s_pairs[2048];
+    __shared__ __align__(16) float4 s_c4[81];
+    __shared__ float s_L[WARPS][81];
+    __shared__ float s_R[WARPS][81];
+    __shared__ union {
+        float u[WARPS][256];
+        float4 V[WARPS][81];
+    } smem_uv;
+    #define s_u smem_uv.u
     __shared__ float s_Q8[WARPS][8][8];
     __shared__ float s_a8[WARPS][8];
     __shared__ float s_bufA[WARPS][8];
@@ -1629,14 +1636,30 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1s_superblock_cd_v3(
     }
     const long long col_off = (long long)sb_idx * 256;
 
+    // Precompute 4+4 ternary pair table s_pairs[2048] & 81-entry float4 basis s_c4[81] (saves 12 KB SMEM!)
+    if (tid < 81) {
+        int p0 = tid;
+        int d0 = p0 % 3; p0 /= 3;
+        int d1 = p0 % 3; p0 /= 3;
+        int d2 = p0 % 3; p0 /= 3;
+        int d3 = p0;
+        s_c4[tid] = make_float4((float)(d0 - 1), (float)(d1 - 1), (float)(d2 - 1), (float)(d3 - 1));
+    }
     #pragma unroll
     for (int t = 0; t < 8; ++t) {
         int idx = t * 256 + tid;
         unsigned long long v = d_grid[idx];
-        #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            s_grid_soa[b][idx] = (signed char)((v >> (8 * b)) & 0xFFULL);
-        }
+        int c0 = (int)(signed char)(v & 0xFFULL) + 1;
+        int c1 = (int)(signed char)((v >> 8) & 0xFFULL) + 1;
+        int c2 = (int)(signed char)((v >> 16) & 0xFFULL) + 1;
+        int c3 = (int)(signed char)((v >> 24) & 0xFFULL) + 1;
+        int c4 = (int)(signed char)((v >> 32) & 0xFFULL) + 1;
+        int c5 = (int)(signed char)((v >> 40) & 0xFFULL) + 1;
+        int c6 = (int)(signed char)((v >> 48) & 0xFFULL) + 1;
+        int c7 = (int)(signed char)((v >> 56) & 0xFFULL) + 1;
+        int plo = c0 + 3 * (c1 + 3 * (c2 + 3 * c3));
+        int phi = c4 + 3 * (c5 + 3 * (c6 + 3 * c7));
+        s_pairs[idx] = (unsigned short)(plo | (phi << 8));
     }
     __syncthreads();
 
@@ -1656,16 +1679,18 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1s_superblock_cd_v3(
         d_r      = d_all[r64 * n_sb + sb_idx];
         dl_lane  = d_r * (2.0f * (float)ls_lane + 1.0f);
         delta_lane = neg_lane ? -0.125f : 0.125f;
+        unsigned long long gv0 = d_grid[qidx];
         #pragma unroll
         for (int c = 0; c < 8; ++c) {
             g[c]  = g_ptr[c];
-            cg[c] = (float)s_grid_soa[c][qidx];
+            cg[c] = (float)(signed char)((gv0 >> (8 * c)) & 0xFFULL);
             w[c]  = dl_lane * (cg[c] + delta_lane);
             dw[c] = 0.0f;
         }
     }
 
-    // Step 1: Exact 2048-entry 8D ternary lattice search across 32 groups
+    // Step 1: Exact 4+4 Quadratic Meet-in-the-Middle 2048-entry 8D ternary lattice search!
+    // Decomposes c^T Q c + a^T c = L[p_lo] + R[p_hi] + c_lo . (Q_01 c_hi): ~6x fewer ops, 0 branches, exact!
     for (int tile = 0; tile < 16; ++tile) {
         const int r0 = tile * 16;
         #pragma unroll
@@ -1707,23 +1732,36 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1s_superblock_cd_v3(
             int best_qidx = old_qidx;
             float my_old_qsc = 1e30f;
             if (valid_r && dl_grp > 1e-12f) {
-                float a0 = s_a8[warp_id][0], a1 = s_a8[warp_id][1], a2 = s_a8[warp_id][2], a3 = s_a8[warp_id][3];
-                float a4 = s_a8[warp_id][4], a5 = s_a8[warp_id][5], a6 = s_a8[warp_id][6], a7 = s_a8[warp_id][7];
+                // Collaboratively build 81-entry exact 4D quadratic tables L, R, and cross-vector V = Q_01 c_hi
+                for (int p = lane; p < 81; p += 32) {
+                    float4 cv = s_c4[p];
+                    float c0 = cv.x, c1 = cv.y, c2 = cv.z, c3 = cv.w;
+                    float lv = fmaf(c0, fmaf(c0, s_Q8[warp_id][0][0], fmaf(c1, s_Q8[warp_id][0][1], fmaf(c2, s_Q8[warp_id][0][2], fmaf(c3, s_Q8[warp_id][0][3], s_a8[warp_id][0])))),
+                               fmaf(c1, fmaf(c1, s_Q8[warp_id][1][1], fmaf(c2, s_Q8[warp_id][1][2], fmaf(c3, s_Q8[warp_id][1][3], s_a8[warp_id][1]))),
+                               fmaf(c2, fmaf(c2, s_Q8[warp_id][2][2], fmaf(c3, s_Q8[warp_id][2][3], s_a8[warp_id][2])),
+                                    c3 * fmaf(c3, s_Q8[warp_id][3][3], s_a8[warp_id][3]))));
+                    float rv = fmaf(c0, fmaf(c0, s_Q8[warp_id][4][4], fmaf(c1, s_Q8[warp_id][4][5], fmaf(c2, s_Q8[warp_id][4][6], fmaf(c3, s_Q8[warp_id][4][7], s_a8[warp_id][4])))),
+                               fmaf(c1, fmaf(c1, s_Q8[warp_id][5][5], fmaf(c2, s_Q8[warp_id][5][6], fmaf(c3, s_Q8[warp_id][5][7], s_a8[warp_id][5]))),
+                               fmaf(c2, fmaf(c2, s_Q8[warp_id][6][6], fmaf(c3, s_Q8[warp_id][6][7], s_a8[warp_id][6])),
+                                    c3 * fmaf(c3, s_Q8[warp_id][7][7], s_a8[warp_id][7]))));
+                    float v0 = fmaf(c0, s_Q8[warp_id][0][4], fmaf(c1, s_Q8[warp_id][0][5], fmaf(c2, s_Q8[warp_id][0][6], c3 * s_Q8[warp_id][0][7])));
+                    float v1 = fmaf(c0, s_Q8[warp_id][1][4], fmaf(c1, s_Q8[warp_id][1][5], fmaf(c2, s_Q8[warp_id][1][6], c3 * s_Q8[warp_id][1][7])));
+                    float v2 = fmaf(c0, s_Q8[warp_id][2][4], fmaf(c1, s_Q8[warp_id][2][5], fmaf(c2, s_Q8[warp_id][2][6], c3 * s_Q8[warp_id][2][7])));
+                    float v3 = fmaf(c0, s_Q8[warp_id][3][4], fmaf(c1, s_Q8[warp_id][3][5], fmaf(c2, s_Q8[warp_id][3][6], c3 * s_Q8[warp_id][3][7])));
+                    s_L[warp_id][p] = lv;
+                    s_R[warp_id][p] = rv;
+                    smem_uv.V[warp_id][p] = make_float4(v0, v1, v2, v3);
+                }
+                __syncwarp();
                 for (int t = 0; t < 64; ++t) {
                     int idx = t * 32 + lane;
-                    float c0 = (float)s_grid_soa[0][idx], c1 = (float)s_grid_soa[1][idx];
-                    float c2 = (float)s_grid_soa[2][idx], c3 = (float)s_grid_soa[3][idx];
-                    float c4 = (float)s_grid_soa[4][idx], c5 = (float)s_grid_soa[5][idx];
-                    float c6 = (float)s_grid_soa[6][idx], c7 = (float)s_grid_soa[7][idx];
-                    float sc = 0.0f;
-                    if (c0 != 0.0f) sc = fmaf(c0, a0 + s_Q8[warp_id][0][0]*c0 + s_Q8[warp_id][0][1]*c1 + s_Q8[warp_id][0][2]*c2 + s_Q8[warp_id][0][3]*c3 + s_Q8[warp_id][0][4]*c4 + s_Q8[warp_id][0][5]*c5 + s_Q8[warp_id][0][6]*c6 + s_Q8[warp_id][0][7]*c7, sc);
-                    if (c1 != 0.0f) sc = fmaf(c1, a1 + s_Q8[warp_id][1][1]*c1 + s_Q8[warp_id][1][2]*c2 + s_Q8[warp_id][1][3]*c3 + s_Q8[warp_id][1][4]*c4 + s_Q8[warp_id][1][5]*c5 + s_Q8[warp_id][1][6]*c6 + s_Q8[warp_id][1][7]*c7, sc);
-                    if (c2 != 0.0f) sc = fmaf(c2, a2 + s_Q8[warp_id][2][2]*c2 + s_Q8[warp_id][2][3]*c3 + s_Q8[warp_id][2][4]*c4 + s_Q8[warp_id][2][5]*c5 + s_Q8[warp_id][2][6]*c6 + s_Q8[warp_id][2][7]*c7, sc);
-                    if (c3 != 0.0f) sc = fmaf(c3, a3 + s_Q8[warp_id][3][3]*c3 + s_Q8[warp_id][3][4]*c4 + s_Q8[warp_id][3][5]*c5 + s_Q8[warp_id][3][6]*c6 + s_Q8[warp_id][3][7]*c7, sc);
-                    if (c4 != 0.0f) sc = fmaf(c4, a4 + s_Q8[warp_id][4][4]*c4 + s_Q8[warp_id][4][5]*c5 + s_Q8[warp_id][4][6]*c6 + s_Q8[warp_id][4][7]*c7, sc);
-                    if (c5 != 0.0f) sc = fmaf(c5, a5 + s_Q8[warp_id][5][5]*c5 + s_Q8[warp_id][5][6]*c6 + s_Q8[warp_id][5][7]*c7, sc);
-                    if (c6 != 0.0f) sc = fmaf(c6, a6 + s_Q8[warp_id][6][6]*c6 + s_Q8[warp_id][6][7]*c7, sc);
-                    if (c7 != 0.0f) sc = fmaf(c7, a7 + s_Q8[warp_id][7][7]*c7, sc);
+                    unsigned short pr = s_pairs[idx];
+                    int plo = pr & 0xFFu;
+                    int phi = pr >> 8;
+                    float4 cl = s_c4[plo];
+                    float4 vv = smem_uv.V[warp_id][phi];
+                    float sc = s_L[warp_id][plo] + s_R[warp_id][phi]
+                             + fmaf(cl.x, vv.x, fmaf(cl.y, vv.y, fmaf(cl.z, vv.z, cl.w * vv.w)));
                     if (idx == old_qidx) my_old_qsc = sc;
                     if (sc < best_qsc) { best_qsc = sc; best_qidx = idx; }
                 }
@@ -1734,9 +1772,10 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1s_superblock_cd_v3(
             int q_changed = 0;
             if (valid_r && lane == owner && dl_grp > 1e-12f && best_qidx != qidx && best_qsc < old_qsc - 1e-12f) {
                 qidx = best_qidx;
+                unsigned long long gvn = d_grid[best_qidx];
                 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
-                    float nc = (float)s_grid_soa[j][best_qidx];
+                    float nc = (float)(signed char)((gvn >> (8 * j)) & 0xFFULL);
                     float nw = dl_lane * (nc + delta_lane);
                     float dl = nw - w[j];
                     cg[j] = nc; w[j] = nw; dw[j] += dl;
@@ -1915,6 +1954,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1s_superblock_cd_v3(
         if (lane == 0) d_all[r64 * n_sb + sb_idx] = d_r;
     }
 }
+#undef s_u
 
 // =========================================================================
 // PART B1: IQ2_XXS v3.2 CD Kernel (__launch_bounds__(256, 2) fixes 129->128 reg cliff!)

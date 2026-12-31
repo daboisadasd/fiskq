@@ -232,7 +232,7 @@ def _refit_q6_base(W, importance, d, sc, codes, S=None, resnap=True, q_lo=-32, q
             torch.where(keep[..., None, None], q1.int(), codes))
 
 
-def _correct_codes(W, codes, step, bias, S, passes, lower, upper):
+def _correct_codes(W, codes, step, bias, S, passes, lower, upper, base_eng=None):
     """Greedy sequential exact-S integer polish: up to 8 moves per pass (1 per 32-col group),
     updating gradient g after each accepted move so correlated pairs never discard valid gains."""
     if passes == 0:
@@ -243,6 +243,11 @@ def _correct_codes(W, codes, step, bias, S, passes, lower, upper):
     q = codes.reshape(rows, QK_K).clone()
     a = step.unsqueeze(-1).expand_as(W).reshape(rows, QK_K)
     target = (W if bias is None else W + bias.unsqueeze(-1)).reshape(rows, QK_K)
+    if W.is_cuda and base_eng is not None and hasattr(base_eng, "base_kernels"):
+        from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+        g = (target - a * q) @ S
+        q = NVRTCGSQEngine.get(W.device, base_eng).correct_codes_256(q, a, g, S, passes, lower, upper)
+        return q.reshape_as(codes)
     S_diag = S.diagonal()
     starts = torch.arange(0, QK_K, 32, device=W.device)
     row_idx = torch.arange(rows, device=W.device)
@@ -277,7 +282,7 @@ def _correct_codes(W, codes, step, bias, S, passes, lower, upper):
 
 @torch.no_grad()
 def quantize_q5_k_imatrix(W_f32: torch.Tensor, H_diag: torch.Tensor = None, iters: int = 2, *, refine=None,
-                          S=None, passes=0, refit=False):
+                          S=None, passes=0, refit=False, base_eng=None):
     """Weighted asymmetric Q5_K quantizer (5-bit q in 0..31, 6-bit sc/m in 0..63) -> (raw_u8, W_q)."""
     d_out, d_in = W_f32.shape
     assert d_in % QK_K == 0
@@ -350,7 +355,7 @@ def quantize_q5_k_imatrix(W_f32: torch.Tensor, H_diag: torch.Tensor = None, iter
         d_eff = d.float().unsqueeze(-1) * sc_i.float()
         m_eff = dmin.float().unsqueeze(-1) * m_i.float()
     if passes:
-        q_i = _correct_codes(W, q_i, d_eff, m_eff, S, passes, 0, 31)
+        q_i = _correct_codes(W, q_i, d_eff, m_eff, S, passes, 0, 31, base_eng=base_eng)
         if refit:
             d, dmin, q_i = _refit_q5_bases(W, H_diag, d, dmin, sc_i, m_i, q_i, S=S, resnap=False)
             d_eff = d.float().unsqueeze(-1) * sc_i.float()
@@ -435,12 +440,27 @@ def unpack_q3_k(raw_u8: torch.Tensor, s_d: torch.Tensor = None) -> torch.Tensor:
 
 @torch.no_grad()
 def quantize_q3_k_imatrix(W_f32: torch.Tensor, H_diag: torch.Tensor = None, iters: int = 3, *,
-                          S=None, passes: int = 0):
+                          S=None, passes: int = 0, base_eng=None):
     """Weighted symmetric Q3_K quantizer (3-bit signed q in -4..3, 6-bit signed sc in -32..31) -> (raw_u8, W_q)."""
     d_out, d_in = W_f32.shape
     assert d_in % QK_K == 0
     n_sb = d_in // QK_K
     dev = W_f32.device
+    # Fast path: Fused register-resident Blackwell NVRTC kernel (~60x faster, bit-exact layout!)
+    if dev.type == "cuda" and base_eng is not None and hasattr(base_eng, "base_kernels"):
+        from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+        gsq_cu = NVRTCGSQEngine.get(dev, base_eng)
+        if S is None and passes == 0:
+            return gsq_cu.quantize_q3_k_imatrix_fused(W_f32, H_diag, iters=iters, do_refit_pack=True)
+        d, sc_i, q_s = gsq_cu.quantize_q3_k_imatrix_fused(W_f32, H_diag, iters=iters, do_refit_pack=False)
+        W = W_f32.float().view(d_out, n_sb, 16, 16)
+        d, q_s = _refit_q6_base(W, H_diag, d, sc_i, q_s, S=S, resnap=True, q_lo=-4, q_hi=3)
+        dl = d.float().unsqueeze(-1) * sc_i.float()
+        if passes:
+            q_s = _correct_codes(W, q_s, dl, None, S, passes, -4, 3, base_eng=base_eng)
+            d, q_s = _refit_q6_base(W, H_diag, d, sc_i, q_s, S=S, resnap=False, q_lo=-4, q_hi=3)
+        return gsq_cu.pack_q3_k_fused(d, sc_i, q_s)
+
     W = W_f32.float().view(d_out, n_sb, 16, 16)
     w_imp = torch.ones((1, n_sb, 16, 16), device=dev, dtype=torch.float32) if H_diag is None else (
         H_diag.float().clamp(min=1e-12).view(1, n_sb, 16, 16)
@@ -572,7 +592,7 @@ def unpack_q6_k(raw_u8: torch.Tensor, s_d: torch.Tensor = None) -> torch.Tensor:
 
 @torch.no_grad()
 def quantize_q6_k_imatrix(W_f32: torch.Tensor, H_diag: torch.Tensor = None, iters: int = 2, *, refine=None,
-                          S=None, passes=0):
+                          S=None, passes=0, base_eng=None):
     """Weighted symmetric Q6_K quantizer (6-bit signed q in -32..31, 8-bit signed sc in -128..127) -> (raw_u8, W_q)."""
     d_out, d_in = W_f32.shape
     assert d_in % QK_K == 0
@@ -619,7 +639,7 @@ def quantize_q6_k_imatrix(W_f32: torch.Tensor, H_diag: torch.Tensor = None, iter
     d, q_s = _refit_q6_base(W, H_diag, d, sc_i, q_s, S=S, resnap=True)
     dl = d.float().unsqueeze(-1) * sc_i.float()
     if passes:
-        q_s = _correct_codes(W, q_s, dl, None, S, passes, -32, 31)
+        q_s = _correct_codes(W, q_s, dl, None, S, passes, -32, 31, base_eng=base_eng)
         d, q_s = _refit_q6_base(W, H_diag, d, sc_i, q_s, S=S, resnap=False)
         dl = d.float().unsqueeze(-1) * sc_i.float()
     W_q = (q_s.float() * dl.unsqueeze(-1)).reshape(d_out, d_in)
@@ -952,15 +972,15 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
         if fmt == "Q3_K":
             return quantize_q3_k_imatrix(
                 W_f32, H_diag, iters=iters, S=S,
-                passes=self.correction_passes if projection else 0)
+                passes=self.correction_passes if projection else 0, base_eng=self)
         if fmt == "Q5_K":
             return quantize_q5_k_imatrix(
                 W_f32, H_diag, iters=iters, refine=self._refine_fields, S=S,
-                passes=self.correction_passes if projection else 0, refit=projection and self.refit_q5)
+                passes=self.correction_passes if projection else 0, refit=projection and self.refit_q5, base_eng=self)
         if fmt == "Q6_K":
             return quantize_q6_k_imatrix(
                 W_f32, H_diag, iters=iters, refine=self._refine_fields, S=S,
-                passes=self.correction_passes if projection else 0)
+                passes=self.correction_passes if projection else 0, base_eng=self)
         if fmt == "IQ1_M":
             return super().quantize_imatrix_fast(fmt, W_f32, H_diag, iters=iters)
         return f5.f3.SM120FastEightFormatEngine.quantize_imatrix_fast(self, fmt, W_f32, H_diag, iters=iters)

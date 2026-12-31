@@ -667,7 +667,12 @@ def qronos_iq_alt_refine(
                 prev_j = j
                 prev_rhs = rhs_j.contiguous()
                 Z_j = torch.cholesky_solve(rhs_j.T, L_blocks[j]).T.contiguous()
-                if fmt in ("Q2_K", "Q3_K", "IQ1_M"):
+                if fmt == "Q3_K":
+                    raw_cand, Q_cand = eng.quantize_imatrix_fast(
+                        fmt, Z_j, diag_blocks[j], iters=2, projection=True,
+                        S=S_j if getattr(eng, "correction_passes", 0) else None,
+                    )
+                elif fmt in ("Q2_K", "IQ1_M"):
                     raw_cand, Q_cand = eng.quantize_cd_vp(
                         fmt, Z_j, S_j, diag_blocks[j], sweeps=sweeps, HW_target=rhs_j,
                     )

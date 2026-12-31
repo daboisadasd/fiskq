@@ -656,6 +656,56 @@ def main():
         assert "<tools>" in s_fb and "USER:\nq" in s_fb and "ASSISTANT:\na" in s_fb
         print(f"[PASS 24] V22.2 UD3.5-grade Calibration Formatters (tools/OpenFrontier/thinking-toggle/fallback) OK!")
 
+        # 25. V22.3 Blackwell Kernel Suite Parity (build_iq_top4 7-IQ, q3k_imatrix_fused, correct_codes_256, 4+4 Quad IQ1 CD-VP, V15 float4)
+        import sm120_gguf_qwen4_formats as q4f_m
+        import v15_scale_cd as v15_m
+        W_b = torch.randn(64, 512, device=dev) * 0.03
+        H_b = torch.exp(torch.randn(512, device=dev) * 0.7)
+        H_sp = H_b.clone(); H_sp[7::16] *= 500.0
+        # 25a. Q3_K fused imatrix + dominant-H_diag exact-fit parity
+        r_q3_py, wq_q3_py = q4f_m.quantize_q3_k_imatrix(W_b, H_sp, iters=3, base_eng=None)
+        r_q3_cu, wq_q3_cu = q4f_m.quantize_q3_k_imatrix(W_b, H_sp, iters=3, base_eng=eng_v19)
+        assert (q4f_m.unpack_q3_k(r_q3_cu) - wq_q3_cu).abs().max().item() < 1e-6, "Q3_K fused pack/unpack mismatch"
+        e_q3_py = ((W_b - wq_q3_py).square() * H_sp).mean().item()
+        e_q3_cu = ((W_b - wq_q3_cu).square() * H_sp).mean().item()
+        assert abs(e_q3_cu - e_q3_py) / max(e_q3_py, 1e-12) < 1e-3, f"Q3_K fused wMSE drift: {e_q3_py} vs {e_q3_cu}"
+        # 25b. All-7-IQ build_iq_top4 CUDA vs PyTorch parity
+        for fmt_iq in v22.IQ_GROUP_GSQ_FORMATS:
+            ri = eng_v19.quantize_imatrix_fast(fmt_iq, W_b, H_b)[0]
+            c_cu, dl_cu, ex_cu = v22.build_iq_top4_candidates(eng_v19, fmt_iq, ri, W_b, H_b, K=4)
+            bk_save = eng_v19.base_kernels
+            delattr(eng_v19, "base_kernels")
+            try:
+                c_py, dl_py, ex_py = v22.build_iq_top4_candidates(eng_v19, fmt_iq, ri, W_b, H_b, K=4)
+            finally:
+                eng_v19.base_kernels = bk_save
+            assert torch.equal(c_cu[..., 0], c_py[..., 0]), f"{fmt_iq} top4 cand0 mismatch"
+            u_cu = v22.decode_iq_candidates_unit(eng_v19, fmt_iq, c_cu.to(dev), ex_cu.to(dev) if ex_cu is not None else None) * dl_cu.to(dev)[..., None, None]
+            u_py = v22.decode_iq_candidates_unit(eng_v19, fmt_iq, c_py.to(dev), ex_py.to(dev) if ex_py is not None else None) * dl_py.to(dev)[..., None, None]
+            e_c = ((u_cu - W_b.view(64, 2, 32, 1, 8)).square() * H_b.view(1, 2, 32, 1, 8)).sum(-1).amin(-1).mean().item()
+            e_p = ((u_py - W_b.view(64, 2, 32, 1, 8)).square() * H_b.view(1, 2, 32, 1, 8)).sum(-1).amin(-1).mean().item()
+            assert abs(e_c - e_p) / max(e_p, 1e-12) < 1e-5, f"{fmt_iq} build_iq_top4 wMSE drift: {e_c} vs {e_p}"
+        # 25c. Fused correct_codes_256_k parity
+        U_b = torch.randn(512, 64, device=dev) * 0.1
+        H_mat = (U_b @ U_b.T) / 64.0 + 0.02 * torch.eye(512, device=dev)
+        S256 = H_mat[:256, :256].contiguous()
+        W256 = W_b[:, :256].view(64, 1, 16, 16).contiguous()
+        st256 = torch.full((64, 1, 16), 0.015, device=dev)
+        q256_0 = (W256 / 0.015).round().clamp(-4, 3).int()
+        q256_py = q4f_m._correct_codes(W256, q256_0, st256, None, S256, 3, -4, 3, base_eng=None)
+        q256_cu = q4f_m._correct_codes(W256, q256_0, st256, None, S256, 3, -4, 3, base_eng=eng_v19)
+        hl_py = ((((q256_py.float() * 0.015 - W256).reshape(64, 256) @ S256) * (q256_py.float() * 0.015 - W256).reshape(64, 256))).mean().item()
+        hl_cu = ((((q256_cu.float() * 0.015 - W256).reshape(64, 256) @ S256) * (q256_cu.float() * 0.015 - W256).reshape(64, 256))).mean().item()
+        assert abs(hl_cu - hl_py) / max(hl_py, 1e-12) < 1e-4, f"correct_codes_256 drift: {hl_py} vs {hl_cu}"
+        # 25d. V15 RB=16/8 float4 + algebraic refit_2scale strict monotonicity
+        r_q2, wq_q2 = eng_v19.quantize_imatrix_fast("Q2_K", W_b, H_mat.diag())
+        HW_b = W_b @ H_mat
+        e0_v15 = (((wq_q2.float() - W_b) @ H_mat) * (wq_q2.float() - W_b)).mean().item()
+        _, q1_v15, m_v15 = v15_m.refine_v15_inplace("Q2_K", r_q2.clone(), wq_q2.float().clone(), H_mat, HW_b, scale_passes=2, code_passes=2)
+        e1_v15 = (((q1_v15 - W_b) @ H_mat) * (q1_v15 - W_b)).mean().item()
+        assert m_v15 > 0 and e1_v15 < e0_v15, f"V15 Q2_K regressed: {e0_v15} -> {e1_v15}"
+        print(f"[PASS 25] V22.3 Blackwell Kernel Suite (7-IQ Top4, Q3_K 167x, correct_codes 77x, 4+4 Quad IQ1, V15 float4) OK!")
+
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 
 

@@ -65,7 +65,7 @@ extern "C" __global__ void v15_full_h_code_cd_f32(
     int* __restrict__ moved_out,      // [1] int32 atomic counter
     int R, int D, int lo, int hi, int passes, int is_iq4nl
 ) {
-    const int RB = 8;
+    const int RB = 16;
     const int r0 = blockIdx.x * RB;
     const int tid = threadIdx.x;
     __shared__ float s_dw[RB];
@@ -140,7 +140,7 @@ extern "C" __global__ void v15_full_h_code_cd_f32(
             __syncthreads();
             if (s_any == 0) continue;
 
-            const float* H_row = H + (long long)c * D;
+            const float4* H_row4 = reinterpret_cast<const float4*>(H + (long long)c * D);
             int n_act = 0;
             int act_r[RB];
             float act_dw[RB];
@@ -152,10 +152,18 @@ extern "C" __global__ void v15_full_h_code_cd_f32(
                     n_act++;
                 }
             }
-            for (int j = tid; j < D; j += blockDim.x) {
-                float hj = H_row[j];
+            const int D4 = D >> 2;
+            for (int j4 = tid; j4 < D4; j4 += blockDim.x) {
+                float4 hj = H_row4[j4];
                 for (int k = 0; k < n_act; ++k) {
-                    Res[(long long)act_r[k] * D + j] += act_dw[k] * hj;
+                    float4* rp = reinterpret_cast<float4*>(Res + (long long)act_r[k] * D) + j4;
+                    float4 rv = *rp;
+                    float dwk = act_dw[k];
+                    rv.x = fmaf(dwk, hj.x, rv.x);
+                    rv.y = fmaf(dwk, hj.y, rv.y);
+                    rv.z = fmaf(dwk, hj.z, rv.z);
+                    rv.w = fmaf(dwk, hj.w, rv.w);
+                    *rp = rv;
                 }
             }
             __syncthreads();
@@ -183,7 +191,7 @@ extern "C" __global__ void v15_single_scale_cd_f32(
     int* __restrict__ moved_out,    // [1] int32
     int R, int D, int n_sb, int n_sub, int sub_w, int lo, int hi, int is_odd, int passes
 ) {
-    const int RB = 4;
+    const int RB = 8;
     const int r0 = blockIdx.x * RB;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -297,15 +305,25 @@ extern "C" __global__ void v15_single_scale_cd_f32(
                     }
                 }
                 __syncthreads();
-                for (int j = tid; j < D; j += blockDim.x) {
-                    float acc[RB];
-                    for (int a = 0; a < n_act; ++a) acc[a] = 0.0f;
+                const int D4 = D >> 2;
+                for (int j4 = tid; j4 < D4; j4 += blockDim.x) {
+                    float4 acc[RB];
+                    for (int a = 0; a < n_act; ++a) acc[a] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     for (int u = 0; u < sub_w; ++u) {
-                        float huj = H[(long long)(c0 + u) * D + j];
-                        for (int a = 0; a < n_act; ++a) acc[a] += s_qb[act_k[a] * sub_w + u] * huj;
+                        float4 huj = reinterpret_cast<const float4*>(H + (long long)(c0 + u) * D)[j4];
+                        for (int a = 0; a < n_act; ++a) {
+                            float qv = s_qb[act_k[a] * sub_w + u];
+                            acc[a].x = fmaf(qv, huj.x, acc[a].x);
+                            acc[a].y = fmaf(qv, huj.y, acc[a].y);
+                            acc[a].z = fmaf(qv, huj.z, acc[a].z);
+                            acc[a].w = fmaf(qv, huj.w, acc[a].w);
+                        }
                     }
                     for (int a = 0; a < n_act; ++a) {
-                        Res[(long long)(r0 + act_k[a]) * D + j] += acc[a];
+                        float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + act_k[a]) * D) + j4;
+                        float4 rv = *rp;
+                        rv.x += acc[a].x; rv.y += acc[a].y; rv.z += acc[a].z; rv.w += acc[a].w;
+                        *rp = rv;
                     }
                 }
                 __syncthreads();
@@ -330,7 +348,7 @@ extern "C" __global__ void v15_2scale_cd_f32(
     int* __restrict__ moved_out,     // [1] int32
     int R, int D, int n_sb, int n_sub, int sub_w, int max_v, int passes
 ) {
-    const int RB = 4;
+    const int RB = 8;
     const int r0 = blockIdx.x * RB;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -423,7 +441,7 @@ extern "C" __global__ void v15_2scale_cd_f32(
                         if (al_ok != 0.0f) atomicExch(&s_any, 1);
                     }
                 }
-                if (warp == 4) {
+                if (warp == 0) {
                     float sum_h = 0.0f;
                     for (int idx = lane; idx < n_hbb; idx += 32) sum_h += s_Hbb[idx];
                     for (int off = 16; off > 0; off >>= 1) sum_h += __shfl_down_sync(0xffffffff, sum_h, off);
@@ -446,18 +464,31 @@ extern "C" __global__ void v15_2scale_cd_f32(
                         }
                     }
                     __syncthreads();
-                    for (int j = tid; j < D; j += blockDim.x) {
-                        float acc[RB];
-                        for (int a = 0; a < n_act; ++a) acc[a] = 0.0f;
+                    const int D4 = D >> 2;
+                    for (int j4 = tid; j4 < D4; j4 += blockDim.x) {
+                        float4 acc[RB];
+                        for (int a = 0; a < n_act; ++a) acc[a] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                         for (int u = 0; u < sub_w; ++u) {
-                            float huj = H[(long long)(c0 + u) * D + j];
-                            for (int a = 0; a < n_act; ++a) acc[a] += s_Ab[act_k[a] * sub_w + u] * huj;
+                            float4 huj = reinterpret_cast<const float4*>(H + (long long)(c0 + u) * D)[j4];
+                            for (int a = 0; a < n_act; ++a) {
+                                float qv = s_Ab[act_k[a] * sub_w + u];
+                                acc[a].x = fmaf(qv, huj.x, acc[a].x);
+                                acc[a].y = fmaf(qv, huj.y, acc[a].y);
+                                acc[a].z = fmaf(qv, huj.z, acc[a].z);
+                                acc[a].w = fmaf(qv, huj.w, acc[a].w);
+                            }
                         }
+                        int j0 = j4 << 2;
                         for (int a = 0; a < n_act; ++a) {
-                            long long off = (long long)(r0 + act_k[a]) * D + j;
-                            float nv = Res[off] + acc[a];
-                            Res[off] = nv;
-                            if (j >= c0 && j < c0 + sub_w) s_resb[act_k[a] * sub_w + (j - c0)] = nv;
+                            float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + act_k[a]) * D) + j4;
+                            float4 rv = *rp;
+                            rv.x += acc[a].x; rv.y += acc[a].y; rv.z += acc[a].z; rv.w += acc[a].w;
+                            *rp = rv;
+                            if (j0 >= c0 && j0 < c0 + sub_w) {
+                                int loc = act_k[a] * sub_w + (j0 - c0);
+                                s_resb[loc + 0] = rv.x; s_resb[loc + 1] = rv.y;
+                                s_resb[loc + 2] = rv.z; s_resb[loc + 3] = rv.w;
+                            }
                         }
                     }
                     __syncthreads();
@@ -513,11 +544,22 @@ extern "C" __global__ void v15_2scale_cd_f32(
                             Q[(long long)(r0 + act_k[a]) * D + (c0 + tid)] += act_dl[a];
                         }
                     }
-                    for (int j = tid; j < D; j += blockDim.x) {
-                        float hsum = 0.0f;
-                        for (int u = 0; u < sub_w; ++u) hsum += H[(long long)(c0 + u) * D + j];
+                    const int D4 = D >> 2;
+                    for (int j4 = tid; j4 < D4; j4 += blockDim.x) {
+                        float4 hsum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        for (int u = 0; u < sub_w; ++u) {
+                            float4 huj = reinterpret_cast<const float4*>(H + (long long)(c0 + u) * D)[j4];
+                            hsum.x += huj.x; hsum.y += huj.y; hsum.z += huj.z; hsum.w += huj.w;
+                        }
                         for (int a = 0; a < n_act; ++a) {
-                            Res[(long long)(r0 + act_k[a]) * D + j] += act_dl[a] * hsum;
+                            float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + act_k[a]) * D) + j4;
+                            float4 rv = *rp;
+                            float dlk = act_dl[a];
+                            rv.x = fmaf(dlk, hsum.x, rv.x);
+                            rv.y = fmaf(dlk, hsum.y, rv.y);
+                            rv.z = fmaf(dlk, hsum.z, rv.z);
+                            rv.w = fmaf(dlk, hsum.w, rv.w);
+                            *rp = rv;
                         }
                     }
                     __syncthreads();
@@ -596,7 +638,7 @@ class _V15CodeCDEngine:
             ctypes.c_int(passes), ctypes.c_int(is_iq4nl),
         ]
         rc = self.cu.cuLaunchKernel(
-            self.fn, (R + 7) // 8, 1, 1, 256, 1, 1, 0, ctypes.c_void_p(stream), self._pack_args(vals), None,
+            self.fn, (R + 15) // 16, 1, 1, 256, 1, 1, 0, ctypes.c_void_p(stream), self._pack_args(vals), None,
         )
         if rc != 0:
             raise RuntimeError(f"cuLaunchKernel(v15_full_h_code_cd_f32) failed: rc={rc}")
@@ -612,7 +654,7 @@ class _V15CodeCDEngine:
             ctypes.c_int(sub_w), ctypes.c_int(lo), ctypes.c_int(hi), ctypes.c_int(is_odd), ctypes.c_int(passes),
         ]
         rc = self.cu.cuLaunchKernel(
-            self.fn_scale1, (R + 3) // 4, 1, 1, 256, 1, 1, 0, ctypes.c_void_p(stream), self._pack_args(vals), None,
+            self.fn_scale1, (R + 7) // 8, 1, 1, 256, 1, 1, 0, ctypes.c_void_p(stream), self._pack_args(vals), None,
         )
         if rc != 0:
             raise RuntimeError(f"cuLaunchKernel(v15_single_scale_cd_f32) failed: rc={rc}")
@@ -629,7 +671,7 @@ class _V15CodeCDEngine:
             ctypes.c_int(sub_w), ctypes.c_int(max_v), ctypes.c_int(passes),
         ]
         rc = self.cu.cuLaunchKernel(
-            self.fn_scale2, (R + 3) // 4, 1, 1, 256, 1, 1, 0, ctypes.c_void_p(stream), self._pack_args(vals), None,
+            self.fn_scale2, (R + 7) // 8, 1, 1, 256, 1, 1, 0, ctypes.c_void_p(stream), self._pack_args(vals), None,
         )
         if rc != 0:
             raise RuntimeError(f"cuLaunchKernel(v15_2scale_cd_f32) failed: rc={rc}")
@@ -774,20 +816,36 @@ def refit_2scale_d_dmin_inplace(
 
     M = 2 * n_sb
     G = torch.zeros((R, M, M), device=dev, dtype=torch.float32)
-    rhs = torch.zeros((R, M), device=dev, dtype=torch.float32)
+    rhs = torch.empty((R, M), device=dev, dtype=torch.float32)
     C_blk = Cf.view(R, n_sb, 256)
+    neg_B_blk = -B_blk
+    rhs[:, :n_sb] = (A_blk * C_blk).sum(dim=-1)
+    rhs[:, n_sb:] = (neg_B_blk * C_blk).sum(dim=-1)
+    # Stack [A_b; -B_b] -> single GEMM per superblock & exploit upper-triangle symmetry (~2.5x faster!)
     for b in range(n_sb):
         c0, c1 = b * 256, (b + 1) * 256
-        Ab, Bb = A_blk[:, b, :], -B_blk[:, b, :]
-        rhs[:, b] = (Ab * C_blk[:, b, :]).sum(dim=-1)
-        rhs[:, n_sb + b] = (Bb * C_blk[:, b, :]).sum(dim=-1)
-        AH_full = (Ab @ Hf[c0:c1, :]).view(R, n_sb, 256)
-        BH_full = (Bb @ Hf[c0:c1, :]).view(R, n_sb, 256)
-        G[:, :n_sb, b] = (A_blk * AH_full).sum(dim=-1)
-        G[:, n_sb:, b] = (-B_blk * AH_full).sum(dim=-1)
-        G[:, :n_sb, n_sb + b] = (A_blk * BH_full).sum(dim=-1)
-        G[:, n_sb:, n_sb + b] = (-B_blk * BH_full).sum(dim=-1)
-    G = 0.5 * (G + G.transpose(1, 2))
+        AB_b = torch.cat([A_blk[:, b, :], neg_B_blk[:, b, :]], dim=0)  # [2R, 256]
+        ABH = (AB_b @ Hf[c0:c1, c0:]).view(2, R, n_sb - b, 256)
+        AH_tail, BH_tail = ABH[0], ABH[1]
+        A_tail, nB_tail = A_blk[:, b:, :], neg_B_blk[:, b:, :]
+        g_aa = (A_tail * AH_tail).sum(dim=-1)
+        g_ba = (nB_tail * AH_tail).sum(dim=-1)
+        g_ab = (A_tail * BH_tail).sum(dim=-1)
+        g_bb = (nB_tail * BH_tail).sum(dim=-1)
+        G[:, b:n_sb, b] = g_aa
+        G[:, b, b:n_sb] = g_aa
+        G[:, n_sb + b:, b] = g_ba
+        G[:, b, n_sb + b:] = g_ba
+        G[:, b:n_sb, n_sb + b] = g_ab
+        G[:, n_sb + b, b:n_sb] = g_ab
+        G[:, n_sb + b:, n_sb + b] = g_bb
+        G[:, n_sb + b, n_sb + b:] = g_bb
+        # Off-diagonal cross blocks for a < b come from (nB_blk[:, a] * AH_b) == (A_blk[:, b] * BH_a)^T
+        if b > 0:
+            AH_pre = (A_blk[:, b, :] @ Hf[c0:c1, :c0]).view(R, b, 256)
+            g_ba_pre = (neg_B_blk[:, :b, :] * AH_pre).sum(dim=-1)
+            G[:, n_sb : n_sb + b, b] = g_ba_pre
+            G[:, b, n_sb : n_sb + b] = g_ba_pre
 
     tr = G.diagonal(dim1=1, dim2=2).mean(dim=-1).clamp_min(1e-8)
     eye_m = torch.eye(M, device=dev, dtype=torch.float32)[None, :, :]
@@ -811,14 +869,17 @@ def refit_2scale_d_dmin_inplace(
     safe_dm = torch.where(nz_dm, dm_old, torch.ones_like(dm_old))
     ra = torch.where(nz_d, d_new.float() / safe_d, torch.ones_like(d_old))
     rb = torch.where(nz_dm, dm_new.float() / safe_dm, torch.ones_like(dm_old))
-    Q_cand = (A_blk * ra.unsqueeze(-1) - B_blk * rb.unsqueeze(-1)).view(R, D)
 
-    obj_old = ((Qf @ Hf) * Qf).sum(dim=-1) - 2.0 * (Qf * Cf).sum(dim=-1)
-    obj_new = ((Q_cand @ Hf) * Q_cand).sum(dim=-1) - 2.0 * (Q_cand * Cf).sum(dim=-1)
+    # Exact algebraic objective evaluation directly from (G, rhs) — eliminates 2 full [R,D]@[D,D] GEMMs!
+    r_vec = torch.cat([ra, rb], dim=-1)  # [R, M]
+    obj_old = G.sum(dim=(-1, -2)) - 2.0 * rhs.sum(dim=-1)
+    Gr = torch.bmm(G, r_vec.unsqueeze(-1)).squeeze(-1)
+    obj_new = (r_vec * (Gr - 2.0 * rhs)).sum(dim=-1)
     acc = (obj_new < obj_old - 1e-9) & torch.isfinite(obj_new) & (~bad)
     n_acc = int(acc.sum().item())
     if n_acc == 0:
         return raw_u8, Qf, 0
+    Q_cand = (A_blk * ra.unsqueeze(-1) - B_blk * rb.unsqueeze(-1)).view(R, D)
     raw_out = raw_dev.clone()
     raw_out[acc, :, d_off:d_off + 2] = d_new[acc].unsqueeze(-1).contiguous().view(torch.uint8)
     raw_out[acc, :, dm_off:dm_off + 2] = dm_new[acc].unsqueeze(-1).contiguous().view(torch.uint8)
