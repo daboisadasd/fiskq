@@ -1624,7 +1624,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1s_superblock_cd_v3(
     const int lane = tid & 31;
     const int r = blockIdx.x * WARPS + warp_id;
     const bool in_bounds = (r < d_out);
-    const long long r64 = (long long)r;
+    H_sb += (long long)blockIdx.y * 256 * 256;
+    const long long r64 = (long long)blockIdx.y * d_out + r;
     const bool valid_r = in_bounds && (!active_rows || active_rows[r64] != 0);
     if (active_rows) {
         if (in_bounds && !valid_r) {
@@ -3794,7 +3795,8 @@ extern "C" __global__ __launch_bounds__(256, 3) void iq4xs_superblock_cd_v3(
     const int lane = tid & 31;
     const int r = blockIdx.x * WARPS + warp_id;
     const bool in_bounds = (r < d_out);
-    const long long r64 = (long long)r;
+    H_sb += (long long)blockIdx.y * 256 * 256;
+    const long long r64 = (long long)blockIdx.y * d_out + r;
     const bool valid_r = in_bounds && (!active_rows || active_rows[r64] != 0);
     if (active_rows) {
         if (in_bounds && !valid_r) {
@@ -4024,7 +4026,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void q4k_superblock_cd_v3(
     const int lane = tid & 31;
     const int r = blockIdx.x * WARPS + warp_id;
     const bool in_bounds = (r < d_out);
-    const long long r64 = (long long)r;
+    H_sb += (long long)blockIdx.y * 256 * 256;
+    const long long r64 = (long long)blockIdx.y * d_out + r;
     const bool valid_r = in_bounds && (!active_rows || active_rows[r64] != 0);
     if (active_rows) {
         if (in_bounds && !valid_r) {
@@ -4612,6 +4615,11 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
     @torch.no_grad()
     def _imatrix_q2k_v3(self, W_fp32, H_diag, iters=4, return_stats=False):
         dev = W_fp32.device
+        if dev.type == "cuda" and hasattr(self, "base_kernels"):
+            from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+            return NVRTCGSQEngine.get(dev, self).quantize_q2_k_imatrix_fused(
+                W_fp32, H_diag, iters=iters, mode=(2 if return_stats else 0),
+            )
         d_out, d_in = W_fp32.shape
         n_sb = d_in // QK_K
         W_c = W_fp32.contiguous()
@@ -4679,6 +4687,11 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
     @torch.no_grad()
     def _imatrix_q4k_v3(self, W_fp32, H_diag, iters=4, return_stats=False):
         dev = W_fp32.device
+        if dev.type == "cuda" and hasattr(self, "base_kernels"):
+            from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+            return NVRTCGSQEngine.get(dev, self).quantize_q4_k_imatrix_fused(
+                W_fp32, H_diag, iters=iters, mode=(2 if return_stats else 0),
+            )
         d_out, d_in = W_fp32.shape
         n_sb = d_in // QK_K
         W_c = W_fp32.contiguous()
@@ -5046,6 +5059,11 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
     def _imatrix_iq4xs_v3(self, W_fp32, H_diag, iters=4, return_stats=False):
         """Signed-d IQ4_XS imatrix: uses d < 0 whenever positive sub-block dominates so ls=0 -> -32*d (+3.2% range)."""
         dev = W_fp32.device
+        if dev.type == "cuda" and hasattr(self, "base_kernels"):
+            from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+            return NVRTCGSQEngine.get(dev, self).quantize_iq4_xs_imatrix_fused(
+                W_fp32, H_diag, iters=iters, mode=(2 if return_stats else 0),
+            )
         d_out, d_in = W_fp32.shape
         n_sb = d_in // QK_K
         W_c = W_fp32.contiguous()
@@ -5134,6 +5152,17 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
 
     @torch.no_grad()
     def quantize_imatrix_fast(self, fmt: str, W_fp32: torch.Tensor, H_diag: torch.Tensor, iters: int = None):
+        n_it = (3 if fmt == "IQ1_S" else (5 if fmt == "IQ3_XXS" else 4)) if iters is None else iters
+        if W_fp32.is_cuda and hasattr(self, "base_kernels"):
+            if fmt == "Q4_K":
+                from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+                return NVRTCGSQEngine.get(W_fp32.device, self).quantize_q4_k_imatrix_fused(W_fp32, H_diag, iters=n_it, mode=1)
+            if fmt == "IQ4_XS":
+                from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+                return NVRTCGSQEngine.get(W_fp32.device, self).quantize_iq4_xs_imatrix_fused(W_fp32, H_diag, iters=n_it, mode=1)
+            if fmt == "Q2_K":
+                from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+                return NVRTCGSQEngine.get(W_fp32.device, self).quantize_q2_k_imatrix_fused(W_fp32, H_diag, iters=n_it, mode=1)
         raw = self.quantize_imatrix_pack_only(fmt, W_fp32, H_diag, iters=iters)
         return raw, self.unpack(fmt, raw)
 
@@ -5559,6 +5588,184 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
         if not batch or not all(len(x) == batch for x in (hessians, diagonals, targets, caches)):
             raise ValueError("Mismatched expert batch")
         supported = self._stage1_formats
+        if batch > 1 and fmt in ("Q4_K", "IQ4_XS", "IQ1_S"):
+            rows, cols = weights[0].shape
+            if cols % QK_K or any(w.shape != (rows, cols) for w in weights):
+                raise ValueError("Expected equal expert shapes and complete GGUF blocks")
+            n_sb = cols // QK_K
+            dev = weights[0].device
+            same_hd = all(d.data_ptr() == diagonals[0].data_ptr() for d in diagonals)
+            with _ieee_fp32_matmul(dev):
+                rhs = [
+                    (t.index_select(1, c["col_perm"]) if t is not None else w.index_select(1, c["col_perm"]) @ c["H_p"])
+                    for w, t, c in zip(weights, targets, caches)
+                ]
+                hp, slabs = layout if layout is not None else self.prepare_expert_layout(caches)
+                rhs_stack = torch.stack(rhs)
+                del rhs
+                change = torch.empty((batch, rows, QK_K), device=dev, dtype=torch.float32)
+                cuda = self.base_kernels.cuda
+                stream = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+                n_rows_tot = batch * rows
+
+                def _restore_b(field):
+                    grouped = field.view(batch, rows, *field.shape[1:])
+                    return torch.cat([part.index_select(1, c["inv_sb_order"]) for part, c in zip(grouped.unbind(), caches)], dim=0)
+
+                if fmt == "Q4_K":
+                    if same_hd:
+                        q0, sc0, m0, d0, dm0 = self._imatrix_q4k_v3(torch.cat(weights, dim=0), diagonals[0], iters=4)
+                        q = torch.cat([q0[e*rows:(e+1)*rows, c["sb_order"], :] for e, c in enumerate(caches)], dim=0).contiguous()
+                        sc = torch.cat([sc0[e*rows:(e+1)*rows, c["sb_order"], :] for e, c in enumerate(caches)], dim=0).contiguous()
+                        m = torch.cat([m0[e*rows:(e+1)*rows, c["sb_order"], :] for e, c in enumerate(caches)], dim=0).contiguous()
+                        d = torch.cat([d0[e*rows:(e+1)*rows, c["sb_order"]] for e, c in enumerate(caches)], dim=0).to(torch.float16).float().contiguous()
+                        dm = torch.cat([dm0[e*rows:(e+1)*rows, c["sb_order"]] for e, c in enumerate(caches)], dim=0).to(torch.float16).float().contiguous()
+                    else:
+                        qs, scs, ms, ds, dms = [], [], [], [], []
+                        for w, diag, c in zip(weights, diagonals, caches):
+                            q0, sc0, m0, d0, dm0 = self._imatrix_q4k_v3(w, diag, iters=4)
+                            so = c["sb_order"]
+                            qs.append(q0[:, so, :]); scs.append(sc0[:, so, :]); ms.append(m0[:, so, :])
+                            ds.append(d0[:, so]); dms.append(dm0[:, so])
+                        q = torch.cat(qs, dim=0).contiguous(); sc = torch.cat(scs, dim=0).contiguous(); m = torch.cat(ms, dim=0).contiguous()
+                        d = torch.cat(ds, dim=0).to(torch.float16).float().contiguous(); dm = torch.cat(dms, dim=0).to(torch.float16).float().contiguous()
+                    start = self.unpack("Q4_K", f2.pack_q4_k(q, sc, m, d, dm)).reshape(batch, rows, cols)
+                    grad = torch.bmm(start, hp).sub_(rhs_stack)
+                    del start
+                    ord_active = None
+                    for sweep in range(sweeps):
+                        if ord_active is not None and not bool(ord_active.any().item()):
+                            break
+                        if sweep > 0:
+                            cur = self.unpack("Q4_K", f2.pack_q4_k(q, sc, m, d, dm)).reshape(batch, rows, cols)
+                            grad = torch.bmm(cur, hp).sub_(rhs_stack)
+                            del cur
+                        prev_state = (q.clone(), sc.clone(), m.clone(), d.clone(), dm.clone()) if sweep < sweeps - 1 else None
+                        for b, slab in enumerate(slabs):
+                            args = [
+                                ctypes.c_uint64(slab.data_ptr()), ctypes.c_uint64(grad.data_ptr()),
+                                ctypes.c_uint64(q.data_ptr()), ctypes.c_uint64(sc.data_ptr()),
+                                ctypes.c_uint64(m.data_ptr()), ctypes.c_uint64(d.data_ptr()),
+                                ctypes.c_uint64(dm.data_ptr()), ctypes.c_uint64(change.data_ptr()),
+                                ctypes.c_int(rows), ctypes.c_int(cols), ctypes.c_int(b), ctypes.c_int(n_sb),
+                                ctypes.c_uint64(ord_active.data_ptr() if ord_active is not None else 0),
+                            ]
+                            argv = (ctypes.c_void_p * len(args))(*(ctypes.addressof(p) for p in args))
+                            with torch.cuda.device(self.device):
+                                rc = cuda.cuLaunchKernel(self.fn_q4k_v3, (rows + 7) // 8, batch, 1, 256, 1, 1, 0, stream, argv, None)
+                            if rc:
+                                raise RuntimeError(f"Q4_K batched CUDA launch failed: {rc}")
+                            j0, j1 = b * QK_K, (b + 1) * QK_K
+                            if j1 < cols:
+                                grad[:, :, j1:].baddbmm_(change, hp[:, j0:j1, j1:])
+                        if prev_state is not None:
+                            ch_u8 = self._row_changed_u8((q, sc, m, d, dm), prev_state, n_rows_tot)
+                            ord_active = ch_u8 if ord_active is None else (ord_active & ch_u8)
+                    del rhs_stack
+                    packed = f2.pack_q4_k(_restore_b(q), _restore_b(sc), _restore_b(m), _restore_b(d), _restore_b(dm))
+                    return packed.reshape(batch, rows, n_sb, -1), self.unpack("Q4_K", packed).reshape(batch, rows, cols)
+
+                if fmt == "IQ4_XS":
+                    if same_hd:
+                        q0, l0, d0 = self._imatrix_iq4xs_v3(torch.cat(weights, dim=0), diagonals[0], iters=4)
+                        q = torch.cat([q0[e*rows:(e+1)*rows, c["sb_order"], :] for e, c in enumerate(caches)], dim=0).contiguous()
+                        l = torch.cat([l0[e*rows:(e+1)*rows, c["sb_order"], :] for e, c in enumerate(caches)], dim=0).contiguous()
+                        d = torch.cat([d0[e*rows:(e+1)*rows, c["sb_order"]] for e, c in enumerate(caches)], dim=0).to(torch.float16).float().contiguous()
+                    else:
+                        qs, ls, ds = [], [], []
+                        for w, diag, c in zip(weights, diagonals, caches):
+                            q0, l0, d0 = self._imatrix_iq4xs_v3(w, diag, iters=4)
+                            so = c["sb_order"]
+                            qs.append(q0[:, so, :]); ls.append(l0[:, so, :]); ds.append(d0[:, so])
+                        q = torch.cat(qs, dim=0).contiguous(); l = torch.cat(ls, dim=0).contiguous()
+                        d = torch.cat(ds, dim=0).to(torch.float16).float().contiguous()
+                    start = self.unpack("IQ4_XS", base5.pack_iq4_xs(q, l, d)).reshape(batch, rows, cols)
+                    grad = torch.bmm(start, hp).sub_(rhs_stack)
+                    del start
+                    ord_active = None
+                    for sweep in range(sweeps):
+                        if ord_active is not None and not bool(ord_active.any().item()):
+                            break
+                        if sweep > 0:
+                            cur = self.unpack("IQ4_XS", base5.pack_iq4_xs(q, l, d)).reshape(batch, rows, cols)
+                            grad = torch.bmm(cur, hp).sub_(rhs_stack)
+                            del cur
+                        prev_state = (q.clone(), l.clone(), d.clone()) if sweep < sweeps - 1 else None
+                        for b, slab in enumerate(slabs):
+                            args = [
+                                ctypes.c_uint64(slab.data_ptr()), ctypes.c_uint64(grad.data_ptr()),
+                                ctypes.c_uint64(q.data_ptr()), ctypes.c_uint64(l.data_ptr()),
+                                ctypes.c_uint64(d.data_ptr()), ctypes.c_uint64(change.data_ptr()),
+                                ctypes.c_uint64(self.kv4_f32.data_ptr()),
+                                ctypes.c_int(rows), ctypes.c_int(cols), ctypes.c_int(b), ctypes.c_int(n_sb),
+                                ctypes.c_uint64(ord_active.data_ptr() if ord_active is not None else 0),
+                            ]
+                            argv = (ctypes.c_void_p * len(args))(*(ctypes.addressof(p) for p in args))
+                            with torch.cuda.device(self.device):
+                                rc = cuda.cuLaunchKernel(self.fn_iq4xs_v3, (rows + 7) // 8, batch, 1, 256, 1, 1, 0, stream, argv, None)
+                            if rc:
+                                raise RuntimeError(f"IQ4_XS batched CUDA launch failed: {rc}")
+                            j0, j1 = b * QK_K, (b + 1) * QK_K
+                            if j1 < cols:
+                                grad[:, :, j1:].baddbmm_(change, hp[:, j0:j1, j1:])
+                        if prev_state is not None:
+                            ch_u8 = self._row_changed_u8((q, l, d), prev_state, n_rows_tot)
+                            ord_active = ch_u8 if ord_active is None else (ord_active & ch_u8)
+                    del rhs_stack
+                    packed = base5.pack_iq4_xs(_restore_b(q), _restore_b(l), _restore_b(d))
+                    return packed.reshape(batch, rows, n_sb, -1), self.unpack("IQ4_XS", packed).reshape(batch, rows, cols)
+
+                if fmt == "IQ1_S":
+                    if same_hd:
+                        q0, l0, n0, d0 = self._imatrix_iq1s_v3(torch.cat(weights, dim=0), diagonals[0], iters=3)
+                        q = torch.cat([q0[e*rows:(e+1)*rows, c["sb_order"], :] for e, c in enumerate(caches)], dim=0).contiguous()
+                        l = torch.cat([l0[e*rows:(e+1)*rows, c["sb_order"], :] for e, c in enumerate(caches)], dim=0).contiguous()
+                        neg = torch.cat([n0[e*rows:(e+1)*rows, c["sb_order"], :] for e, c in enumerate(caches)], dim=0).contiguous()
+                        d = torch.cat([d0[e*rows:(e+1)*rows, c["sb_order"]] for e, c in enumerate(caches)], dim=0).to(torch.float16).float().contiguous()
+                    else:
+                        qs, ls, ns, ds = [], [], [], []
+                        for w, diag, c in zip(weights, diagonals, caches):
+                            q0, l0, n0, d0 = self._imatrix_iq1s_v3(w, diag, iters=3)
+                            so = c["sb_order"]
+                            qs.append(q0[:, so, :]); ls.append(l0[:, so, :]); ns.append(n0[:, so, :]); ds.append(d0[:, so])
+                        q = torch.cat(qs, dim=0).contiguous(); l = torch.cat(ls, dim=0).contiguous()
+                        neg = torch.cat(ns, dim=0).contiguous(); d = torch.cat(ds, dim=0).to(torch.float16).float().contiguous()
+                    start = self.unpack("IQ1_S", pack_iq1_s(q, l, neg, d)).reshape(batch, rows, cols)
+                    grad = torch.bmm(start, hp).sub_(rhs_stack)
+                    del start
+                    ord_active = None
+                    for sweep in range(sweeps):
+                        if ord_active is not None and not bool(ord_active.any().item()):
+                            break
+                        if sweep > 0:
+                            cur = self.unpack("IQ1_S", pack_iq1_s(q, l, neg, d)).reshape(batch, rows, cols)
+                            grad = torch.bmm(cur, hp).sub_(rhs_stack)
+                            del cur
+                        prev_state = (q.clone(), l.clone(), neg.clone(), d.clone()) if sweep < sweeps - 1 else None
+                        for b, slab in enumerate(slabs):
+                            args = [
+                                ctypes.c_uint64(slab.data_ptr()), ctypes.c_uint64(grad.data_ptr()),
+                                ctypes.c_uint64(q.data_ptr()), ctypes.c_uint64(l.data_ptr()),
+                                ctypes.c_uint64(neg.data_ptr()), ctypes.c_uint64(d.data_ptr()),
+                                ctypes.c_uint64(change.data_ptr()), ctypes.c_uint64(self.d_grid1s_u64.data_ptr()),
+                                ctypes.c_int(rows), ctypes.c_int(cols), ctypes.c_int(b), ctypes.c_int(n_sb),
+                                ctypes.c_uint64(ord_active.data_ptr() if ord_active is not None else 0),
+                            ]
+                            argv = (ctypes.c_void_p * len(args))(*(ctypes.addressof(p) for p in args))
+                            with torch.cuda.device(self.device):
+                                rc = cuda.cuLaunchKernel(self.fn_iq1s_v3, (rows + 7) // 8, batch, 1, 256, 1, 1, 0, stream, argv, None)
+                            if rc:
+                                raise RuntimeError(f"IQ1_S batched CUDA launch failed: {rc}")
+                            j0, j1 = b * QK_K, (b + 1) * QK_K
+                            if j1 < cols:
+                                grad[:, :, j1:].baddbmm_(change, hp[:, j0:j1, j1:])
+                        if prev_state is not None:
+                            ch_u8 = self._row_changed_u8((q, l, neg, d), prev_state, n_rows_tot)
+                            ord_active = ch_u8 if ord_active is None else (ord_active & ch_u8)
+                    del rhs_stack
+                    packed = pack_iq1_s(_restore_b(q), _restore_b(l), _restore_b(neg), _restore_b(d))
+                    return packed.reshape(batch, rows, n_sb, -1), self.unpack("IQ1_S", packed).reshape(batch, rows, cols)
+
         if batch == 1 or fmt not in supported:
             results = [self.quantize_cd_vp(fmt, w, h, diag, sweeps=sweeps, HW_target=t, h_cache=c)
                        for w, h, diag, t, c in zip(weights, hessians, diagonals, targets, caches)]

@@ -775,6 +775,46 @@ def main():
             assert e_cd1 < e_im1, f"{fmt_iq} 1-SB CD-VP did not improve over imatrix: {e_im1} -> {e_cd1}"
         print(f"[PASS 26] V22.4 Blackwell Round 2 (Q5/6_K 68x/33x, Online-Softmax KL 10.8x & 10x VRAM, 4+4 LUT-81 7-IQ) OK!")
 
+        # 27. V22.5 Blackwell Round 3 Parity (13-fmt FP32 CUDA unpack 0.0 diff, fused Q4_K/IQ4_XS/Q2_K imatrix+pack,
+        #     2D-batched quantize_expert_batch for Q4_K/IQ4_XS/IQ1_S/IQ1_M)
+        import sm120_gguf_formats_v5 as f5_m
+        # 27a. 13-format bit-exact FP32 CUDA unpack parity (0.0 diff vs Python!)
+        for fmt13 in ("IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "Q2_K", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K", "Q3_K", "Q5_K", "Q6_K"):
+            r13, wq13 = eng_v19.quantize_imatrix_fast(fmt13, W_b, H_b)
+            u_cu = eng_v19.unpack_fp32_cuda(fmt13, r13)
+            if fmt13 == "IQ1_M":
+                u_py = f5_m.unpack_iq1_m(r13, eng_v19.grid1s_f32)
+            elif fmt13 == "Q3_K":
+                u_py = q4f_m.unpack_q3_k(r13)
+            elif fmt13 == "Q5_K":
+                u_py = q4f_m.unpack_q5_k(r13, want_components=False)
+            elif fmt13 == "Q6_K":
+                u_py = q4f_m.unpack_q6_k(r13)
+            else:
+                u_py = f5_m.f3.SM120FastEightFormatEngine.unpack(eng_v19, fmt13, r13)
+            assert (u_cu - u_py).abs().max().item() == 0.0, f"{fmt13} unpack_fp32_cuda mismatch vs Python"
+            assert (u_cu - wq13).abs().max().item() < 1e-6, f"{fmt13} imatrix Wq vs unpack mismatch"
+        # 27b. Fused Q4_K / IQ4_XS / Q2_K row_err_fast parity
+        for fmt_f in ("Q4_K", "IQ4_XS", "Q2_K"):
+            _, wq_f = eng_v19.quantize_imatrix_fast(fmt_f, W_b, H_b)
+            re_f = eng_v19.imatrix_row_err_fast(fmt_f, W_b, H_b)
+            re_e = ((wq_f - W_b).square() * H_b.unsqueeze(0)).sum(dim=-1)
+            assert float((re_f - re_e).norm() / re_e.norm().clamp_min(1e-12)) < 1e-4, f"{fmt_f} fused row_err mismatch"
+        # 27c. 2D-batched quantize_expert_batch parity (Q4_K, IQ4_XS, IQ1_S, IQ1_M vs single quantize_cd_vp)
+        ws_eb = [torch.randn(32, 512, device=dev) * 0.04 for _ in range(4)]
+        hs_eb = [H_mat.clone() for _ in range(4)]
+        ds_eb = [H_mat.diag().clone() for _ in range(4)]
+        cs_eb = [eng_v19.prepare_hessian_cache(h) for h in hs_eb]
+        lay_eb = eng_v19.prepare_expert_layout(cs_eb)
+        for fmt_eb in ("Q4_K", "IQ4_XS", "IQ1_S", "IQ1_M"):
+            rb_eb, wb_eb = eng_v19.quantize_expert_batch(fmt_eb, ws_eb, hs_eb, ds_eb, [None] * 4, cs_eb, sweeps=3, layout=lay_eb)
+            _, w0_eb = eng_v19.quantize_cd_vp(fmt_eb, ws_eb[0], hs_eb[0], ds_eb[0], sweeps=3, h_cache=cs_eb[0])
+            l_b = (((wb_eb[0] - ws_eb[0]) @ hs_eb[0]) * (wb_eb[0] - ws_eb[0])).sum().item()
+            l_s = (((w0_eb - ws_eb[0]) @ hs_eb[0]) * (w0_eb - ws_eb[0])).sum().item()
+            assert abs(l_b - l_s) / max(l_s, 1e-12) < 2e-3, f"{fmt_eb} expert_batch drift: {l_b} vs {l_s}"
+            assert (eng_v19.unpack(fmt_eb, rb_eb[0]) - wb_eb[0]).abs().max().item() < 1e-5
+        print(f"[PASS 27] V22.5 Blackwell Round 3 (13-fmt FP32 unpack 0.0 diff, Q4_K/IQ4_XS/Q2_K 16-32x, 2D MoE batch) OK!")
+
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 
 

@@ -2870,6 +2870,550 @@ extern "C" __global__ __launch_bounds__(128, 4) void imatrix_update_odd_scales_k
     }
     if (sub == 0) d_out[g_sb] = d;
 }
+
+// =========================================================================
+// 17. FUSED REGISTER-RESIDENT BLACKWELL Q4_K IMATRIX + PACK (8 threads/SB!)
+//     16 SBs/block, 100% in-register Lloyd-Max + 2x2 LS (d,dm) + pack 144B!
+// =========================================================================
+__device__ __forceinline__ float qwarp_max8(float v) {
+    v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, 4));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, 2));
+    v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, 1));
+    return v;
+}
+
+__device__ __forceinline__ float qwarp_sum8(float v) {
+    v += __shfl_xor_sync(0xffffffff, v, 4);
+    v += __shfl_xor_sync(0xffffffff, v, 2);
+    v += __shfl_xor_sync(0xffffffff, v, 1);
+    return v;
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void q4k_imatrix_fused_k(
+    const float* __restrict__ W_f32,        // [R, D]
+    const float* __restrict__ H_diag,       // [D]
+    unsigned char* __restrict__ raw_out,    // [R * n_sb * 144] (mode==1)
+    float* __restrict__ Wq_out,             // [R, D] (mode==1)
+    unsigned char* __restrict__ q_out_u8,   // [R * n_sb * 256] (mode==0)
+    unsigned char* __restrict__ sc_out_u8,  // [R * n_sb * 8] (mode==0)
+    unsigned char* __restrict__ m_out_u8,   // [R * n_sb * 8] (mode==0)
+    float* __restrict__ d_out_f32,          // [R * n_sb] (mode==0)
+    float* __restrict__ dm_out_f32,         // [R * n_sb] (mode==0)
+    float* __restrict__ err_sb_out,         // [R * n_sb] (mode==2)
+    long long n_total_sb, int n_sb, int iters, int mode
+) {
+    __shared__ unsigned char s_q[16][8][32];
+    __shared__ unsigned char s_sc[16][8];
+    __shared__ unsigned char s_m[16][8];
+
+    const int tid = threadIdx.x;     // 0..127 -> 16 SBs/block
+    const int sb_loc = tid >> 3;     // 0..15
+    const int sub = tid & 7;         // 0..7 (32 weights per thread)
+    const long long g_sb = (long long)blockIdx.x * 16 + sb_loc;
+    if (g_sb >= n_total_sb) return;
+
+    const int sb_col = (int)(g_sb % (long long)n_sb);
+    const long long w_off = g_sb * 256 + sub * 32;
+
+    float w[32], iv[32];
+    float w_min = 1e30f, w_max = -1e30f;
+    float c_mat = 0.0f, r2_base = 0.0f;
+    {
+        const float4* wp4 = reinterpret_cast<const float4*>(W_f32 + w_off);
+        const float4* hp4 = reinterpret_cast<const float4*>(H_diag + sb_col * 256 + sub * 32);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float4 wv = wp4[k], hv = hp4[k];
+            w[4*k+0] = wv.x; w[4*k+1] = wv.y; w[4*k+2] = wv.z; w[4*k+3] = wv.w;
+            iv[4*k+0] = fmaxf(hv.x, 1e-12f); iv[4*k+1] = fmaxf(hv.y, 1e-12f);
+            iv[4*k+2] = fmaxf(hv.z, 1e-12f); iv[4*k+3] = fmaxf(hv.w, 1e-12f);
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        w_min = fminf(w_min, w[j]);
+        w_max = fmaxf(w_max, w[j]);
+        c_mat += iv[j];
+        r2_base -= iv[j] * w[j];
+    }
+    float mu = fmaxf(-w_min, 0.0f);
+    float s = fmaxf((w_max + mu) * (1.0f / 15.0f), 1e-8f);
+    float a_mat = 0.0f, b_mat = 0.0f, r1 = 0.0f;
+
+    for (int it = 0; it < iters; ++it) {
+        float inv_s = 1.0f / fmaxf(s, 1e-12f);
+        a_mat = 0.0f; b_mat = 0.0f; r1 = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            float qj = fminf(15.0f, fmaxf(0.0f, rintf((w[j] + mu) * inv_s)));
+            float iq = iv[j] * qj;
+            a_mat = fmaf(iq, qj, a_mat);
+            b_mat -= iq;
+            r1 = fmaf(iq, w[j], r1);
+        }
+        float det = a_mat * c_mat - b_mat * b_mat;
+        if (det > fmaxf(1e-24f, 1e-10f * a_mat * c_mat)) {
+            float inv_d = 1.0f / det;
+            float sn = (c_mat * r1 - b_mat * r2_base) * inv_d;
+            float mn = (-b_mat * r1 + a_mat * r2_base) * inv_d;
+            if (mn < 0.0f) { mu = 0.0f; s = fmaxf(r1 / fmaxf(a_mat, 1e-20f), 1e-8f); }
+            else { mu = mn; s = fmaxf(sn, 1e-8f); }
+        }
+    }
+    unsigned char q_init[32];
+    {
+        float inv_s = 1.0f / fmaxf(s, 1e-12f);
+        a_mat = 0.0f; b_mat = 0.0f; r1 = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            float qj = fminf(15.0f, fmaxf(0.0f, rintf((w[j] + mu) * inv_s)));
+            q_init[j] = (unsigned char)((int)qj);
+            float iq = iv[j] * qj;
+            a_mat = fmaf(iq, qj, a_mat);
+            b_mat -= iq;
+            r1 = fmaf(iq, w[j], r1);
+        }
+    }
+
+    // 2-step quarter-warp super-block 2x2 weighted LS for (d, dm) & 6-bit (sc, m)
+    float d = fminf(fmaxf(qwarp_max8(s) * (1.0f / 63.0f), 1e-7f), 65504.0f);
+    float dm = fminf(fmaxf(qwarp_max8(mu) * (1.0f / 63.0f), 0.0f), 65504.0f);
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        float sc_f = fminf(fmaxf(rintf(s / fmaxf(d, 1e-12f)), 0.0f), 63.0f);
+        float m_f  = (dm > 1e-12f) ? fminf(fmaxf(rintf(mu / fmaxf(dm, 1e-12f)), 0.0f), 63.0f) : 0.0f;
+        float haa = qwarp_sum8(a_mat * sc_f * sc_f);
+        float hbb = qwarp_sum8(c_mat * m_f * m_f);
+        float hab = qwarp_sum8(b_mat * sc_f * m_f);
+        float ga_r = qwarp_sum8(r1 * sc_f);
+        float gb_r = qwarp_sum8(r2_base * m_f);
+        float det = haa * hbb - hab * hab;
+        float d_ls, dm_ls;
+        if (det > fmaxf(1e-24f, 1e-10f * haa * hbb)) {
+            d_ls = (hbb * ga_r - hab * gb_r) / det;
+            dm_ls = (-hab * ga_r + haa * gb_r) / det;
+        } else {
+            d_ls = ga_r / fmaxf(haa, 1e-20f);
+            dm_ls = gb_r / fmaxf(hbb, 1e-20f);
+        }
+        if (dm_ls < 0.0f) { dm = 0.0f; d = fminf(fmaxf(ga_r / fmaxf(haa, 1e-20f), 1e-7f), 65504.0f); }
+        else { dm = fminf(fmaxf(dm_ls, 0.0f), 65504.0f); d = fminf(fmaxf(d_ls, 1e-7f), 65504.0f); }
+    }
+    unsigned short d_h = f32_to_f16_rn(d);
+    unsigned short dm_h = f32_to_f16_rn(dm);
+    d = f16_to_f32(d_h);
+    dm = f16_to_f32(dm_h);
+
+    int sc_i = (int)fminf(fmaxf(rintf(s / fmaxf(d, 1e-12f)), 0.0f), 63.0f);
+    int m_i  = (dm > 1e-12f) ? (int)fminf(fmaxf(rintf(mu / fmaxf(dm, 1e-12f)), 0.0f), 63.0f) : 0;
+    float sf = d * (float)sc_i;
+    float mf = dm * (float)m_i;
+    float inv_sf = (sf > 1e-12f) ? (1.0f / sf) : 0.0f;
+
+    unsigned char q_fin[32];
+    float err = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        float qj = (sf > 1e-12f) ? fminf(15.0f, fmaxf(0.0f, rintf((w[j] + mf) * inv_sf))) : 0.0f;
+        q_fin[j] = (sf > 1e-12f) ? (unsigned char)((int)qj) : q_init[j];
+        float diff = (sf * qj - mf) - w[j];
+        err = fmaf(iv[j] * diff, diff, err);
+    }
+
+    if (mode == 2) {
+        float sb_err = qwarp_sum8(err);
+        if (sub == 0) err_sb_out[g_sb] = sb_err;
+        return;
+    }
+    if (mode == 0) {
+        uchar4* qp4 = reinterpret_cast<uchar4*>(q_out_u8 + w_off);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) qp4[k] = make_uchar4(q_fin[4*k+0], q_fin[4*k+1], q_fin[4*k+2], q_fin[4*k+3]);
+        sc_out_u8[g_sb * 8 + sub] = (unsigned char)sc_i;
+        m_out_u8[g_sb * 8 + sub]  = (unsigned char)m_i;
+        if (sub == 0) { d_out_f32[g_sb] = d; dm_out_f32[g_sb] = dm; }
+        return;
+    }
+
+    // mode == 1: write exact Wq_out + packed 144-byte Q4_K directly!
+    {
+        float4* wq4 = reinterpret_cast<float4*>(Wq_out + w_off);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            wq4[k] = make_float4(
+                sf * (float)q_fin[4*k+0] - mf, sf * (float)q_fin[4*k+1] - mf,
+                sf * (float)q_fin[4*k+2] - mf, sf * (float)q_fin[4*k+3] - mf
+            );
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) s_q[sb_loc][sub][j] = q_fin[j];
+    s_sc[sb_loc][sub] = (unsigned char)sc_i;
+    s_m[sb_loc][sub]  = (unsigned char)m_i;
+    __syncwarp();
+
+    unsigned char* raw = raw_out + g_sb * 144;
+    if (sub == 0) {
+        raw[0] = (unsigned char)(d_h & 0xFFu);  raw[1] = (unsigned char)((d_h >> 8) & 0xFFu);
+        raw[2] = (unsigned char)(dm_h & 0xFFu); raw[3] = (unsigned char)((dm_h >> 8) & 0xFFu);
+    }
+    if (sub < 4) {
+        unsigned char s0 = s_sc[sb_loc][sub], s4 = s_sc[sb_loc][sub + 4];
+        unsigned char m0 = s_m[sb_loc][sub],  m4 = s_m[sb_loc][sub + 4];
+        raw[4 + sub]  = (unsigned char)((s0 & 63u) | ((s4 >> 4) << 6));
+        raw[8 + sub]  = (unsigned char)((m0 & 63u) | ((m4 >> 4) << 6));
+        raw[12 + sub] = (unsigned char)((s4 & 0xFu) | ((m4 & 0xFu) << 4));
+        unsigned char* qp = raw + 16 + sub * 32;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            qp[j] = (unsigned char)((s_q[sb_loc][2 * sub][j] & 0xFu) | ((s_q[sb_loc][2 * sub + 1][j] & 0xFu) << 4));
+        }
+    }
+}
+
+// =========================================================================
+// 18. FUSED REGISTER-RESIDENT BLACKWELL IQ4_XS IMATRIX + PACK (8 threads/SB!)
+//     16 SBs/block, 4-step branchless binary search in SMEM (0 local-mem spills) + signed-d!
+// =========================================================================
+__device__ __forceinline__ int nearest_iq4nl_idx(float t, const float* s_mid) {
+    int lo = 0;
+    if (t >= s_mid[7])      lo += 8;
+    if (t >= s_mid[lo + 3]) lo += 4;
+    if (t >= s_mid[lo + 1]) lo += 2;
+    if (t >= s_mid[lo])     lo += 1;
+    return lo;
+}
+
+extern "C" __global__ __launch_bounds__(128, 4) void iq4xs_imatrix_fused_k(
+    const float* __restrict__ W_f32,        // [R, D]
+    const float* __restrict__ H_diag,       // [D]
+    unsigned char* __restrict__ raw_out,    // [R * n_sb * 136] (mode==1)
+    float* __restrict__ Wq_out,             // [R, D] (mode==1)
+    unsigned char* __restrict__ q_out_u8,   // [R * n_sb * 256] (mode==0)
+    unsigned char* __restrict__ ls_out_u8,  // [R * n_sb * 8] (mode==0)
+    float* __restrict__ d_out_f32,          // [R * n_sb] (mode==0)
+    float* __restrict__ err_sb_out,         // [R * n_sb] (mode==2)
+    long long n_total_sb, int n_sb, int iters, int mode
+) {
+    __shared__ unsigned char s_ls[16][8];
+    __shared__ float s_kv[16];
+    __shared__ float s_mid[15];
+
+    const int tid = threadIdx.x;
+    if (tid < 16) {
+        const float kv_init[16] = {
+            -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+               1.0f,   13.0f,  25.0f,  38.0f,  53.0f,  69.0f,  89.0f, 113.0f
+        };
+        s_kv[tid] = kv_init[tid];
+    }
+    __syncthreads();
+    if (tid < 15) s_mid[tid] = 0.5f * (s_kv[tid] + s_kv[tid + 1]);
+    __syncthreads();
+
+    const int sb_loc = tid >> 3;
+    const int sub = tid & 7;
+    const long long g_sb = (long long)blockIdx.x * 16 + sb_loc;
+    if (g_sb >= n_total_sb) return;
+
+    const int sb_col = (int)(g_sb % (long long)n_sb);
+    const long long w_off = g_sb * 256 + sub * 32;
+
+    float w[32], iv[32];
+    float amax = 1e-7f;
+    float w2_sub = 0.0f;
+    {
+        const float4* wp4 = reinterpret_cast<const float4*>(W_f32 + w_off);
+        const float4* hp4 = reinterpret_cast<const float4*>(H_diag + sb_col * 256 + sub * 32);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float4 wv = wp4[k], hv = hp4[k];
+            w[4*k+0] = wv.x; w[4*k+1] = wv.y; w[4*k+2] = wv.z; w[4*k+3] = wv.w;
+            iv[4*k+0] = fmaxf(hv.x, 1e-12f); iv[4*k+1] = fmaxf(hv.y, 1e-12f);
+            iv[4*k+2] = fmaxf(hv.z, 1e-12f); iv[4*k+3] = fmaxf(hv.w, 1e-12f);
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) {
+        amax = fmaxf(amax, fabsf(w[j]));
+        w2_sub = fmaf(iv[j] * w[j], w[j], w2_sub);
+    }
+
+    float dl_init = amax * (1.0f / 127.0f);
+    float d = f16_to_f32(f32_to_f16_rn(fmaxf(-qwarp_max8(dl_init) * (1.0f / 32.0f), -65504.0f)));
+    if (d > -1e-7f) d = -1e-7f;
+    float ls = fminf(fmaxf(rintf(dl_init / d + 32.0f), 0.0f), 63.0f);
+
+    unsigned char qi[32];
+    float num32 = 0.0f, den32 = 1e-20f;
+    for (int it = 0; it < iters; ++it) {
+        float dl = d * (ls - 32.0f);
+        float inv_dl = (fabsf(dl) > 1e-12f) ? (1.0f / dl) : 0.0f;
+        num32 = 0.0f; den32 = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) {
+            int k = (fabsf(dl) > 1e-12f) ? nearest_iq4nl_idx(w[j] * inv_dl, s_mid) : 8;
+            qi[j] = (unsigned char)k;
+            float v = s_kv[k];
+            float hv = iv[j] * v;
+            num32 = fmaf(hv, w[j], num32);
+            den32 = fmaf(hv, v, den32);
+        }
+        den32 = fmaxf(den32, 1e-20f);
+        float dl_opt = num32 / den32;
+        float p_max = qwarp_max8(dl_opt);
+        float n_max = qwarp_max8(-dl_opt);
+        bool use_neg_d = (p_max >= n_max);
+        float d_mag = fminf(fmaxf((use_neg_d ? p_max : n_max) * (1.0f / 32.0f), 1e-7f), 65504.0f);
+        d = use_neg_d ? -d_mag : d_mag;
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            float d_safe = (d >= 0.0f) ? fmaxf(d, 1e-7f) : fminf(d, -1e-7f);
+            ls = fminf(fmaxf(rintf(dl_opt / d_safe + 32.0f), 0.0f), 63.0f);
+            float sf = ls - 32.0f;
+            float d_raw = qwarp_sum8(num32 * sf) / fmaxf(qwarp_sum8(den32 * sf * sf), 1e-20f);
+            d = (d_raw >= 0.0f) ? fminf(fmaxf(d_raw, 1e-7f), 65504.0f) : fmaxf(fminf(d_raw, -1e-7f), -65504.0f);
+        }
+        unsigned short d_h = f32_to_f16_rn(d);
+        d = f16_to_f32(d_h);
+        if (d == 0.0f) d = f16_to_f32(f32_to_f16_rn(1e-7f));
+        float d_safe = (d >= 0.0f) ? fmaxf(d, 1e-7f) : fminf(d, -1e-7f);
+        ls = fminf(fmaxf(rintf(dl_opt / d_safe + 32.0f), 0.0f), 63.0f);
+    }
+
+    float dl_fin = d * (ls - 32.0f);
+    if (mode == 2) {
+        float sb_err = qwarp_sum8(fmaxf(w2_sub - 2.0f * dl_fin * num32 + dl_fin * dl_fin * den32, 0.0f));
+        if (sub == 0) err_sb_out[g_sb] = sb_err;
+        return;
+    }
+    if (mode == 0) {
+        uchar4* qp4 = reinterpret_cast<uchar4*>(q_out_u8 + w_off);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) qp4[k] = make_uchar4(qi[4*k+0], qi[4*k+1], qi[4*k+2], qi[4*k+3]);
+        ls_out_u8[g_sb * 8 + sub] = (unsigned char)((int)ls);
+        if (sub == 0) d_out_f32[g_sb] = d;
+        return;
+    }
+
+    // mode == 1: write exact Wq_out + packed 136-byte IQ4_XS directly!
+    {
+        float4* wq4 = reinterpret_cast<float4*>(Wq_out + w_off);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            wq4[k] = make_float4(
+                dl_fin * s_kv[qi[4*k+0]], dl_fin * s_kv[qi[4*k+1]],
+                dl_fin * s_kv[qi[4*k+2]], dl_fin * s_kv[qi[4*k+3]]
+            );
+        }
+    }
+    s_ls[sb_loc][sub] = (unsigned char)((int)ls);
+    __syncwarp();
+
+    unsigned char* raw = raw_out + g_sb * 136;
+    unsigned char* qp = raw + 8 + sub * 16;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        qp[j] = (unsigned char)((qi[j] & 0xFu) | ((qi[j + 16] & 0xFu) << 4));
+    }
+    if (sub == 0) {
+        unsigned short d_h = f32_to_f16_rn(d);
+        raw[0] = (unsigned char)(d_h & 0xFFu);
+        raw[1] = (unsigned char)((d_h >> 8) & 0xFFu);
+        unsigned short sh = 0;
+        #pragma unroll
+        for (int ib = 0; ib < 8; ++ib) sh |= (unsigned short)(((s_ls[sb_loc][ib] >> 4) & 3u) << (2 * ib));
+        raw[2] = (unsigned char)(sh & 0xFFu);
+        raw[3] = (unsigned char)((sh >> 8) & 0xFFu);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            raw[4 + k] = (unsigned char)((s_ls[sb_loc][2 * k] & 0xFu) | ((s_ls[sb_loc][2 * k + 1] & 0xFu) << 4));
+        }
+    }
+}
+
+// =========================================================================
+// 19. FUSED REGISTER-RESIDENT BLACKWELL Q2_K IMATRIX + PACK (16 threads/SB!)
+//     8 SBs/block, 100% in-register Lloyd-Max + 2x2 LS (d,dm) + pack 84B!
+// =========================================================================
+extern "C" __global__ __launch_bounds__(128, 4) void q2k_imatrix_fused_k(
+    const float* __restrict__ W_f32,        // [R, D]
+    const float* __restrict__ H_diag,       // [D]
+    unsigned char* __restrict__ raw_out,    // [R * n_sb * 84] (mode==1)
+    float* __restrict__ Wq_out,             // [R, D] (mode==1)
+    float* __restrict__ q_out_f32,          // [R, D] (mode==0)
+    float* __restrict__ sc_out_f32,         // [R * n_sb * 16] (mode==0)
+    float* __restrict__ m_out_f32,          // [R * n_sb * 16] (mode==0)
+    float* __restrict__ d_out_f32,          // [R * n_sb] (mode==0)
+    float* __restrict__ dm_out_f32,         // [R * n_sb] (mode==0)
+    float* __restrict__ err_sb_out,         // [R * n_sb] (mode==2)
+    long long n_total_sb, int n_sb, int iters, int mode
+) {
+    __shared__ unsigned char s_q[8][256];
+
+    const int tid = threadIdx.x;     // 0..127 -> 8 SBs/block
+    const int sb_loc = tid >> 4;     // 0..7
+    const int sub = tid & 15;        // 0..15 (16 weights per thread)
+    const long long g_sb = (long long)blockIdx.x * 8 + sb_loc;
+    if (g_sb >= n_total_sb) return;
+
+    const int sb_col = (int)(g_sb % (long long)n_sb);
+    const long long w_off = g_sb * 256 + sub * 16;
+
+    float w[16], iv[16];
+    float w_min = 1e30f, w_max = -1e30f;
+    float c_mat = 0.0f, r2_base = 0.0f;
+    {
+        const float4* wp4 = reinterpret_cast<const float4*>(W_f32 + w_off);
+        const float4* hp4 = reinterpret_cast<const float4*>(H_diag + sb_col * 256 + sub * 16);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float4 wv = wp4[k], hv = hp4[k];
+            w[4*k+0] = wv.x; w[4*k+1] = wv.y; w[4*k+2] = wv.z; w[4*k+3] = wv.w;
+            iv[4*k+0] = fmaxf(hv.x, 1e-12f); iv[4*k+1] = fmaxf(hv.y, 1e-12f);
+            iv[4*k+2] = fmaxf(hv.z, 1e-12f); iv[4*k+3] = fmaxf(hv.w, 1e-12f);
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        w_min = fminf(w_min, w[j]);
+        w_max = fmaxf(w_max, w[j]);
+        c_mat += iv[j];
+        r2_base -= iv[j] * w[j];
+    }
+    float mu = fmaxf(-w_min, 0.0f);
+    float s = fmaxf((w_max + mu) * (1.0f / 3.0f), 1e-8f);
+    float a_mat = 0.0f, b_mat = 0.0f, r1 = 0.0f;
+
+    for (int it = 0; it < iters; ++it) {
+        float inv_s = 1.0f / fmaxf(s, 1e-12f);
+        a_mat = 0.0f; b_mat = 0.0f; r1 = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            float qj = fminf(3.0f, fmaxf(0.0f, rintf((w[j] + mu) * inv_s)));
+            float iq = iv[j] * qj;
+            a_mat = fmaf(iq, qj, a_mat);
+            b_mat -= iq;
+            r1 = fmaf(iq, w[j], r1);
+        }
+        float det = a_mat * c_mat - b_mat * b_mat;
+        if (det > fmaxf(1e-24f, 1e-10f * a_mat * c_mat)) {
+            float inv_d = 1.0f / det;
+            float sn = (c_mat * r1 - b_mat * r2_base) * inv_d;
+            float mn = (-b_mat * r1 + a_mat * r2_base) * inv_d;
+            if (mn < 0.0f) { mu = 0.0f; s = fmaxf(r1 / fmaxf(a_mat, 1e-20f), 1e-8f); }
+            else { mu = mn; s = fmaxf(sn, 1e-8f); }
+        }
+    }
+    {
+        float inv_s = 1.0f / fmaxf(s, 1e-12f);
+        a_mat = 0.0f; b_mat = 0.0f; r1 = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            float qj = fminf(3.0f, fmaxf(0.0f, rintf((w[j] + mu) * inv_s)));
+            float iq = iv[j] * qj;
+            a_mat = fmaf(iq, qj, a_mat);
+            b_mat -= iq;
+            r1 = fmaf(iq, w[j], r1);
+        }
+    }
+
+    float d = fminf(fmaxf(halfwarp_max16(s) * (1.0f / 15.0f), 1e-7f), 65504.0f);
+    float dm = fminf(fmaxf(halfwarp_max16(mu) * (1.0f / 15.0f), 0.0f), 65504.0f);
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        float sc_f = fminf(fmaxf(rintf(s / fmaxf(d, 1e-12f)), 0.0f), 15.0f);
+        float m_f  = (dm > 1e-12f) ? fminf(fmaxf(rintf(mu / fmaxf(dm, 1e-12f)), 0.0f), 15.0f) : 0.0f;
+        float haa = halfwarp_sum16(a_mat * sc_f * sc_f);
+        float hbb = halfwarp_sum16(c_mat * m_f * m_f);
+        float hab = halfwarp_sum16(b_mat * sc_f * m_f);
+        float ga_r = halfwarp_sum16(r1 * sc_f);
+        float gb_r = halfwarp_sum16(r2_base * m_f);
+        float det = haa * hbb - hab * hab;
+        float d_ls, dm_ls;
+        if (det > fmaxf(1e-24f, 1e-10f * haa * hbb)) {
+            d_ls = (hbb * ga_r - hab * gb_r) / det;
+            dm_ls = (-hab * ga_r + haa * gb_r) / det;
+        } else {
+            d_ls = ga_r / fmaxf(haa, 1e-20f);
+            dm_ls = gb_r / fmaxf(hbb, 1e-20f);
+        }
+        if (dm_ls < 0.0f) { dm = 0.0f; d = fminf(fmaxf(ga_r / fmaxf(haa, 1e-20f), 1e-7f), 65504.0f); }
+        else { dm = fminf(fmaxf(dm_ls, 0.0f), 65504.0f); d = fminf(fmaxf(d_ls, 1e-7f), 65504.0f); }
+    }
+    unsigned short d_h = f32_to_f16_rn(d);
+    unsigned short dm_h = f32_to_f16_rn(dm);
+    d = f16_to_f32(d_h);
+    dm = f16_to_f32(dm_h);
+
+    int sc_i = (int)fminf(fmaxf(rintf(s / fmaxf(d, 1e-12f)), 0.0f), 15.0f);
+    int m_i  = (dm > 1e-12f) ? (int)fminf(fmaxf(rintf(mu / fmaxf(dm, 1e-12f)), 0.0f), 15.0f) : 0;
+    float sf = d * (float)sc_i;
+    float mf = dm * (float)m_i;
+    float inv_sf = (sf > 1e-12f) ? (1.0f / sf) : 0.0f;
+
+    float qf[16];
+    float err = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        float qj = (sf > 1e-12f) ? fminf(3.0f, fmaxf(0.0f, rintf((w[j] + mf) * inv_sf))) : 0.0f;
+        qf[j] = qj;
+        float diff = (sf * qj - mf) - w[j];
+        err = fmaf(iv[j] * diff, diff, err);
+    }
+
+    if (mode == 2) {
+        float sb_err = halfwarp_sum16(err);
+        if (sub == 0) err_sb_out[g_sb] = sb_err;
+        return;
+    }
+    if (mode == 0) {
+        float4* qp4 = reinterpret_cast<float4*>(q_out_f32 + w_off);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) qp4[k] = make_float4(qf[4*k+0], qf[4*k+1], qf[4*k+2], qf[4*k+3]);
+        sc_out_f32[g_sb * 16 + sub] = (float)sc_i;
+        m_out_f32[g_sb * 16 + sub]  = (float)m_i;
+        if (sub == 0) { d_out_f32[g_sb] = d; dm_out_f32[g_sb] = dm; }
+        return;
+    }
+
+    // mode == 1: write exact Wq_out + packed 84-byte Q2_K directly!
+    {
+        float4* wq4 = reinterpret_cast<float4*>(Wq_out + w_off);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            wq4[k] = make_float4(
+                sf * qf[4*k+0] - mf, sf * qf[4*k+1] - mf,
+                sf * qf[4*k+2] - mf, sf * qf[4*k+3] - mf
+            );
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) s_q[sb_loc][sub * 16 + j] = (unsigned char)((int)qf[j]);
+    __syncwarp();
+
+    unsigned char* raw = raw_out + g_sb * 84;
+    raw[sub] = (unsigned char)((sc_i & 0xFu) | ((m_i & 0xFu) << 4));
+    // Pack 64 qs bytes: 2 halves x 32 bytes (each thread handles 4 bytes -> 16*4=64!)
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        int base = half * 128;
+        #pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            int j = sub * 2 + k;  // 0..31
+            raw[16 + half * 32 + j] = (unsigned char)(
+                (s_q[sb_loc][base + j] & 3u)
+                | ((s_q[sb_loc][base + 32 + j] & 3u) << 2)
+                | ((s_q[sb_loc][base + 64 + j] & 3u) << 4)
+                | ((s_q[sb_loc][base + 96 + j] & 3u) << 6)
+            );
+        }
+    }
+    if (sub == 0) {
+        raw[80] = (unsigned char)(d_h & 0xFFu);  raw[81] = (unsigned char)((d_h >> 8) & 0xFFu);
+        raw[82] = (unsigned char)(dm_h & 0xFFu); raw[83] = (unsigned char)((dm_h >> 8) & 0xFFu);
+    }
+}
 """
 
 IQ_GSQ_FMT_TO_ID = {
@@ -2965,6 +3509,9 @@ class NVRTCGSQEngine:
                 "iq2_imatrix_search_w8_k",
                 "iq3xxs_imatrix_search_w8_k",
                 "imatrix_update_odd_scales_k",
+                "q4k_imatrix_fused_k",
+                "iq4xs_imatrix_fused_k",
+                "q2k_imatrix_fused_k",
             ):
                 fn = ctypes.c_void_p()
                 if self.cuda.cuModuleGetFunction(ctypes.byref(fn), self.mod, name.encode()) != 0:
@@ -3788,3 +4335,170 @@ class NVRTCGSQEngine:
             ],
             block=128,
         )
+
+    @torch.no_grad()
+    def quantize_q4_k_imatrix_fused(
+        self, W_f32: torch.Tensor, H_diag: torch.Tensor, iters: int = 4, mode: int = 1,
+    ):
+        d_out, d_in = W_f32.shape
+        n_sb = d_in // 256
+        n_total_sb = d_out * n_sb
+        dev = W_f32.device
+        W_c = W_f32.float().contiguous()
+        H_c = torch.ones((d_in,), device=dev, dtype=torch.float32) if H_diag is None else H_diag.float().contiguous()
+        if mode == 1:
+            raw = torch.empty((d_out, n_sb, 144), device=dev, dtype=torch.uint8)
+            Wq = torch.empty((d_out, d_in), device=dev, dtype=torch.float32)
+            self._launch(
+                "q4k_imatrix_fused_k", n_total_sb * 8,
+                [
+                    ctypes.c_uint64(W_c.data_ptr()), ctypes.c_uint64(H_c.data_ptr()),
+                    ctypes.c_uint64(raw.data_ptr()), ctypes.c_uint64(Wq.data_ptr()),
+                    ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+                    ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+                    ctypes.c_longlong(n_total_sb), ctypes.c_int(n_sb), ctypes.c_int(int(iters)), ctypes.c_int(1),
+                ],
+                block=128,
+            )
+            return raw, Wq
+        if mode == 2:
+            err_sb = torch.empty((d_out, n_sb), device=dev, dtype=torch.float32)
+            self._launch(
+                "q4k_imatrix_fused_k", n_total_sb * 8,
+                [
+                    ctypes.c_uint64(W_c.data_ptr()), ctypes.c_uint64(H_c.data_ptr()),
+                    ctypes.c_uint64(0), ctypes.c_uint64(0),
+                    ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+                    ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(err_sb.data_ptr()),
+                    ctypes.c_longlong(n_total_sb), ctypes.c_int(n_sb), ctypes.c_int(int(iters)), ctypes.c_int(2),
+                ],
+                block=128,
+            )
+            return err_sb.sum(dim=-1)
+        q_u8 = torch.empty((d_out, n_sb, 256), device=dev, dtype=torch.uint8)
+        sc_u8 = torch.empty((d_out, n_sb, 8), device=dev, dtype=torch.uint8)
+        m_u8 = torch.empty((d_out, n_sb, 8), device=dev, dtype=torch.uint8)
+        d_f = torch.empty((d_out, n_sb), device=dev, dtype=torch.float32)
+        dm_f = torch.empty((d_out, n_sb), device=dev, dtype=torch.float32)
+        self._launch(
+            "q4k_imatrix_fused_k", n_total_sb * 8,
+            [
+                ctypes.c_uint64(W_c.data_ptr()), ctypes.c_uint64(H_c.data_ptr()),
+                ctypes.c_uint64(0), ctypes.c_uint64(0),
+                ctypes.c_uint64(q_u8.data_ptr()), ctypes.c_uint64(sc_u8.data_ptr()), ctypes.c_uint64(m_u8.data_ptr()),
+                ctypes.c_uint64(d_f.data_ptr()), ctypes.c_uint64(dm_f.data_ptr()), ctypes.c_uint64(0),
+                ctypes.c_longlong(n_total_sb), ctypes.c_int(n_sb), ctypes.c_int(int(iters)), ctypes.c_int(0),
+            ],
+            block=128,
+        )
+        return q_u8, sc_u8, m_u8, d_f, dm_f
+
+    @torch.no_grad()
+    def quantize_iq4_xs_imatrix_fused(
+        self, W_f32: torch.Tensor, H_diag: torch.Tensor, iters: int = 4, mode: int = 1,
+    ):
+        d_out, d_in = W_f32.shape
+        n_sb = d_in // 256
+        n_total_sb = d_out * n_sb
+        dev = W_f32.device
+        W_c = W_f32.float().contiguous()
+        H_c = torch.ones((d_in,), device=dev, dtype=torch.float32) if H_diag is None else H_diag.float().contiguous()
+        if mode == 1:
+            raw = torch.empty((d_out, n_sb, 136), device=dev, dtype=torch.uint8)
+            Wq = torch.empty((d_out, d_in), device=dev, dtype=torch.float32)
+            self._launch(
+                "iq4xs_imatrix_fused_k", n_total_sb * 8,
+                [
+                    ctypes.c_uint64(W_c.data_ptr()), ctypes.c_uint64(H_c.data_ptr()),
+                    ctypes.c_uint64(raw.data_ptr()), ctypes.c_uint64(Wq.data_ptr()),
+                    ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+                    ctypes.c_longlong(n_total_sb), ctypes.c_int(n_sb), ctypes.c_int(int(iters)), ctypes.c_int(1),
+                ],
+                block=128,
+            )
+            return raw, Wq
+        if mode == 2:
+            err_sb = torch.empty((d_out, n_sb), device=dev, dtype=torch.float32)
+            self._launch(
+                "iq4xs_imatrix_fused_k", n_total_sb * 8,
+                [
+                    ctypes.c_uint64(W_c.data_ptr()), ctypes.c_uint64(H_c.data_ptr()),
+                    ctypes.c_uint64(0), ctypes.c_uint64(0),
+                    ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(err_sb.data_ptr()),
+                    ctypes.c_longlong(n_total_sb), ctypes.c_int(n_sb), ctypes.c_int(int(iters)), ctypes.c_int(2),
+                ],
+                block=128,
+            )
+            return err_sb.sum(dim=-1)
+        q_u8 = torch.empty((d_out, n_sb, 256), device=dev, dtype=torch.uint8)
+        ls_u8 = torch.empty((d_out, n_sb, 8), device=dev, dtype=torch.uint8)
+        d_f = torch.empty((d_out, n_sb), device=dev, dtype=torch.float32)
+        self._launch(
+            "iq4xs_imatrix_fused_k", n_total_sb * 8,
+            [
+                ctypes.c_uint64(W_c.data_ptr()), ctypes.c_uint64(H_c.data_ptr()),
+                ctypes.c_uint64(0), ctypes.c_uint64(0),
+                ctypes.c_uint64(q_u8.data_ptr()), ctypes.c_uint64(ls_u8.data_ptr()), ctypes.c_uint64(d_f.data_ptr()),
+                ctypes.c_uint64(0),
+                ctypes.c_longlong(n_total_sb), ctypes.c_int(n_sb), ctypes.c_int(int(iters)), ctypes.c_int(0),
+            ],
+            block=128,
+        )
+        return q_u8, ls_u8, d_f
+
+    @torch.no_grad()
+    def quantize_q2_k_imatrix_fused(
+        self, W_f32: torch.Tensor, H_diag: torch.Tensor | None, iters: int = 4, mode: int = 1,
+    ):
+        d_out, d_in = W_f32.shape
+        n_sb = d_in // 256
+        n_total_sb = d_out * n_sb
+        dev = W_f32.device
+        W_c = W_f32.float().contiguous()
+        H_c = torch.ones((d_in,), device=dev, dtype=torch.float32) if H_diag is None else H_diag.float().contiguous()
+        if mode == 1:
+            raw = torch.empty((d_out, n_sb, 84), device=dev, dtype=torch.uint8)
+            Wq = torch.empty((d_out, d_in), device=dev, dtype=torch.float32)
+            self._launch(
+                "q2k_imatrix_fused_k", n_total_sb * 16,
+                [
+                    ctypes.c_uint64(W_c.data_ptr()), ctypes.c_uint64(H_c.data_ptr()),
+                    ctypes.c_uint64(raw.data_ptr()), ctypes.c_uint64(Wq.data_ptr()),
+                    ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+                    ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+                    ctypes.c_longlong(n_total_sb), ctypes.c_int(n_sb), ctypes.c_int(int(iters)), ctypes.c_int(1),
+                ],
+                block=128,
+            )
+            return raw, Wq
+        if mode == 2:
+            err_sb = torch.empty((d_out, n_sb), device=dev, dtype=torch.float32)
+            self._launch(
+                "q2k_imatrix_fused_k", n_total_sb * 16,
+                [
+                    ctypes.c_uint64(W_c.data_ptr()), ctypes.c_uint64(H_c.data_ptr()),
+                    ctypes.c_uint64(0), ctypes.c_uint64(0),
+                    ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0),
+                    ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(err_sb.data_ptr()),
+                    ctypes.c_longlong(n_total_sb), ctypes.c_int(n_sb), ctypes.c_int(int(iters)), ctypes.c_int(2),
+                ],
+                block=128,
+            )
+            return err_sb.sum(dim=-1)
+        q_f = torch.empty((d_out, d_in), device=dev, dtype=torch.float32)
+        sc_f = torch.empty((d_out, n_sb, 16), device=dev, dtype=torch.float32)
+        m_f = torch.empty((d_out, n_sb, 16), device=dev, dtype=torch.float32)
+        d_f = torch.empty((d_out, n_sb), device=dev, dtype=torch.float32)
+        dm_f = torch.empty((d_out, n_sb), device=dev, dtype=torch.float32)
+        self._launch(
+            "q2k_imatrix_fused_k", n_total_sb * 16,
+            [
+                ctypes.c_uint64(W_c.data_ptr()), ctypes.c_uint64(H_c.data_ptr()),
+                ctypes.c_uint64(0), ctypes.c_uint64(0),
+                ctypes.c_uint64(q_f.data_ptr()), ctypes.c_uint64(sc_f.data_ptr()), ctypes.c_uint64(m_f.data_ptr()),
+                ctypes.c_uint64(d_f.data_ptr()), ctypes.c_uint64(dm_f.data_ptr()), ctypes.c_uint64(0),
+                ctypes.c_longlong(n_total_sb), ctypes.c_int(n_sb), ctypes.c_int(int(iters)), ctypes.c_int(0),
+            ],
+            block=128,
+        )
+        return q_f, sc_f, m_f, d_f, dm_f

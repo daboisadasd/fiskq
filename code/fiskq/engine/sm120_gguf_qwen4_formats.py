@@ -1263,6 +1263,8 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
     def unpack(self, fmt: str, raw: torch.Tensor) -> torch.Tensor:
         if fmt == "Q8_0":
             return unpack_q8_0(raw)
+        if raw.is_cuda and fmt in f5.FMT_TO_ID_V5:
+            return self.unpack_fp32_cuda(fmt, raw)
         if fmt == "Q3_K":
             return unpack_q3_k(raw)
         if fmt == "Q5_K":

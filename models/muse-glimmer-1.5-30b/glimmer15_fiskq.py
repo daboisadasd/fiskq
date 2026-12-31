@@ -1785,7 +1785,7 @@ def run_stage1_tier(
         return r_k, wq_k
 
     vram_gb_s1 = torch.cuda.get_device_properties(dev).total_memory / (1024 ** 3)
-    bs = 4 if vram_gb_s1 < 20.0 else 16
+    bs = 8 if vram_gb_s1 < 20.0 else 16
     bs_d = 8 if vram_gb_s1 < 20.0 else 16
     avail_ram_s1 = _available_host_ram_gb()
     cache_sq_cpu = (avail_ram_s1 >= 16.0)
@@ -1795,7 +1795,7 @@ def run_stage1_tier(
         eff_brecq_win = 1
     brecq_fit_n = min(32, max(8, n_seq - 16))
     brecq_chk_n = min(16, max(4, n_seq - brecq_fit_n))
-    brecq_mb = 2 if vram_gb_s1 < 20.0 else 8
+    brecq_mb = 4 if vram_gb_s1 < 20.0 else 8
     prev_brecq: dict[str, Any] | None = None
     brecq_wins = 0
     print(
@@ -2779,7 +2779,7 @@ def run_stage2_tier(
         wt_tot = wt_flat.sum().clamp_min(1e-6) if wt_flat is not None else float(B0 * T0)
 
         mb_loss = torch.zeros((), device=dev, dtype=torch.float32)
-        tok_chunk = 256 if vram_gb < 20.0 else 512
+        tok_chunk = 1024 if vram_gb >= 14.0 else 256
         for c0 in range(0, B0 * T0, tok_chunk):
             c1 = min(c0 + tok_chunk, B0 * T0)
             wc = wt_flat[c0:c1] if wt_flat is not None else None
@@ -2845,7 +2845,7 @@ def run_stage2_tier(
         lm_w = lm_wrap.materialize_detached(dev)
         V = lm_w.shape[0]
         lm_dW = torch.zeros((V, lm_w.shape[1]), device=dev, dtype=torch.float32) if lm_wrap.s_d is not None else None
-        tok_chunk = 256 if vram_gb < 20.0 else 512
+        tok_chunk = 1024 if vram_gb >= 14.0 else 256
         v_tile = 50512
 
         for m, sp in enumerate(mb_specs):
