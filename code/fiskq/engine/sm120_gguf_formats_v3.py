@@ -2510,23 +2510,23 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq2xs_superblock_cd_v3(
                 int best_qidx  = old_qidx;
                 float my_old_qsc = 1e30f;
                 if (valid_r && db_grp > 1e-12f) {
-                    float a0 = s_bufA[warp_id][0], a1 = s_bufA[warp_id][1], a2 = s_bufA[warp_id][2], a3 = s_bufA[warp_id][3];
-                    float a4 = s_bufA[warp_id][4], a5 = s_bufA[warp_id][5], a6 = s_bufA[warp_id][6], a7 = s_bufA[warp_id][7];
+                    const float a0 = s_bufA[warp_id][0], a1 = s_bufA[warp_id][1], a2 = s_bufA[warp_id][2], a3 = s_bufA[warp_id][3];
+                    const float a4 = s_bufA[warp_id][4], a5 = s_bufA[warp_id][5], a6 = s_bufA[warp_id][6], a7 = s_bufA[warp_id][7];
+                    #pragma unroll 4
                     for (int t = 0; t < 16; ++t) {
                         int idx = t * 32 + lane;
                         float c0 = (float)s_grid_soa[0][idx], c1 = (float)s_grid_soa[1][idx];
                         float c2 = (float)s_grid_soa[2][idx], c3 = (float)s_grid_soa[3][idx];
                         float c4 = (float)s_grid_soa[4][idx], c5 = (float)s_grid_soa[5][idx];
                         float c6 = (float)s_grid_soa[6][idx], c7 = (float)s_grid_soa[7][idx];
-                        float sc = 0.0f;
-                        if (c0 != 0.0f) sc = fmaf(c0, a0 + s_Q8[warp_id][0][0]*c0 + s_Q8[warp_id][0][1]*c1 + s_Q8[warp_id][0][2]*c2 + s_Q8[warp_id][0][3]*c3 + s_Q8[warp_id][0][4]*c4 + s_Q8[warp_id][0][5]*c5 + s_Q8[warp_id][0][6]*c6 + s_Q8[warp_id][0][7]*c7, sc);
-                        if (c1 != 0.0f) sc = fmaf(c1, a1 + s_Q8[warp_id][1][1]*c1 + s_Q8[warp_id][1][2]*c2 + s_Q8[warp_id][1][3]*c3 + s_Q8[warp_id][1][4]*c4 + s_Q8[warp_id][1][5]*c5 + s_Q8[warp_id][1][6]*c6 + s_Q8[warp_id][1][7]*c7, sc);
-                        if (c2 != 0.0f) sc = fmaf(c2, a2 + s_Q8[warp_id][2][2]*c2 + s_Q8[warp_id][2][3]*c3 + s_Q8[warp_id][2][4]*c4 + s_Q8[warp_id][2][5]*c5 + s_Q8[warp_id][2][6]*c6 + s_Q8[warp_id][2][7]*c7, sc);
-                        if (c3 != 0.0f) sc = fmaf(c3, a3 + s_Q8[warp_id][3][3]*c3 + s_Q8[warp_id][3][4]*c4 + s_Q8[warp_id][3][5]*c5 + s_Q8[warp_id][3][6]*c6 + s_Q8[warp_id][3][7]*c7, sc);
-                        if (c4 != 0.0f) sc = fmaf(c4, a4 + s_Q8[warp_id][4][4]*c4 + s_Q8[warp_id][4][5]*c5 + s_Q8[warp_id][4][6]*c6 + s_Q8[warp_id][4][7]*c7, sc);
-                        if (c5 != 0.0f) sc = fmaf(c5, a5 + s_Q8[warp_id][5][5]*c5 + s_Q8[warp_id][5][6]*c6 + s_Q8[warp_id][5][7]*c7, sc);
-                        if (c6 != 0.0f) sc = fmaf(c6, a6 + s_Q8[warp_id][6][6]*c6 + s_Q8[warp_id][6][7]*c7, sc);
-                        if (c7 != 0.0f) sc = fmaf(c7, a7 + s_Q8[warp_id][7][7]*c7, sc);
+                        float sc = fmaf(c0, a0 + s_Q8[warp_id][0][0]*c0 + s_Q8[warp_id][0][1]*c1 + s_Q8[warp_id][0][2]*c2 + s_Q8[warp_id][0][3]*c3 + s_Q8[warp_id][0][4]*c4 + s_Q8[warp_id][0][5]*c5 + s_Q8[warp_id][0][6]*c6 + s_Q8[warp_id][0][7]*c7,
+                                   fmaf(c1, a1 + s_Q8[warp_id][1][1]*c1 + s_Q8[warp_id][1][2]*c2 + s_Q8[warp_id][1][3]*c3 + s_Q8[warp_id][1][4]*c4 + s_Q8[warp_id][1][5]*c5 + s_Q8[warp_id][1][6]*c6 + s_Q8[warp_id][1][7]*c7,
+                                   fmaf(c2, a2 + s_Q8[warp_id][2][2]*c2 + s_Q8[warp_id][2][3]*c3 + s_Q8[warp_id][2][4]*c4 + s_Q8[warp_id][2][5]*c5 + s_Q8[warp_id][2][6]*c6 + s_Q8[warp_id][2][7]*c7,
+                                   fmaf(c3, a3 + s_Q8[warp_id][3][3]*c3 + s_Q8[warp_id][3][4]*c4 + s_Q8[warp_id][3][5]*c5 + s_Q8[warp_id][3][6]*c6 + s_Q8[warp_id][3][7]*c7,
+                                   fmaf(c4, a4 + s_Q8[warp_id][4][4]*c4 + s_Q8[warp_id][4][5]*c5 + s_Q8[warp_id][4][6]*c6 + s_Q8[warp_id][4][7]*c7,
+                                   fmaf(c5, a5 + s_Q8[warp_id][5][5]*c5 + s_Q8[warp_id][5][6]*c6 + s_Q8[warp_id][5][7]*c7,
+                                   fmaf(c6, a6 + s_Q8[warp_id][6][6]*c6 + s_Q8[warp_id][6][7]*c7,
+                                        c7 * (a7 + s_Q8[warp_id][7][7]*c7))))))));
                         if (idx == old_qidx) my_old_qsc = sc;
                         if (sc < best_qsc) { best_qsc = sc; best_qidx = idx; }
                     }
@@ -2680,7 +2680,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq2xs_superblock_cd_v3(
 }
 
 // =========================================================================
-// PART B3: IQ2_S v3.2 CD Kernel (__launch_bounds__(256, 2) + zero-coord sign refresh!)
+// PART B3: IQ2_S v3.2 CD Kernel (__launch_bounds__(256, 2) + branchless quadratic!)
 // =========================================================================
 extern "C" __global__ __launch_bounds__(256, 2) void iq2s_superblock_cd_v3(
     const float* __restrict__ H_sb,
@@ -2845,23 +2845,23 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq2s_superblock_cd_v3(
             int best_qidx = old_qidx;
             float my_old_qsc = 1e30f;
             if (valid_r && db_grp > 1e-12f) {
-                float a0 = s_a8[warp_id][0], a1 = s_a8[warp_id][1], a2 = s_a8[warp_id][2], a3 = s_a8[warp_id][3];
-                float a4 = s_a8[warp_id][4], a5 = s_a8[warp_id][5], a6 = s_a8[warp_id][6], a7 = s_a8[warp_id][7];
+                const float a0 = s_a8[warp_id][0], a1 = s_a8[warp_id][1], a2 = s_a8[warp_id][2], a3 = s_a8[warp_id][3];
+                const float a4 = s_a8[warp_id][4], a5 = s_a8[warp_id][5], a6 = s_a8[warp_id][6], a7 = s_a8[warp_id][7];
+                #pragma unroll 4
                 for (int t = 0; t < 32; ++t) {
                     int idx = t * 32 + lane;
                     float c0 = (float)s_grid_soa[0][idx], c1 = (float)s_grid_soa[1][idx];
                     float c2 = (float)s_grid_soa[2][idx], c3 = (float)s_grid_soa[3][idx];
                     float c4 = (float)s_grid_soa[4][idx], c5 = (float)s_grid_soa[5][idx];
                     float c6 = (float)s_grid_soa[6][idx], c7 = (float)s_grid_soa[7][idx];
-                    float sc = 0.0f;
-                    if (c0 != 0.0f) sc = fmaf(c0, a0 + s_Q8[warp_id][0][0]*c0 + s_Q8[warp_id][0][1]*c1 + s_Q8[warp_id][0][2]*c2 + s_Q8[warp_id][0][3]*c3 + s_Q8[warp_id][0][4]*c4 + s_Q8[warp_id][0][5]*c5 + s_Q8[warp_id][0][6]*c6 + s_Q8[warp_id][0][7]*c7, sc);
-                    if (c1 != 0.0f) sc = fmaf(c1, a1 + s_Q8[warp_id][1][1]*c1 + s_Q8[warp_id][1][2]*c2 + s_Q8[warp_id][1][3]*c3 + s_Q8[warp_id][1][4]*c4 + s_Q8[warp_id][1][5]*c5 + s_Q8[warp_id][1][6]*c6 + s_Q8[warp_id][1][7]*c7, sc);
-                    if (c2 != 0.0f) sc = fmaf(c2, a2 + s_Q8[warp_id][2][2]*c2 + s_Q8[warp_id][2][3]*c3 + s_Q8[warp_id][2][4]*c4 + s_Q8[warp_id][2][5]*c5 + s_Q8[warp_id][2][6]*c6 + s_Q8[warp_id][2][7]*c7, sc);
-                    if (c3 != 0.0f) sc = fmaf(c3, a3 + s_Q8[warp_id][3][3]*c3 + s_Q8[warp_id][3][4]*c4 + s_Q8[warp_id][3][5]*c5 + s_Q8[warp_id][3][6]*c6 + s_Q8[warp_id][3][7]*c7, sc);
-                    if (c4 != 0.0f) sc = fmaf(c4, a4 + s_Q8[warp_id][4][4]*c4 + s_Q8[warp_id][4][5]*c5 + s_Q8[warp_id][4][6]*c6 + s_Q8[warp_id][4][7]*c7, sc);
-                    if (c5 != 0.0f) sc = fmaf(c5, a5 + s_Q8[warp_id][5][5]*c5 + s_Q8[warp_id][5][6]*c6 + s_Q8[warp_id][5][7]*c7, sc);
-                    if (c6 != 0.0f) sc = fmaf(c6, a6 + s_Q8[warp_id][6][6]*c6 + s_Q8[warp_id][6][7]*c7, sc);
-                    if (c7 != 0.0f) sc = fmaf(c7, a7 + s_Q8[warp_id][7][7]*c7, sc);
+                    float sc = fmaf(c0, a0 + s_Q8[warp_id][0][0]*c0 + s_Q8[warp_id][0][1]*c1 + s_Q8[warp_id][0][2]*c2 + s_Q8[warp_id][0][3]*c3 + s_Q8[warp_id][0][4]*c4 + s_Q8[warp_id][0][5]*c5 + s_Q8[warp_id][0][6]*c6 + s_Q8[warp_id][0][7]*c7,
+                               fmaf(c1, a1 + s_Q8[warp_id][1][1]*c1 + s_Q8[warp_id][1][2]*c2 + s_Q8[warp_id][1][3]*c3 + s_Q8[warp_id][1][4]*c4 + s_Q8[warp_id][1][5]*c5 + s_Q8[warp_id][1][6]*c6 + s_Q8[warp_id][1][7]*c7,
+                               fmaf(c2, a2 + s_Q8[warp_id][2][2]*c2 + s_Q8[warp_id][2][3]*c3 + s_Q8[warp_id][2][4]*c4 + s_Q8[warp_id][2][5]*c5 + s_Q8[warp_id][2][6]*c6 + s_Q8[warp_id][2][7]*c7,
+                               fmaf(c3, a3 + s_Q8[warp_id][3][3]*c3 + s_Q8[warp_id][3][4]*c4 + s_Q8[warp_id][3][5]*c5 + s_Q8[warp_id][3][6]*c6 + s_Q8[warp_id][3][7]*c7,
+                               fmaf(c4, a4 + s_Q8[warp_id][4][4]*c4 + s_Q8[warp_id][4][5]*c5 + s_Q8[warp_id][4][6]*c6 + s_Q8[warp_id][4][7]*c7,
+                               fmaf(c5, a5 + s_Q8[warp_id][5][5]*c5 + s_Q8[warp_id][5][6]*c6 + s_Q8[warp_id][5][7]*c7,
+                               fmaf(c6, a6 + s_Q8[warp_id][6][6]*c6 + s_Q8[warp_id][6][7]*c7,
+                                    c7 * (a7 + s_Q8[warp_id][7][7]*c7))))))));
                     if (idx == old_qidx) my_old_qsc = sc;
                     if (sc < best_qsc) { best_qsc = sc; best_qidx = idx; }
                 }
@@ -4536,10 +4536,19 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
         nm_g = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.float32)
         dm_g = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.float32)
         total_groups = d_out * n_sb * 32
+        gsq_cu = None
+        if use_lut and dev.type == "cuda" and hasattr(self, "base_kernels"):
+            from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+            gsq_cu = NVRTCGSQEngine.get(dev, self)
 
         for _ in range(iters):
             dl = (d.unsqueeze(-1) * (2.0 * ls + 1.0)).contiguous()
-            if use_lut:
+            if gsq_cu is not None:
+                gsq_cu.iq1_imatrix_search_lut8(
+                    self, W_c, I_vec, dl, qp, np_g, dp_g,
+                    is_iq1m=False, out_qm=qm, out_nm=nm_g, out_dm=dm_g,
+                )
+            elif use_lut:
                 self._launch_1d(
                     self.fn_im_iq1s_lut,
                     ((total_groups + 31) // 32) * 256,
@@ -5389,12 +5398,14 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
             if fmt == "IQ1_S":
                 q, l, neg, d = self._imatrix_iq1s_v3(W_fp32, H_diag, iters=3)
                 d = d.to(torch.float16).float().contiguous()
+                G_all = None
                 for sw in range(sweeps):
                     if ord_active is not None and not bool(ord_active.any().item()):
                         break
-                    W_cur = unpack_iq1_s(pack_iq1_s(q, l, neg, d), self.grid1s_f32)
-                    G_all = torch.mm(W_cur, H_p).sub_(HW_p)
-                    del W_cur
+                    if G_all is None:
+                        W_cur = unpack_iq1_s(pack_iq1_s(q, l, neg, d), self.grid1s_f32)
+                        G_all = torch.mm(W_cur, H_p).sub_(HW_p)
+                        del W_cur
                     prev_state = (q.clone(), l.clone(), neg.clone(), d.clone()) if sw < sweeps - 1 else None
                     self._launch(self.fn_iq1s_v3, d_out, [
                         ctypes.c_uint64(H_p.data_ptr()), ctypes.c_uint64(G_all.data_ptr()),
@@ -5405,6 +5416,7 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                         ctypes.c_uint64(ord_active.data_ptr() if ord_active is not None else 0),
                     ])
                     if prev_state is not None:
+                        G_all.addmm_(D_sb, H_p)
                         ch_u8 = self._row_changed_u8((q, l, neg, d), prev_state, d_out)
                         ord_active = ch_u8 if ord_active is None else (ord_active & ch_u8)
                 raw = pack_iq1_s(q, l, neg, d)

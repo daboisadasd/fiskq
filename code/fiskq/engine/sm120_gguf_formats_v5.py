@@ -1321,11 +1321,22 @@ class SM120V5TenFormatEngine(f3.SM120FastEightFormatEngine):
         total_groups = d_out * n_sb * 32
         blocks_scalar = (total_groups + 255) // 256
         blocks_lut = (total_groups + 31) // 32
-        ls16 = torch.zeros((d_out, n_sb, 16), device=dev, dtype=torch.uint8)
-        d = torch.zeros((d_out, n_sb), device=dev, dtype=torch.float32)
+        ls16 = torch.empty((d_out, n_sb, 16), device=dev, dtype=torch.uint8)
+        d = torch.empty((d_out, n_sb), device=dev, dtype=torch.float32)
+        num16 = torch.empty((d_out, n_sb, 16), device=dev, dtype=torch.float32) if return_stats else None
+        den16 = torch.empty((d_out, n_sb, 16), device=dev, dtype=torch.float32) if return_stats else None
+        gsq_cu = None
+        if dev.type == "cuda" and hasattr(self, "base_kernels"):
+            from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+            gsq_cu = NVRTCGSQEngine.get(dev, self)
 
-        for _ in range(iters):
-            if use_lut:
+        for it in range(iters):
+            if use_lut and gsq_cu is not None:
+                gsq_cu.iq1_imatrix_search_lut8(
+                    self, W_c, H_c, dl, qidx, num_g, den_g,
+                    is_iq1m=True, out_neg=neg32,
+                )
+            elif use_lut:
                 self._launch_v5(
                     "imatrix_search_iq1m_lut",
                     (blocks_lut, 1, 1), (256, 1, 1),
@@ -1360,22 +1371,29 @@ class SM120V5TenFormatEngine(f3.SM120FastEightFormatEngine):
                         ctypes.c_int(n_sb),
                     ],
                 )
-            num16 = num_g.view(d_out, n_sb, 16, 2).sum(dim=-1)
-            den16 = den_g.view(d_out, n_sb, 16, 2).sum(dim=-1)
-            dl_opt = (num16 / (den16 + 1e-12)).clamp(min=0.0)
-            d_max = dl_opt.amax(dim=-1)
-            d = (d_max / 15.0).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
-            ls_f = (((dl_opt / d.unsqueeze(-1).clamp(min=1e-12)) - 1.0) * 0.5).round().clamp(0, 7)
-            ls16 = ls_f.to(torch.uint8)
-            mult = 2.0 * ls_f + 1.0
-            d_num = (num16 * mult).sum(dim=-1)
-            d_den = (den16 * mult * mult).sum(dim=-1)
-            d = (d_num / (d_den + 1e-12)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
-            # Re-snap 3-bit sub-block scales ls16 to refitted super-block scale d!
-            ls_f = (((dl_opt / d.unsqueeze(-1).clamp(min=1e-12)) - 1.0) * 0.5).round().clamp(0, 7)
-            ls16 = ls_f.to(torch.uint8)
-            mult = 2.0 * ls_f + 1.0
-            dl = (d.unsqueeze(-1) * mult).contiguous()
+            if gsq_cu is not None:
+                gsq_cu.imatrix_update_odd_scales(
+                    num_g, den_g, dl, d, ls16,
+                    n_sub=16, g_per_sub=2, alpha=2.0, beta=0.5, ls_max=7,
+                    num_sub_out=num16 if (return_stats and it == iters - 1) else None,
+                    den_sub_out=den16 if (return_stats and it == iters - 1) else None,
+                )
+            else:
+                num16 = num_g.view(d_out, n_sb, 16, 2).sum(dim=-1)
+                den16 = den_g.view(d_out, n_sb, 16, 2).sum(dim=-1)
+                dl_opt = (num16 / (den16 + 1e-12)).clamp(min=0.0)
+                d_max = dl_opt.amax(dim=-1)
+                d = (d_max / 15.0).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
+                ls_f = (((dl_opt / d.unsqueeze(-1).clamp(min=1e-12)) - 1.0) * 0.5).round().clamp(0, 7)
+                ls16 = ls_f.to(torch.uint8)
+                mult = 2.0 * ls_f + 1.0
+                d_num = (num16 * mult).sum(dim=-1)
+                d_den = (den16 * mult * mult).sum(dim=-1)
+                d = (d_num / (d_den + 1e-12)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
+                ls_f = (((dl_opt / d.unsqueeze(-1).clamp(min=1e-12)) - 1.0) * 0.5).round().clamp(0, 7)
+                ls16 = ls_f.to(torch.uint8)
+                mult = 2.0 * ls_f + 1.0
+                dl = (d.unsqueeze(-1) * mult).contiguous()
 
         if return_stats:
             row_err = (W_c.pow(2) * H_c.unsqueeze(0)).sum(dim=-1) + (den16 * dl * dl - 2.0 * num16 * dl).sum(dim=(-1, -2))
@@ -1399,6 +1417,58 @@ class SM120V5TenFormatEngine(f3.SM120FastEightFormatEngine):
             raw = pack_iq1_m(qidx, ls16, neg32, d)
             return raw, self.unpack("IQ1_M", raw)
         return super().quantize_imatrix_fast(fmt, W_fp32, H_diag, iters=iters)
+
+    @torch.no_grad()
+    def quantize_cd_vp_single_sb(
+        self, fmt: str, W_fp32: torch.Tensor, H_sb: torch.Tensor, H_diag: torch.Tensor,
+        sweeps: int = 4, HW_target: torch.Tensor = None, active_rows: torch.Tensor = None,
+    ):
+        if fmt != "IQ1_M":
+            return super().quantize_cd_vp_single_sb(
+                fmt, W_fp32, H_sb, H_diag, sweeps=sweeps, HW_target=HW_target, active_rows=active_rows,
+            )
+        d_out, d_in = W_fp32.shape
+        if d_in != QK_K:
+            raise ValueError(f"Expected single-superblock d_in=={QK_K}, got {d_in}")
+        dev = W_fp32.device
+        qidx, ls16, neg32, d = self._imatrix_iq1m_v5(W_fp32, H_diag, iters=4)
+        d = d.to(torch.float16).float().contiguous()
+        with f3._ieee_fp32_matmul(dev):
+            H_p = H_sb.contiguous()
+            HW_p = HW_target.contiguous() if HW_target is not None else torch.mm(W_fp32.contiguous(), H_p)
+            W_q0 = self.unpack("IQ1_M", pack_iq1_m(qidx, ls16, neg32, d))
+            G_all = torch.mm(W_q0, H_p).sub_(HW_p)
+            del W_q0
+            D_buf = torch.empty((d_out, QK_K), device=dev, dtype=torch.float32)
+            grid_blocks = (d_out + 7) // 8
+            for sw in range(sweeps):
+                prev_state = (qidx.clone(), ls16.clone(), neg32.clone(), d.clone()) if sw < sweeps - 1 else None
+                self._launch_v5(
+                    "iq1m_superblock_cd_v5",
+                    (grid_blocks, 1, 1), (256, 1, 1),
+                    [
+                        ctypes.c_void_p(H_p.data_ptr()),
+                        ctypes.c_void_p(G_all.data_ptr()),
+                        ctypes.c_void_p(qidx.data_ptr()),
+                        ctypes.c_void_p(ls16.data_ptr()),
+                        ctypes.c_void_p(neg32.data_ptr()),
+                        ctypes.c_void_p(d.data_ptr()),
+                        ctypes.c_void_p(D_buf.data_ptr()),
+                        ctypes.c_void_p(self.d_grid1s_u64.data_ptr()),
+                        ctypes.c_int(d_out),
+                        ctypes.c_int(QK_K),
+                        ctypes.c_int(0),
+                        ctypes.c_int(1),
+                    ],
+                )
+                if prev_state is not None:
+                    ch_u8 = self._row_changed_u8((qidx, ls16, neg32, d), prev_state, d_out)
+                    if not bool(ch_u8.any().item()):
+                        break
+                    G_all.addmm_(D_buf, H_p)
+            del G_all, D_buf, HW_p
+        raw = pack_iq1_m(qidx, ls16, neg32, d)
+        return raw, self.unpack("IQ1_M", raw)
 
     @torch.no_grad()
     def quantize_cd_vp(self, fmt: str, W_fp32: torch.Tensor, H_reg: torch.Tensor, H_diag: torch.Tensor,

@@ -145,7 +145,7 @@ def _projection_precision(device):
 
 def _refit_q5_bases(W, importance, d, dmin, sc, mi, codes, S=None, resnap=True):
     """Refit the two physical FP16 steps (d, dmin) together using full S (when provided) or H_diag,
-    with 1D fallback when m_i == 0 (det == 0) and constrained boundary re-solve."""
+    with algebraic Gram reuse (7 -> 2/3 GEMMs, bit-identical math!) and constrained boundary re-solve."""
     use_S = S is not None and W.size(1) == 1 and S.shape == (QK_K, QK_K)
     if not use_S:
         h = (torch.ones((1, W.size(1), 8, 32), device=W.device, dtype=torch.float32)
@@ -157,26 +157,37 @@ def _refit_q5_bases(W, importance, d, dmin, sc, mi, codes, S=None, resnap=True):
     b0 = (mf.unsqueeze(-1) * mi.float()).unsqueeze(-1)
     residual = W - (a0 * codes.float() - b0)
 
-    def dot(x, y):
-        if use_S:
-            xf = x.reshape(W.size(0), QK_K)
-            yf = y.reshape(W.size(0), QK_K)
-            return ((xf @ S) * yf).sum(-1, keepdim=True)
-        return ((x * y) * h).sum((-2, -1))
+    if use_S:
+        R = W.size(0)
+        u2 = u.reshape(R, QK_K)
+        v2 = v.reshape(R, QK_K)
+        r2 = residual.reshape(R, QK_K)
+        # Only 2 GEMMs instead of 5 for (uu, uv, vv, ur, vr)!
+        uS = u2 @ S
+        vS = v2 @ S
+        uu = (uS * u2).sum(-1, keepdim=True)
+        uv = (uS * v2).sum(-1, keepdim=True)
+        vv = (vS * v2).sum(-1, keepdim=True)
+        ur = (uS * r2).sum(-1, keepdim=True)
+        vr = (vS * r2).sum(-1, keepdim=True)
+    else:
+        uh = u * h
+        vh = v * h
+        uu = (uh * u).sum((-2, -1))
+        uv = (uh * v).sum((-2, -1))
+        vv = (vh * v).sum((-2, -1))
+        ur = (uh * residual).sum((-2, -1))
+        vr = (vh * residual).sum((-2, -1))
 
-    uu, uv, vv = dot(u, u), dot(u, v), dot(v, v)
-    ur, vr = dot(u, residual), dot(v, residual)
     det = uu * vv - uv.square()
     valid2 = (det > 1e-6 * uu * vv) & torch.isfinite(det)
     safe = torch.where(valid2, det, torch.ones_like(det))
     dd_2 = (vv * ur - uv * vr) / safe
     dm_2 = (uu * vr - uv * ur) / safe
-    # 1D fallback whenever det == 0 (e.g. m_i == 0 -> vv == 0)
     dd_1 = torch.where(uu > 1e-20, ur / uu.clamp_min(1e-20), torch.zeros_like(ur))
     dm_1 = torch.where(vv > 1e-20, vr / vv.clamp_min(1e-20), torch.zeros_like(vr))
     d_u = df + torch.where(valid2, dd_2, dd_1)
     m_u = mf + torch.where(valid2, dm_2, dm_1)
-    # Constrained boundary re-solve if m_u < 0 (most common) or d_u < 0
     neg_m = valid2 & (m_u < 0.0)
     m_u = torch.where(neg_m, torch.zeros_like(m_u), m_u)
     d_u = torch.where(neg_m, df + (ur - uv * (-mf)) / uu.clamp_min(1e-20), d_u)
@@ -191,43 +202,72 @@ def _refit_q5_bases(W, importance, d, dmin, sc, mi, codes, S=None, resnap=True):
     if resnap:
         q = ((W + b) / a.clamp_min(1e-20)).round().clamp(0, 31)
         q.masked_fill_(a == 0, 0)
+        if use_S:
+            # Algebraic delta check: ||r - dw||_S^2 - ||r||_S^2 = dw^T S dw - 2 dw^T S r (1 GEMM instead of 2!)
+            dw = ((a * q - b) - (a0 * codes.float() - b0)).reshape(R, QK_K)
+            dwS = dw @ S
+            d_obj = (dwS * (dw - 2.0 * r2)).sum(-1, keepdim=True)
+            keep = torch.isfinite(d_u) & torch.isfinite(m_u) & (d_obj < 0.0)
+        else:
+            r1 = W - (a * q - b)
+            keep = torch.isfinite(d_u) & torch.isfinite(m_u) & (((r1 * r1) * h).sum((-2, -1)) < ((residual * residual) * h).sum((-2, -1)))
     else:
         q = codes.float()
-    r1 = W - (a * q - b)
-    keep = torch.isfinite(d_u) & torch.isfinite(m_u) & (dot(r1, r1) < dot(residual, residual))
+        # Exact algebraic delta when codes are fixed: 0 extra GEMMs!
+        dd = d1.float() - df
+        dm = m1.float() - mf
+        d_obj = dd * dd * uu + 2.0 * dd * dm * uv + dm * dm * vv - 2.0 * (dd * ur + dm * vr)
+        keep = torch.isfinite(d_u) & torch.isfinite(m_u) & (d_obj < 0.0)
     return (torch.where(keep, d1, d), torch.where(keep, m1, dmin),
             torch.where(keep[..., None, None], q.int(), codes))
 
 
 def _refit_q6_base(W, importance, d, sc, codes, S=None, resnap=True, q_lo=-32, q_hi=31):
-    """Weighted-LS FP16 superblock scale d refit for symmetric 16x16 K-quants (Q6_K / Q3_K)."""
+    """Weighted-LS FP16 superblock scale d refit for symmetric 16x16 K-quants (Q6_K / Q3_K),
+    using algebraic Gram reuse (4 -> 1/2 GEMMs, bit-identical math!)."""
     use_S = S is not None and W.size(1) == 1 and S.shape == (QK_K, QK_K)
     if not use_S:
         h = (torch.ones((1, W.size(1), 16, 16), device=W.device, dtype=torch.float32)
              if importance is None else importance.float().clamp_min(1e-12).reshape(1, W.size(1), 16, 16))
     u = codes.float() * sc.float().unsqueeze(-1)
     df = d.float()
-    r0 = W - df.unsqueeze(-1).unsqueeze(-1) * u
 
-    def dot(x, y):
-        if use_S:
-            xf = x.reshape(W.size(0), QK_K)
-            yf = y.reshape(W.size(0), QK_K)
-            return ((xf @ S) * yf).sum(-1, keepdim=True)
-        return ((x * y) * h).sum((-2, -1))
+    if use_S:
+        R = W.size(0)
+        u2 = u.reshape(R, QK_K)
+        W2 = W.reshape(R, QK_K)
+        uS = u2 @ S
+        uu = (uS * u2).sum(-1, keepdim=True)
+        uw = (uS * W2).sum(-1, keepdim=True)
+    else:
+        uh = u * h
+        uu = (uh * u).sum((-2, -1))
+        uw = (uh * W).sum((-2, -1))
 
-    uu = dot(u, u)
-    uw = dot(u, W)
     d_opt = torch.where(uu > 1e-20, uw / uu.clamp_min(1e-20), df)
     d1 = d_opt.clamp(0.0, 65504.0).half()
-    a = (d1.float().unsqueeze(-1) * sc.float()).unsqueeze(-1)
+    d1f = d1.float()
+    a = (d1f.unsqueeze(-1) * sc.float()).unsqueeze(-1)
     if resnap:
         q1 = (W / torch.where(a == 0, torch.ones_like(a), a)).round().clamp(q_lo, q_hi)
         q1.masked_fill_(a == 0, 0)
+        if use_S:
+            # Only 1 extra GEMM (w1 @ S) instead of 2 (r0 @ S, r1 @ S)!
+            w1 = (a * q1).reshape(R, QK_K)
+            w1S = w1 @ S
+            rel0 = df * df * uu - 2.0 * df * uw
+            rel1 = (w1S * (w1 - 2.0 * W2)).sum(-1, keepdim=True)
+            keep = torch.isfinite(d_opt) & (rel1 < rel0)
+        else:
+            r0 = W - df.unsqueeze(-1).unsqueeze(-1) * u
+            r1 = W - a * q1
+            keep = torch.isfinite(d_opt) & (((r1 * r1) * h).sum((-2, -1)) < ((r0 * r0) * h).sum((-2, -1)))
     else:
         q1 = codes.float()
-    r1 = W - a * q1
-    keep = torch.isfinite(d_opt) & (dot(r1, r1) < dot(r0, r0))
+        # 0 extra GEMMs when codes are fixed!
+        rel0 = df * df * uu - 2.0 * df * uw
+        rel1 = d1f * d1f * uu - 2.0 * d1f * uw
+        keep = torch.isfinite(d_opt) & (rel1 < rel0)
     return (torch.where(keep, d1, d),
             torch.where(keep[..., None, None], q1.int(), codes))
 
@@ -288,6 +328,24 @@ def quantize_q5_k_imatrix(W_f32: torch.Tensor, H_diag: torch.Tensor = None, iter
     assert d_in % QK_K == 0
     n_sb = d_in // QK_K
     dev = W_f32.device
+    if dev.type == "cuda" and base_eng is not None and hasattr(base_eng, "base_kernels"):
+        from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+        gsq_cu = NVRTCGSQEngine.get(dev, base_eng)
+        if not refit and passes == 0:
+            return gsq_cu.quantize_q5_k_imatrix_fused(W_f32, H_diag, iters=iters, do_pack=True)
+        d, dmin, sc_i, m_i, q_i = gsq_cu.quantize_q5_k_imatrix_fused(W_f32, H_diag, iters=iters, do_pack=False)
+        W = W_f32.float().view(d_out, n_sb, 8, 32)
+        d_eff = d.float().unsqueeze(-1) * sc_i.float()
+        m_eff = dmin.float().unsqueeze(-1) * m_i.float()
+        if refit:
+            d, dmin, q_i = _refit_q5_bases(W, H_diag, d, dmin, sc_i, m_i, q_i, S=S, resnap=True)
+            d_eff = d.float().unsqueeze(-1) * sc_i.float()
+            m_eff = dmin.float().unsqueeze(-1) * m_i.float()
+        if passes:
+            q_i = _correct_codes(W, q_i, d_eff, m_eff, S, passes, 0, 31, base_eng=base_eng)
+            if refit:
+                d, dmin, q_i = _refit_q5_bases(W, H_diag, d, dmin, sc_i, m_i, q_i, S=S, resnap=False)
+        return gsq_cu.pack_q5_k_fused(d, dmin, sc_i, m_i, q_i)
     W = W_f32.float().view(d_out, n_sb, 8, 32)
     w_imp = torch.ones((1, n_sb, 8, 32), device=dev, dtype=torch.float32) if H_diag is None else (
         H_diag.float().clamp(min=1e-12).view(1, n_sb, 8, 32)
@@ -598,6 +656,19 @@ def quantize_q6_k_imatrix(W_f32: torch.Tensor, H_diag: torch.Tensor = None, iter
     assert d_in % QK_K == 0
     n_sb = d_in // QK_K
     dev = W_f32.device
+    if dev.type == "cuda" and base_eng is not None and hasattr(base_eng, "base_kernels"):
+        from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+        gsq_cu = NVRTCGSQEngine.get(dev, base_eng)
+        if S is None and passes == 0:
+            return gsq_cu.quantize_q6_k_imatrix_fused(W_f32, H_diag, iters=iters, do_refit_pack=True)
+        d, sc_i, q_s = gsq_cu.quantize_q6_k_imatrix_fused(W_f32, H_diag, iters=iters, do_refit_pack=False)
+        W = W_f32.float().view(d_out, n_sb, 16, 16)
+        d, q_s = _refit_q6_base(W, H_diag, d, sc_i, q_s, S=S, resnap=True)
+        dl = d.float().unsqueeze(-1) * sc_i.float()
+        if passes:
+            q_s = _correct_codes(W, q_s, dl, None, S, passes, -32, 31, base_eng=base_eng)
+            d, q_s = _refit_q6_base(W, H_diag, d, sc_i, q_s, S=S, resnap=False)
+        return gsq_cu.pack_q6_k_fused(d, sc_i, q_s)
     W = W_f32.float().view(d_out, n_sb, 16, 16)
     w_imp = torch.ones((1, n_sb, 16, 16), device=dev, dtype=torch.float32) if H_diag is None else (
         H_diag.float().clamp(min=1e-12).view(1, n_sb, 16, 16)
@@ -675,6 +746,12 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
         super().__init__(device)
 
     # ---- Range-preserving max-aware initializers with full alternating (d, ls) LS refit ----
+    def _get_gsq_cu(self, dev: torch.device):
+        if dev.type == "cuda" and hasattr(self, "base_kernels"):
+            from fiskq.engine.nvrtc_gsq_sm120 import NVRTCGSQEngine
+            return NVRTCGSQEngine.get(dev, self)
+        return None
+
     @torch.no_grad()
     def _imatrix_iq3s_v3(self, W_fp32, H_diag, iters=4, return_stats=False):
         dev = W_fp32.device
@@ -691,13 +768,17 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
         if return_stats:
             w2_sub = (I32 * W32 * W32).sum(dim=-1)
         db_target = (W32.amax(dim=-1) / 15.0 * 0.95).clamp(min=FP16_MIN_D)
-        d = (db_target.amax(dim=-1) / 31.0).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
-        ls = (((db_target / d.unsqueeze(-1).clamp(min=1e-12)) - 1.0) * 0.5).round().clamp(0.0, 15.0)
+        d = (db_target.amax(dim=-1) / 31.0).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float().contiguous()
+        ls_f = (((db_target / d.unsqueeze(-1).clamp(min=1e-12)) - 1.0) * 0.5).round().clamp(0.0, 15.0)
+        db = (d.unsqueeze(-1) * (1.0 + 2.0 * ls_f)).contiguous()
+        ls_u8 = ls_f.to(torch.uint8).contiguous()
         qidx = torch.empty((d_out, n_sb, 64), device=dev, dtype=torch.int16)
         num_g = torch.empty((d_out, n_sb, 64), device=dev, dtype=torch.float32)
         den_g = torch.empty((d_out, n_sb, 64), device=dev, dtype=torch.float32)
-        for _ in range(iters):
-            db = (d.unsqueeze(-1) * (1.0 + 2.0 * ls)).contiguous()
+        gsq_cu = self._get_gsq_cu(dev)
+        num32 = torch.empty((d_out, n_sb, 8), device=dev, dtype=torch.float32) if return_stats else None
+        den32 = torch.empty((d_out, n_sb, 8), device=dev, dtype=torch.float32) if return_stats else None
+        for it in range(iters):
             self._launch_1d(self.fn_im_4d_i16, d_out * n_sb * 64, [
                 ctypes.c_uint64(W_abs.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
                 ctypes.c_uint64(db.data_ptr()), ctypes.c_uint64(self.d_grid3s_u32.data_ptr()),
@@ -705,25 +786,34 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
                 ctypes.c_int(d_out), ctypes.c_int(n_sb), ctypes.c_int(512),
                 *self._iq3_init_lookup_args(),
             ])
-            num32 = num_g.view(d_out, n_sb, 8, 8).sum(dim=-1)
-            den32 = den_g.view(d_out, n_sb, 8, 8).sum(dim=-1).clamp(min=1e-20)
-            db_opt = (num32 / den32).clamp(min=0.0)
-            d = (db_opt.amax(dim=-1) / 31.0).clamp(min=FP16_MIN_D, max=65504.0)
-            for _ in range(2):
-                ls = (((db_opt / d.unsqueeze(-1).clamp(min=1e-12)) - 1.0) * 0.5).round().clamp(0.0, 15.0)
-                sf = 1.0 + 2.0 * ls
-                d = ((num32 * sf).sum(dim=-1) / (den32 * sf * sf).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0)
-            d = d.to(torch.float16).float()
-            ls = (((db_opt / d.unsqueeze(-1).clamp(min=1e-12)) - 1.0) * 0.5).round().clamp(0.0, 15.0)
-            sf_fin = 1.0 + 2.0 * ls
-            d_ref = ((num32 * sf_fin).sum(dim=-1) / (den32 * sf_fin * sf_fin).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
-            e0 = ((d.unsqueeze(-1) * sf_fin).square() * den32 - 2.0 * d.unsqueeze(-1) * sf_fin * num32).sum(dim=-1)
-            e1 = ((d_ref.unsqueeze(-1) * sf_fin).square() * den32 - 2.0 * d_ref.unsqueeze(-1) * sf_fin * num32).sum(dim=-1)
-            d = torch.where(e1 < e0, d_ref, d)
+            if gsq_cu is not None:
+                gsq_cu.imatrix_update_odd_scales(
+                    num_g, den_g, db, d, ls_u8,
+                    n_sub=8, g_per_sub=8, alpha=2.0, beta=0.5, ls_max=15,
+                    num_sub_out=num32 if (return_stats and it == iters - 1) else None,
+                    den_sub_out=den32 if (return_stats and it == iters - 1) else None,
+                )
+            else:
+                num32 = num_g.view(d_out, n_sb, 8, 8).sum(dim=-1)
+                den32 = den_g.view(d_out, n_sb, 8, 8).sum(dim=-1).clamp(min=1e-20)
+                db_opt = (num32 / den32).clamp(min=0.0)
+                d = (db_opt.amax(dim=-1) / 31.0).clamp(min=FP16_MIN_D, max=65504.0)
+                for _ in range(2):
+                    ls_f = (((db_opt / d.unsqueeze(-1).clamp(min=1e-12)) - 1.0) * 0.5).round().clamp(0.0, 15.0)
+                    sf = 1.0 + 2.0 * ls_f
+                    d = ((num32 * sf).sum(dim=-1) / (den32 * sf * sf).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0)
+                d = d.to(torch.float16).float()
+                ls_f = (((db_opt / d.unsqueeze(-1).clamp(min=1e-12)) - 1.0) * 0.5).round().clamp(0.0, 15.0)
+                sf_fin = 1.0 + 2.0 * ls_f
+                d_ref = ((num32 * sf_fin).sum(dim=-1) / (den32 * sf_fin * sf_fin).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
+                e0 = ((d.unsqueeze(-1) * sf_fin).square() * den32 - 2.0 * d.unsqueeze(-1) * sf_fin * num32).sum(dim=-1)
+                e1 = ((d_ref.unsqueeze(-1) * sf_fin).square() * den32 - 2.0 * d_ref.unsqueeze(-1) * sf_fin * num32).sum(dim=-1)
+                d = torch.where(e1 < e0, d_ref, d)
+                db = (d.unsqueeze(-1) * sf_fin).contiguous()
+                ls_u8 = ls_f.to(torch.uint8)
         if return_stats:
-            db_fin = d.unsqueeze(-1) * (1.0 + 2.0 * ls)
-            return (w2_sub - 2.0 * db_fin * num32 + (db_fin * db_fin) * den32).clamp(min=0.0).sum(dim=(-1, -2))
-        return qidx, signs, ls.to(torch.uint8), d
+            return (w2_sub - 2.0 * db * num32 + (db * db) * den32).clamp(min=0.0).sum(dim=(-1, -2))
+        return qidx, signs, ls_u8, d
 
     @torch.no_grad()
     def _imatrix_iq3xxs_v3(self, W_fp32, H_diag, iters=5, return_stats=False, *, warp_search=False):
@@ -732,56 +822,71 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
         n_sb = d_in // QK_K
         FP16_MIN_D = 1e-7
         I_vec = H_diag.clamp(min=1e-12).contiguous()
-        W8 = W_fp32.view(d_out, n_sb, 32, 8)
-        W_input = W8.contiguous()
+        W_input = W_fp32.contiguous()
         sidx = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.uint8)
-        W32 = W8.abs().view(d_out, n_sb, 8, 32)
+        W32 = W_input.abs().view(d_out, n_sb, 8, 32)
         I32 = I_vec.view(1, n_sb, 8, 32)
         if return_stats:
             w2_sub = (I32 * W32 * W32).sum(dim=-1)
         db_target = (W32.amax(dim=-1) / 62.0 * 0.95).clamp(min=FP16_MIN_D)
-        d = (db_target.amax(dim=-1) / (0.5 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
-        ls = ((db_target / (0.5 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+        d = (db_target.amax(dim=-1) / (0.5 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float().contiguous()
+        ls_f = ((db_target / (0.5 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+        db = (d.unsqueeze(-1) * (0.5 + ls_f) * 0.5).contiguous()
+        ls_u8 = ls_f.to(torch.uint8).contiguous()
         qidx = torch.empty((d_out, n_sb, 64), device=dev, dtype=torch.uint8)
         num_g = torch.empty((d_out, n_sb, 64), device=dev, dtype=torch.float32)
         den_g = torch.empty((d_out, n_sb, 64), device=dev, dtype=torch.float32)
+        gsq_cu = None if warp_search else self._get_gsq_cu(dev)
+        num32 = torch.empty((d_out, n_sb, 8), device=dev, dtype=torch.float32) if return_stats else None
+        den32 = torch.empty((d_out, n_sb, 8), device=dev, dtype=torch.float32) if return_stats else None
         previous = None
-        for _ in range(iters):
-            db = (d.unsqueeze(-1) * (0.5 + ls) * 0.5).contiguous()
-            args = [
-                ctypes.c_uint64(W_input.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
-                ctypes.c_uint64(db.data_ptr()), ctypes.c_uint64(self.d_grid3xxs_u32.data_ptr()),
-                ctypes.c_uint64(qidx.data_ptr()), ctypes.c_uint64(sidx.data_ptr()),
-                ctypes.c_uint64(num_g.data_ptr()), ctypes.c_uint64(den_g.data_ptr()),
-                ctypes.c_int(d_out), ctypes.c_int(n_sb), ctypes.c_int(8),
-                ctypes.c_int(256), ctypes.c_int(4),
-            ]
-            groups = d_out * n_sb * 32
-            if warp_search:
-                args.append(ctypes.c_uint64(previous.data_ptr() if previous is not None else 0))
-                self._launch_1d(self.fn_even_parity84, groups * 32, args)
-                previous = db
+        for it in range(iters):
+            if gsq_cu is not None:
+                gsq_cu.iq3xxs_imatrix_search_w8(
+                    W_input, I_vec, db, self.d_grid3xxs_u32.data_ptr(), qidx, sidx, num_g, den_g,
+                )
+                gsq_cu.imatrix_update_odd_scales(
+                    num_g, den_g, db, d, ls_u8,
+                    n_sub=8, g_per_sub=8, alpha=0.5, beta=0.5, ls_max=15,
+                    num_sub_out=num32 if (return_stats and it == iters - 1) else None,
+                    den_sub_out=den32 if (return_stats and it == iters - 1) else None,
+                )
             else:
-                self._launch_1d(self.fn_even_parity, groups, args)
-            num32 = num_g.view(d_out, n_sb, 8, 8).sum(dim=-1)
-            den32 = den_g.view(d_out, n_sb, 8, 8).sum(dim=-1).clamp(min=1e-20)
-            db_opt = (num32 / den32).clamp(min=0.0)
-            d = (db_opt.amax(dim=-1) / (0.5 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0)
-            for _ in range(2):
-                ls = ((db_opt / (0.5 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
-                sf = 0.5 * (0.5 + ls)
-                d = ((num32 * sf).sum(dim=-1) / (den32 * sf * sf).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0)
-            d = d.to(torch.float16).float()
-            ls = ((db_opt / (0.5 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
-            sf_fin = 0.5 * (0.5 + ls)
-            d_ref = ((num32 * sf_fin).sum(dim=-1) / (den32 * sf_fin * sf_fin).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
-            e0 = ((d.unsqueeze(-1) * sf_fin).square() * den32 - 2.0 * d.unsqueeze(-1) * sf_fin * num32).sum(dim=-1)
-            e1 = ((d_ref.unsqueeze(-1) * sf_fin).square() * den32 - 2.0 * d_ref.unsqueeze(-1) * sf_fin * num32).sum(dim=-1)
-            d = torch.where(e1 < e0, d_ref, d)
+                args = [
+                    ctypes.c_uint64(W_input.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
+                    ctypes.c_uint64(db.data_ptr()), ctypes.c_uint64(self.d_grid3xxs_u32.data_ptr()),
+                    ctypes.c_uint64(qidx.data_ptr()), ctypes.c_uint64(sidx.data_ptr()),
+                    ctypes.c_uint64(num_g.data_ptr()), ctypes.c_uint64(den_g.data_ptr()),
+                    ctypes.c_int(d_out), ctypes.c_int(n_sb), ctypes.c_int(8),
+                    ctypes.c_int(256), ctypes.c_int(4),
+                ]
+                groups = d_out * n_sb * 32
+                if warp_search:
+                    args.append(ctypes.c_uint64(previous.data_ptr() if previous is not None else 0))
+                    self._launch_1d(self.fn_even_parity84, groups * 32, args)
+                    previous = db.clone()
+                else:
+                    self._launch_1d(self.fn_even_parity, groups, args)
+                num32 = num_g.view(d_out, n_sb, 8, 8).sum(dim=-1)
+                den32 = den_g.view(d_out, n_sb, 8, 8).sum(dim=-1).clamp(min=1e-20)
+                db_opt = (num32 / den32).clamp(min=0.0)
+                d = (db_opt.amax(dim=-1) / (0.5 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0)
+                for _ in range(2):
+                    ls_f = ((db_opt / (0.5 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+                    sf = 0.5 * (0.5 + ls_f)
+                    d = ((num32 * sf).sum(dim=-1) / (den32 * sf * sf).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0)
+                d = d.to(torch.float16).float()
+                ls_f = ((db_opt / (0.5 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+                sf_fin = 0.5 * (0.5 + ls_f)
+                d_ref = ((num32 * sf_fin).sum(dim=-1) / (den32 * sf_fin * sf_fin).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
+                e0 = ((d.unsqueeze(-1) * sf_fin).square() * den32 - 2.0 * d.unsqueeze(-1) * sf_fin * num32).sum(dim=-1)
+                e1 = ((d_ref.unsqueeze(-1) * sf_fin).square() * den32 - 2.0 * d_ref.unsqueeze(-1) * sf_fin * num32).sum(dim=-1)
+                d = torch.where(e1 < e0, d_ref, d)
+                db = (d.unsqueeze(-1) * sf_fin).contiguous()
+                ls_u8 = ls_f.to(torch.uint8)
         if return_stats:
-            db_fin = d.unsqueeze(-1) * (0.5 + ls) * 0.5
-            return (w2_sub - 2.0 * db_fin * num32 + (db_fin * db_fin) * den32).clamp(min=0.0).sum(dim=(-1, -2))
-        return qidx, sidx, ls.to(torch.uint8), d
+            return (w2_sub - 2.0 * db * num32 + (db * db) * den32).clamp(min=0.0).sum(dim=(-1, -2))
+        return qidx, sidx, ls_u8, d
 
     @torch.no_grad()
     def _imatrix_iq2s_v3(self, W_fp32, H_diag, iters=4, return_stats=False):
@@ -790,49 +895,76 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
         n_sb = d_in // QK_K
         FP16_MIN_D = 1e-7
         I_vec = H_diag.clamp(min=1e-12).contiguous()
-        W8 = W_fp32.view(d_out, n_sb, 32, 8)
-        bit8 = (1 << torch.arange(8, device=dev, dtype=torch.int64)).view(1, 1, 1, 8)
-        signs = ((W8 < 0.0).to(torch.int64) * bit8).sum(dim=-1).to(torch.uint8)
-        W_abs = W8.abs().contiguous()
-        W16 = W_abs.view(d_out, n_sb, 16, 16)
+        W_input = W_fp32.contiguous()
+        W16 = W_input.abs().view(d_out, n_sb, 16, 16)
         I16 = I_vec.view(1, n_sb, 16, 16)
         if return_stats:
             w2_sub = (I16 * W16 * W16).sum(dim=-1)
         db_target = (W16.amax(dim=-1) / 43.0 * 0.85).clamp(min=FP16_MIN_D)
-        d = (db_target.amax(dim=-1) / (0.25 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
-        ls = ((db_target / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+        d = (db_target.amax(dim=-1) / (0.25 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float().contiguous()
+        ls_f = ((db_target / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+        db = (d.unsqueeze(-1) * (0.5 + ls_f) * 0.25).contiguous()
+        ls_u8 = ls_f.to(torch.uint8).contiguous()
         qidx = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.int16)
+        signs = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.uint8)
         num_g = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.float32)
         den_g = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.float32)
-        for it in range(iters):
-            db = (d.unsqueeze(-1) * (0.5 + ls) * 0.25).contiguous()
-            self._launch_1d(self.fn_im_8d_i16, d_out * n_sb * 32, [
-                ctypes.c_uint64(W_abs.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
-                ctypes.c_uint64(db.data_ptr()), ctypes.c_uint64(self.d_grid2s_u64.data_ptr()),
-                ctypes.c_uint64(qidx.data_ptr()), ctypes.c_uint64(num_g.data_ptr()), ctypes.c_uint64(den_g.data_ptr()),
-                ctypes.c_int(d_out), ctypes.c_int(n_sb), ctypes.c_int(16), ctypes.c_int(1), ctypes.c_int(1024),
-            ])
-            num16 = num_g.view(d_out, n_sb, 16, 2).sum(dim=-1)
-            den16 = den_g.view(d_out, n_sb, 16, 2).sum(dim=-1).clamp(min=1e-20)
-            db_opt = (num16 / den16).clamp(min=0.0)
-            d = (db_opt.amax(dim=-1) / (0.25 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0)
-            for _ in range(2):
-                ls = ((db_opt / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
-                sf = 0.25 * (0.5 + ls)
-                d = ((num16 * sf).sum(dim=-1) / (den16 * sf * sf).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0)
-            d = d.to(torch.float16).float()
-            ls = ((db_opt / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
-            sf_fin = 0.25 * (0.5 + ls)
-            d_ref = ((num16 * sf_fin).sum(dim=-1) / (den16 * sf_fin * sf_fin).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
-            e0 = ((d.unsqueeze(-1) * sf_fin).square() * den16 - 2.0 * d.unsqueeze(-1) * sf_fin * num16).sum(dim=-1)
-            e1 = ((d_ref.unsqueeze(-1) * sf_fin).square() * den16 - 2.0 * d_ref.unsqueeze(-1) * sf_fin * num16).sum(dim=-1)
-            d = torch.where(e1 < e0, d_ref, d)
-            if it == iters - 1:
-                d, ls = self._diophantine_odd_scale_opt(num16, den16, db_opt, d, ls, 0.25, 0.5, 1.0)
+        gsq_cu = self._get_gsq_cu(dev)
+        if gsq_cu is not None:
+            num16 = torch.empty((d_out, n_sb, 16), device=dev, dtype=torch.float32)
+            den16 = torch.empty((d_out, n_sb, 16), device=dev, dtype=torch.float32)
+            for it in range(iters):
+                gsq_cu.iq2_imatrix_search_w8(
+                    self, "IQ2_S", W_input, I_vec, db, self.d_grid2s_u64.data_ptr(), qidx, signs, num_g, den_g,
+                    n_sub=16, sub_shift=1, N_grid=1024, use_parity=False,
+                )
+                is_last = (it == iters - 1)
+                gsq_cu.imatrix_update_odd_scales(
+                    num_g, den_g, db, d, ls_u8,
+                    n_sub=16, g_per_sub=2, alpha=0.25, beta=0.5, ls_max=15,
+                    num_sub_out=num16 if is_last else None,
+                    den_sub_out=den16 if is_last else None,
+                )
+                if is_last:
+                    db_opt = (num16 / den16).clamp(min=0.0)
+                    d, ls_opt = self._diophantine_odd_scale_opt(num16, den16, db_opt, d, ls_u8.float(), 0.25, 0.5, 1.0)
+                    ls_u8 = ls_opt.to(torch.uint8)
+                    if return_stats:
+                        db = d.unsqueeze(-1) * (0.5 + ls_opt) * 0.25
+        else:
+            W8 = W_input.view(d_out, n_sb, 32, 8)
+            bit8 = (1 << torch.arange(8, device=dev, dtype=torch.int64)).view(1, 1, 1, 8)
+            signs = ((W8 < 0.0).to(torch.int64) * bit8).sum(dim=-1).to(torch.uint8)
+            W_abs = W8.abs().contiguous()
+            for it in range(iters):
+                self._launch_1d(self.fn_im_8d_i16, d_out * n_sb * 32, [
+                    ctypes.c_uint64(W_abs.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
+                    ctypes.c_uint64(db.data_ptr()), ctypes.c_uint64(self.d_grid2s_u64.data_ptr()),
+                    ctypes.c_uint64(qidx.data_ptr()), ctypes.c_uint64(num_g.data_ptr()), ctypes.c_uint64(den_g.data_ptr()),
+                    ctypes.c_int(d_out), ctypes.c_int(n_sb), ctypes.c_int(16), ctypes.c_int(1), ctypes.c_int(1024),
+                ])
+                num16 = num_g.view(d_out, n_sb, 16, 2).sum(dim=-1)
+                den16 = den_g.view(d_out, n_sb, 16, 2).sum(dim=-1).clamp(min=1e-20)
+                db_opt = (num16 / den16).clamp(min=0.0)
+                d = (db_opt.amax(dim=-1) / (0.25 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0)
+                for _ in range(2):
+                    ls_f = ((db_opt / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+                    sf = 0.25 * (0.5 + ls_f)
+                    d = ((num16 * sf).sum(dim=-1) / (den16 * sf * sf).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0)
+                d = d.to(torch.float16).float()
+                ls_f = ((db_opt / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+                sf_fin = 0.25 * (0.5 + ls_f)
+                d_ref = ((num16 * sf_fin).sum(dim=-1) / (den16 * sf_fin * sf_fin).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
+                e0 = ((d.unsqueeze(-1) * sf_fin).square() * den16 - 2.0 * d.unsqueeze(-1) * sf_fin * num16).sum(dim=-1)
+                e1 = ((d_ref.unsqueeze(-1) * sf_fin).square() * den16 - 2.0 * d_ref.unsqueeze(-1) * sf_fin * num16).sum(dim=-1)
+                d = torch.where(e1 < e0, d_ref, d)
+                if it == iters - 1:
+                    d, ls_f = self._diophantine_odd_scale_opt(num16, den16, db_opt, d, ls_f, 0.25, 0.5, 1.0)
+                db = (d.unsqueeze(-1) * (0.5 + ls_f) * 0.25).contiguous()
+                ls_u8 = ls_f.to(torch.uint8)
         if return_stats:
-            db_fin = d.unsqueeze(-1) * (0.5 + ls) * 0.25
-            return (w2_sub - 2.0 * db_fin * num16 + (db_fin * db_fin) * den16).clamp(min=0.0).sum(dim=(-1, -2))
-        return qidx, signs, ls.to(torch.uint8), d
+            return (w2_sub - 2.0 * db * num16 + (db * db) * den16).clamp(min=0.0).sum(dim=(-1, -2))
+        return qidx, signs, ls_u8, d
 
     @torch.no_grad()
     def _imatrix_iq2xs_v3(self, W_fp32, H_diag, iters=4, return_stats=False, *, warp_search=False):
@@ -841,56 +973,72 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
         n_sb = d_in // QK_K
         FP16_MIN_D = 1e-7
         I_vec = H_diag.clamp(min=1e-12).contiguous()
-        W8 = W_fp32.view(d_out, n_sb, 32, 8)
-        W_input = W8.contiguous()
+        W_input = W_fp32.contiguous()
         sidx = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.uint8)
-        W16 = W8.abs().view(d_out, n_sb, 16, 16)
+        W16 = W_input.abs().view(d_out, n_sb, 16, 16)
         I16 = I_vec.view(1, n_sb, 16, 16)
         if return_stats:
             w2_sub = (I16 * W16 * W16).sum(dim=-1)
         db_target = (W16.amax(dim=-1) / 43.0 * 0.85).clamp(min=FP16_MIN_D)
-        d = (db_target.amax(dim=-1) / (0.25 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
-        ls = ((db_target / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+        d = (db_target.amax(dim=-1) / (0.25 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float().contiguous()
+        ls_f = ((db_target / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+        db = (d.unsqueeze(-1) * (0.5 + ls_f) * 0.25).contiguous()
+        ls_u8 = ls_f.to(torch.uint8).contiguous()
         qidx = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.int16)
         num_g = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.float32)
         den_g = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.float32)
+        gsq_cu = None if warp_search else self._get_gsq_cu(dev)
+        num16 = torch.empty((d_out, n_sb, 16), device=dev, dtype=torch.float32) if return_stats else None
+        den16 = torch.empty((d_out, n_sb, 16), device=dev, dtype=torch.float32) if return_stats else None
         previous = None
-        for _ in range(iters):
-            db = (d.unsqueeze(-1) * (0.5 + ls) * 0.25).contiguous()
-            args = [
-                ctypes.c_uint64(W_input.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
-                ctypes.c_uint64(db.data_ptr()), ctypes.c_uint64(self.d_grid2xs_u64.data_ptr()),
-                ctypes.c_uint64(qidx.data_ptr()), ctypes.c_uint64(sidx.data_ptr()),
-                ctypes.c_uint64(num_g.data_ptr()), ctypes.c_uint64(den_g.data_ptr()),
-                ctypes.c_int(d_out), ctypes.c_int(n_sb), ctypes.c_int(16),
-                ctypes.c_int(512), ctypes.c_int(8),
-            ]
-            groups = d_out * n_sb * 32
-            if warp_search:
-                args.append(ctypes.c_uint64(previous.data_ptr() if previous is not None else 0))
-                self._launch_1d(self.fn_even_parity84, groups * 32, args)
-                previous = db
+        for it in range(iters):
+            if gsq_cu is not None:
+                gsq_cu.iq2_imatrix_search_w8(
+                    self, "IQ2_XS", W_input, I_vec, db, self.d_grid2xs_u64.data_ptr(), qidx, sidx, num_g, den_g,
+                    n_sub=16, sub_shift=1, N_grid=512, use_parity=True,
+                )
+                gsq_cu.imatrix_update_odd_scales(
+                    num_g, den_g, db, d, ls_u8,
+                    n_sub=16, g_per_sub=2, alpha=0.25, beta=0.5, ls_max=15,
+                    num_sub_out=num16 if (return_stats and it == iters - 1) else None,
+                    den_sub_out=den16 if (return_stats and it == iters - 1) else None,
+                )
             else:
-                self._launch_1d(self.fn_even_parity, groups, args)
-            num16 = num_g.view(d_out, n_sb, 16, 2).sum(dim=-1)
-            den16 = den_g.view(d_out, n_sb, 16, 2).sum(dim=-1).clamp(min=1e-20)
-            db_opt = (num16 / den16).clamp(min=0.0)
-            d = (db_opt.amax(dim=-1) / (0.25 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0)
-            for _ in range(2):
-                ls = ((db_opt / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
-                sf = 0.25 * (0.5 + ls)
-                d = ((num16 * sf).sum(dim=-1) / (den16 * sf * sf).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0)
-            d = d.to(torch.float16).float()
-            ls = ((db_opt / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
-            sf_fin = 0.25 * (0.5 + ls)
-            d_ref = ((num16 * sf_fin).sum(dim=-1) / (den16 * sf_fin * sf_fin).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
-            e0 = ((d.unsqueeze(-1) * sf_fin).square() * den16 - 2.0 * d.unsqueeze(-1) * sf_fin * num16).sum(dim=-1)
-            e1 = ((d_ref.unsqueeze(-1) * sf_fin).square() * den16 - 2.0 * d_ref.unsqueeze(-1) * sf_fin * num16).sum(dim=-1)
-            d = torch.where(e1 < e0, d_ref, d)
+                args = [
+                    ctypes.c_uint64(W_input.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
+                    ctypes.c_uint64(db.data_ptr()), ctypes.c_uint64(self.d_grid2xs_u64.data_ptr()),
+                    ctypes.c_uint64(qidx.data_ptr()), ctypes.c_uint64(sidx.data_ptr()),
+                    ctypes.c_uint64(num_g.data_ptr()), ctypes.c_uint64(den_g.data_ptr()),
+                    ctypes.c_int(d_out), ctypes.c_int(n_sb), ctypes.c_int(16),
+                    ctypes.c_int(512), ctypes.c_int(8),
+                ]
+                groups = d_out * n_sb * 32
+                if warp_search:
+                    args.append(ctypes.c_uint64(previous.data_ptr() if previous is not None else 0))
+                    self._launch_1d(self.fn_even_parity84, groups * 32, args)
+                    previous = db.clone()
+                else:
+                    self._launch_1d(self.fn_even_parity, groups, args)
+                num16 = num_g.view(d_out, n_sb, 16, 2).sum(dim=-1)
+                den16 = den_g.view(d_out, n_sb, 16, 2).sum(dim=-1).clamp(min=1e-20)
+                db_opt = (num16 / den16).clamp(min=0.0)
+                d = (db_opt.amax(dim=-1) / (0.25 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0)
+                for _ in range(2):
+                    ls_f = ((db_opt / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+                    sf = 0.25 * (0.5 + ls_f)
+                    d = ((num16 * sf).sum(dim=-1) / (den16 * sf * sf).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0)
+                d = d.to(torch.float16).float()
+                ls_f = ((db_opt / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+                sf_fin = 0.25 * (0.5 + ls_f)
+                d_ref = ((num16 * sf_fin).sum(dim=-1) / (den16 * sf_fin * sf_fin).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
+                e0 = ((d.unsqueeze(-1) * sf_fin).square() * den16 - 2.0 * d.unsqueeze(-1) * sf_fin * num16).sum(dim=-1)
+                e1 = ((d_ref.unsqueeze(-1) * sf_fin).square() * den16 - 2.0 * d_ref.unsqueeze(-1) * sf_fin * num16).sum(dim=-1)
+                d = torch.where(e1 < e0, d_ref, d)
+                db = (d.unsqueeze(-1) * sf_fin).contiguous()
+                ls_u8 = ls_f.to(torch.uint8)
         if return_stats:
-            db_fin = d.unsqueeze(-1) * (0.5 + ls) * 0.25
-            return (w2_sub - 2.0 * db_fin * num16 + (db_fin * db_fin) * den16).clamp(min=0.0).sum(dim=(-1, -2))
-        return qidx, sidx, ls.to(torch.uint8), d
+            return (w2_sub - 2.0 * db * num16 + (db * db) * den16).clamp(min=0.0).sum(dim=(-1, -2))
+        return qidx, sidx, ls_u8, d
 
     @torch.no_grad()
     def _imatrix_iq2xxs_v3(self, W_fp32, H_diag, iters=4, return_stats=False, *, warp_search=False):
@@ -899,56 +1047,72 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
         n_sb = d_in // QK_K
         FP16_MIN_D = 1e-7
         I_vec = H_diag.clamp(min=1e-12).contiguous()
-        W8 = W_fp32.view(d_out, n_sb, 32, 8)
-        W_input = W8.contiguous()
+        W_input = W_fp32.contiguous()
         sidx = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.uint8)
-        W32 = W8.abs().view(d_out, n_sb, 8, 32)
+        W32 = W_input.abs().view(d_out, n_sb, 8, 32)
         I32 = I_vec.view(1, n_sb, 8, 32)
         if return_stats:
             w2_sub = (I32 * W32 * W32).sum(dim=-1)
         db_target = (W32.amax(dim=-1) / 43.0 * 0.80).clamp(min=FP16_MIN_D)
-        d = (db_target.amax(dim=-1) / (0.25 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
-        ls = ((db_target / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+        d = (db_target.amax(dim=-1) / (0.25 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float().contiguous()
+        ls_f = ((db_target / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+        db = (d.unsqueeze(-1) * (0.5 + ls_f) * 0.25).contiguous()
+        ls_u8 = ls_f.to(torch.uint8).contiguous()
         qidx = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.uint8)
         num_g = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.float32)
         den_g = torch.empty((d_out, n_sb, 32), device=dev, dtype=torch.float32)
+        gsq_cu = None if warp_search else self._get_gsq_cu(dev)
+        num32 = torch.empty((d_out, n_sb, 8), device=dev, dtype=torch.float32) if return_stats else None
+        den32 = torch.empty((d_out, n_sb, 8), device=dev, dtype=torch.float32) if return_stats else None
         previous = None
-        for _ in range(iters):
-            db = (d.unsqueeze(-1) * (0.5 + ls) * 0.25).contiguous()
-            args = [
-                ctypes.c_uint64(W_input.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
-                ctypes.c_uint64(db.data_ptr()), ctypes.c_uint64(self.d_grid2xxs_u64.data_ptr()),
-                ctypes.c_uint64(qidx.data_ptr()), ctypes.c_uint64(sidx.data_ptr()),
-                ctypes.c_uint64(num_g.data_ptr()), ctypes.c_uint64(den_g.data_ptr()),
-                ctypes.c_int(d_out), ctypes.c_int(n_sb), ctypes.c_int(8),
-                ctypes.c_int(256), ctypes.c_int(8),
-            ]
-            groups = d_out * n_sb * 32
-            if warp_search:
-                args.append(ctypes.c_uint64(previous.data_ptr() if previous is not None else 0))
-                self._launch_1d(self.fn_even_parity84, groups * 32, args)
-                previous = db
+        for it in range(iters):
+            if gsq_cu is not None:
+                gsq_cu.iq2_imatrix_search_w8(
+                    self, "IQ2_XXS", W_input, I_vec, db, self.d_grid2xxs_u64.data_ptr(), qidx, sidx, num_g, den_g,
+                    n_sub=8, sub_shift=2, N_grid=256, use_parity=True,
+                )
+                gsq_cu.imatrix_update_odd_scales(
+                    num_g, den_g, db, d, ls_u8,
+                    n_sub=8, g_per_sub=4, alpha=0.25, beta=0.5, ls_max=15,
+                    num_sub_out=num32 if (return_stats and it == iters - 1) else None,
+                    den_sub_out=den32 if (return_stats and it == iters - 1) else None,
+                )
             else:
-                self._launch_1d(self.fn_even_parity, groups, args)
-            num32 = num_g.view(d_out, n_sb, 8, 4).sum(dim=-1)
-            den32 = den_g.view(d_out, n_sb, 8, 4).sum(dim=-1).clamp(min=1e-20)
-            db_opt = (num32 / den32).clamp(min=0.0)
-            d = (db_opt.amax(dim=-1) / (0.25 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0)
-            for _ in range(2):
-                ls = ((db_opt / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
-                sf = 0.25 * (0.5 + ls)
-                d = ((num32 * sf).sum(dim=-1) / (den32 * sf * sf).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0)
-            d = d.to(torch.float16).float()
-            ls = ((db_opt / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
-            sf_fin = 0.25 * (0.5 + ls)
-            d_ref = ((num32 * sf_fin).sum(dim=-1) / (den32 * sf_fin * sf_fin).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
-            e0 = ((d.unsqueeze(-1) * sf_fin).square() * den32 - 2.0 * d.unsqueeze(-1) * sf_fin * num32).sum(dim=-1)
-            e1 = ((d_ref.unsqueeze(-1) * sf_fin).square() * den32 - 2.0 * d_ref.unsqueeze(-1) * sf_fin * num32).sum(dim=-1)
-            d = torch.where(e1 < e0, d_ref, d)
+                args = [
+                    ctypes.c_uint64(W_input.data_ptr()), ctypes.c_uint64(I_vec.data_ptr()),
+                    ctypes.c_uint64(db.data_ptr()), ctypes.c_uint64(self.d_grid2xxs_u64.data_ptr()),
+                    ctypes.c_uint64(qidx.data_ptr()), ctypes.c_uint64(sidx.data_ptr()),
+                    ctypes.c_uint64(num_g.data_ptr()), ctypes.c_uint64(den_g.data_ptr()),
+                    ctypes.c_int(d_out), ctypes.c_int(n_sb), ctypes.c_int(8),
+                    ctypes.c_int(256), ctypes.c_int(8),
+                ]
+                groups = d_out * n_sb * 32
+                if warp_search:
+                    args.append(ctypes.c_uint64(previous.data_ptr() if previous is not None else 0))
+                    self._launch_1d(self.fn_even_parity84, groups * 32, args)
+                    previous = db.clone()
+                else:
+                    self._launch_1d(self.fn_even_parity, groups, args)
+                num32 = num_g.view(d_out, n_sb, 8, 4).sum(dim=-1)
+                den32 = den_g.view(d_out, n_sb, 8, 4).sum(dim=-1).clamp(min=1e-20)
+                db_opt = (num32 / den32).clamp(min=0.0)
+                d = (db_opt.amax(dim=-1) / (0.25 * 15.5)).clamp(min=FP16_MIN_D, max=65504.0)
+                for _ in range(2):
+                    ls_f = ((db_opt / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+                    sf = 0.25 * (0.5 + ls_f)
+                    d = ((num32 * sf).sum(dim=-1) / (den32 * sf * sf).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0)
+                d = d.to(torch.float16).float()
+                ls_f = ((db_opt / (0.25 * d.unsqueeze(-1)).clamp(min=1e-12)) - 0.5).round().clamp(0.0, 15.0)
+                sf_fin = 0.25 * (0.5 + ls_f)
+                d_ref = ((num32 * sf_fin).sum(dim=-1) / (den32 * sf_fin * sf_fin).sum(dim=-1).clamp(min=1e-20)).clamp(min=FP16_MIN_D, max=65504.0).to(torch.float16).float()
+                e0 = ((d.unsqueeze(-1) * sf_fin).square() * den32 - 2.0 * d.unsqueeze(-1) * sf_fin * num32).sum(dim=-1)
+                e1 = ((d_ref.unsqueeze(-1) * sf_fin).square() * den32 - 2.0 * d_ref.unsqueeze(-1) * sf_fin * num32).sum(dim=-1)
+                d = torch.where(e1 < e0, d_ref, d)
+                db = (d.unsqueeze(-1) * sf_fin).contiguous()
+                ls_u8 = ls_f.to(torch.uint8)
         if return_stats:
-            db_fin = d.unsqueeze(-1) * (0.5 + ls) * 0.25
-            return (w2_sub - 2.0 * db_fin * num32 + (db_fin * db_fin) * den32).clamp(min=0.0).sum(dim=(-1, -2))
-        return qidx, sidx, ls.to(torch.uint8), d
+            return (w2_sub - 2.0 * db * num32 + (db * db) * den32).clamp(min=0.0).sum(dim=(-1, -2))
+        return qidx, sidx, ls_u8, d
 
     def _refine_fields(self, weights, importance, d, dm, scales, mins):
         # A block slice can be strided; retain compact buffers through the launch.

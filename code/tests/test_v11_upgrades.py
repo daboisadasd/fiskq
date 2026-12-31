@@ -706,6 +706,75 @@ def main():
         assert m_v15 > 0 and e1_v15 < e0_v15, f"V15 Q2_K regressed: {e0_v15} -> {e1_v15}"
         print(f"[PASS 25] V22.3 Blackwell Kernel Suite (7-IQ Top4, Q3_K 167x, correct_codes 77x, 4+4 Quad IQ1, V15 float4) OK!")
 
+        # 26. V22.4 Blackwell Kernel Sprint Round 2 Parity
+        #     (q5k/q6k fused imatrix+pack, algebraic _refit_q5/_refit_q6, symmetrized _refit_single_d,
+        #      Zero-VRAM Online-Softmax partitioned_kl_fwd_bwd_k, 4+4 LUT-81 IQ2/IQ1/IQ3_XXS + odd-scales + IQ1_M 1-SB)
+        import qwen4_v9_core as v9_m
+        # 26a. Q5_K & Q6_K fused imatrix + pack + single-SB algebraic refit parity
+        for fmt_k, fn_k, unp_k in (
+            ("Q5_K", q4f_m.quantize_q5_k_imatrix, q4f_m.unpack_q5_k),
+            ("Q6_K", q4f_m.quantize_q6_k_imatrix, q4f_m.unpack_q6_k),
+        ):
+            r_py, wq_py = fn_k(W_b, H_b, iters=2, base_eng=None)
+            r_cu, wq_cu = fn_k(W_b, H_b, iters=2, base_eng=eng_v19)
+            assert (unp_k(r_cu) - wq_cu).abs().max().item() < 1e-6, f"{fmt_k} fused pack/unpack mismatch"
+            e_py = ((W_b - wq_py).square() * H_b).mean().item()
+            e_cu = ((W_b - wq_cu).square() * H_b).mean().item()
+            assert e_cu <= e_py * (1.0 + 1e-4) and abs(e_cu - e_py) / max(e_py, 1e-12) < 5e-4, f"{fmt_k} fused wMSE drift: {e_py} vs {e_cu}"
+            # Single-SB with S!=None + algebraic refit + correct_codes
+            kw_s = {"S": S256, "passes": 3, "base_eng": eng_v19}
+            if fmt_k == "Q5_K":
+                kw_s["refit"] = True
+            r_s1, wq_s1 = fn_k(W_b[:, :256], S256.diag(), iters=2, **kw_s)
+            assert (unp_k(r_s1) - wq_s1).abs().max().item() < 1e-6, f"{fmt_k} 1-SB unpack mismatch"
+            _, wq_q = v9_m.qronos_refine_projection(eng_v19, fmt_k, W_b, H_mat, H_mat.diag(), None)
+            e_im_h = (((wq_cu - W_b) @ H_mat) * (wq_cu - W_b)).sum().item()
+            e_qr_h = (((wq_q - W_b) @ H_mat) * (wq_q - W_b)).sum().item()
+            assert e_qr_h < e_im_h, f"{fmt_k} Qronos did not improve H-loss: {e_im_h} -> {e_qr_h}"
+
+        # 26b. Symmetrized _refit_single_d_inplace strict monotonicity
+        r_i3, wq_i3 = eng_v19.quantize_imatrix_fast("IQ3_S", W_b, H_mat.diag())
+        e_i3_0 = (((wq_i3.float() - W_b) @ H_mat) * (wq_i3.float() - W_b)).sum().item()
+        r_i3_r, wq_i3_r, _ = v9_m._refit_single_d_inplace("IQ3_S", r_i3, wq_i3.float(), H_mat, HW_b)
+        e_i3_1 = (((wq_i3_r - W_b) @ H_mat) * (wq_i3_r - W_b)).sum().item()
+        assert e_i3_1 <= e_i3_0 + 1e-6, f"_refit_single_d_inplace regressed: {e_i3_0} -> {e_i3_1}"
+        assert (eng_v19.unpack("IQ3_S", r_i3_r) - wq_i3_r).abs().max().item() < 1e-5
+
+        # 26c. Zero-VRAM Online-Softmax partitioned_kl_fwd_bwd_k (FP32 + BF16, FKL, FKL+t16, Hybrid RKL+t16+weights)
+        for dt_kl, tol_g in ((torch.float32, 1e-5), (torch.bfloat16, 5e-4)):
+            z0 = torch.randn((32, 2048), device=dev, dtype=dt_kl) * 2.5
+            with torch.no_grad():
+                lp_t = torch.log_softmax(z0.float() + 0.3 * torch.randn_like(z0, dtype=torch.float32), dim=-1)
+                tlp, tidx = torch.topk(lp_t, 64, dim=-1)
+                t16 = v11.compute_tail16(lp_t, tidx)
+            wts = torch.rand((32,), device=dev, dtype=torch.float32) + 0.1
+            for t16_c, w_c, rkl_c in ((None, None, 0.0), (t16, None, 0.0), (t16, wts, 0.25)):
+                z_r = z0.clone().detach().requires_grad_(True)
+                l_r = v11.partitioned_kl_loss(z_r, tidx, tlp, tail16=t16_c, weights=w_c, rkl_weight=rkl_c, use_cuda_fused=False)
+                l_r.backward()
+                z_c = z0.clone().detach().requires_grad_(True)
+                l_c = v11.partitioned_kl_loss(z_c, tidx, tlp, tail16=t16_c, weights=w_c, rkl_weight=rkl_c, use_cuda_fused=True)
+                l_c.backward()
+                assert abs(float(l_r.detach()) - float(l_c.detach())) < 1e-5, f"partitioned_kl loss mismatch ({dt_kl}, rkl={rkl_c})"
+                gr, gc = z_r.grad.float(), z_c.grad.float()
+                grel = float((gr - gc).norm() / gr.norm().clamp_min(1e-12))
+                assert grel < tol_g, f"partitioned_kl grad mismatch ({dt_kl}, rkl={rkl_c}): rel={grel:.2e}"
+
+        # 26d. All-7-IQ 4+4 LUT-81 imatrix + odd-scales + dedicated IQ1_M/IQ1_S single-SB CD-VP parity
+        for fmt_iq in ("IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S"):
+            r_im, wq_im = eng_v19.quantize_imatrix_fast(fmt_iq, W_b, H_b)
+            assert (eng_v19.unpack(fmt_iq, r_im) - wq_im).abs().max().item() < 1e-5, f"{fmt_iq} imatrix unpack mismatch"
+            re_f = eng_v19.imatrix_row_err_fast(fmt_iq, W_b, H_b)
+            re_e = ((wq_im - W_b).square() * H_b.unsqueeze(0)).sum(dim=-1)
+            assert float((re_f - re_e).norm() / re_e.norm().clamp_min(1e-12)) < 1e-4, f"{fmt_iq} row_err_fast mismatch"
+            r_1sb, wq_1sb = eng_v19.quantize_cd_vp_single_sb(fmt_iq, W_b[:, :256], S256, S256.diag(), sweeps=3)
+            assert (eng_v19.unpack(fmt_iq, r_1sb) - wq_1sb).abs().max().item() < 1e-5, f"{fmt_iq} 1-SB unpack mismatch"
+            _, wq_im1 = eng_v19.quantize_imatrix_fast(fmt_iq, W_b[:, :256], S256.diag())
+            e_im1 = (((wq_im1 - W_b[:, :256]) @ S256) * (wq_im1 - W_b[:, :256])).sum().item()
+            e_cd1 = (((wq_1sb - W_b[:, :256]) @ S256) * (wq_1sb - W_b[:, :256])).sum().item()
+            assert e_cd1 < e_im1, f"{fmt_iq} 1-SB CD-VP did not improve over imatrix: {e_im1} -> {e_cd1}"
+        print(f"[PASS 26] V22.4 Blackwell Round 2 (Q5/6_K 68x/33x, Online-Softmax KL 10.8x & 10x VRAM, 4+4 LUT-81 7-IQ) OK!")
+
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 
 

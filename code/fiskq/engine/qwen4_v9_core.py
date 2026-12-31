@@ -852,14 +852,15 @@ def _refit_single_d_inplace(
     Q_blk = Qf.view(R, n_sb, QK_K)
     C_blk = Cf.view(R, n_sb, QK_K)
 
-    # Exact (R, n_sb, n_sb) Gram matrix & (R, n_sb) RHS with ZERO (R, T, n_sb) allocation!
+    # Exact (R, n_sb, n_sb) symmetric Gram matrix (upper triangle only -> 2x fewer GEMM FLOPs!)
     G = torch.empty((R, n_sb, n_sb), device=dev, dtype=torch.float32)
     for b in range(n_sb):
         c0, c1 = b * QK_K, (b + 1) * QK_K
-        QbH = Q_blk[:, b, :] @ Hf[c0:c1, :]  # (R, D)
-        QbH_blk = QbH.view(R, n_sb, QK_K)
-        G[:, :, b] = (Q_blk * QbH_blk).sum(dim=-1)
-    G = 0.5 * (G + G.transpose(1, 2))
+        QbH = (Q_blk[:, b, :] @ Hf[c0:c1, c0:]).view(R, n_sb - b, QK_K)
+        g_col = (Q_blk[:, b:, :] * QbH).sum(dim=-1)
+        G[:, b:, b] = g_col
+        if b < n_sb - 1:
+            G[:, b, b + 1:] = g_col[:, 1:]
     rhs = (Q_blk * C_blk).sum(dim=-1)  # (R, n_sb)
 
     tr = G.diagonal(dim1=1, dim2=2).mean(dim=-1).clamp_min(1e-8)
