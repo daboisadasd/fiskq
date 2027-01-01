@@ -1174,58 +1174,80 @@ class ShardStreamManager:
 # 4. Strict 3-Way Calibration Dataset Builder (Zero Eval Leak!)
 # ===========================================================================
 def build_stage1_calib_tokens(tok, n_seqs: int = 64, seq_len: int = 512, seed: int = 42) -> torch.Tensor:
-    """Builds strictly train-only diverse calibration tokens (FineWeb-Edu + Code + Math + Reasoning Chat)."""
+    """
+    Builds strictly train-only 4-domain calibration tokens (FineWeb-Edu + Code + Math + ChatML):
+      - Strictly skips idx < 64 of EVERY source (reserved for blind_eval [0,32) & internal_dev [32,64)).
+      - Interleaves domains round-robin so every Stage 2 minibatch balances all 4 domains.
+    """
     from datasets import load_dataset
-    texts: list[str] = []
-    # Strictly skip first 32 rows of each stream (reserved for blind_eval / internal_dev)
-    sources = [
-        ("HuggingFaceFW/fineweb-edu", "sample-10BT", "train", "text", n_seqs // 2),
-        ("bigcode/starcoderdata", "python", "train", "content", n_seqs // 4),
-    ]
-    for ds_name, cfg_name, split, col, target_n in sources:
+    per_dom = max(4, n_seqs // 4)
+    buckets: list[list[list[int]]] = []
+
+    def _collect_stream(ds_name: str, cfg_name: str | None, split: str, fmt_fn, target_seqs: int) -> list[list[int]]:
+        seq_list: list[list[int]] = []
+        buf: list[int] = []
         try:
             ds = load_dataset(ds_name, cfg_name, split=split, streaming=True)
-            cnt = 0
             for idx, row in enumerate(ds):
-                if idx < 64:  # skip reserved eval/dev prefix
+                if idx < 64:  # strictly skip reserved blind_eval / internal_dev prefix
                     continue
-                txt = str(row.get(col, "")).strip()
-                if len(txt) < 600:
+                txt = fmt_fn(row).strip()
+                if len(txt) < 200:
                     continue
-                texts.append(txt)
-                cnt += 1
-                if cnt >= target_n * 2:
+                ids = tok.encode(txt, add_special_tokens=False)
+                if len(ids) < 64:
+                    continue
+                buf.extend(ids)
+                buf.append(248044)
+                while len(buf) >= seq_len and len(seq_list) < target_seqs:
+                    seq_list.append(buf[:seq_len])
+                    buf = buf[seq_len:]
+                if len(seq_list) >= target_seqs:
                     break
         except Exception as e:
             print(f"[Calib] Warning: skipping optional source {ds_name}: {e}", flush=True)
+        return seq_list
 
-    # Supplement with reasoning/tool/math prompts if streaming was throttled
-    if len(texts) < n_seqs:
-        try:
-            ds = load_dataset("HuggingFaceFW/fineweb-edu", "sample-10BT", split="train", streaming=True)
-            for idx, row in enumerate(ds):
-                if idx < 256:
-                    continue
-                txt = str(row.get("text", "")).strip()
-                if len(txt) >= 400:
-                    texts.append(txt)
-                if len(texts) >= n_seqs * 3:
-                    break
-        except Exception:
-            pass
+    def _fmt_chat(row: dict[str, Any]) -> str:
+        msgs = row.get("messages") or []
+        parts = []
+        for m in msgs:
+            role = str(m.get("role", "user"))
+            content = str(m.get("content", ""))
+            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>")
+        return "\n".join(parts)
 
-    all_ids: list[int] = []
-    for txt in texts:
-        ids = tok.encode(txt, add_special_tokens=False)
-        if len(ids) >= seq_len // 2:
-            all_ids.extend(ids)
-            all_ids.append(248044)
-        if len(all_ids) >= n_seqs * seq_len:
-            break
-    if len(all_ids) < n_seqs * seq_len:
-        raise RuntimeError(f"Insufficient calibration tokens gathered ({len(all_ids)} < {n_seqs * seq_len})")
-    arr = torch.tensor(all_ids[:n_seqs * seq_len], dtype=torch.long).view(n_seqs, seq_len)
-    return arr.contiguous()
+    def _fmt_code(row: dict[str, Any]) -> str:
+        ins = str(row.get("instruction", "")).strip()
+        out = str(row.get("output", "")).strip()
+        return f"<|im_start|>user\n{ins}<|im_end|>\n<|im_start|>assistant\n{out}<|im_end|>" if ins else out
+
+    # 4 ungated, verified parquet streaming sources (FineWeb + Python Code + OpenWebMath + UltraChat)
+    buckets.append(_collect_stream("HuggingFaceFW/fineweb-edu", "sample-10BT", "train", lambda r: str(r.get("text", "")), per_dom + 4))
+    buckets.append(_collect_stream("iamtarun/python_code_instructions_18k_alpaca", None, "train", _fmt_code, per_dom))
+    buckets.append(_collect_stream("open-web-math/open-web-math", None, "train", lambda r: str(r.get("text", "")), per_dom))
+    buckets.append(_collect_stream("HuggingFaceH4/ultrachat_200k", None, "train_sft", _fmt_chat, per_dom))
+
+    # Round-robin interleave across domains
+    seqs: list[list[int]] = []
+    max_b = max((len(b) for b in buckets), default=0)
+    for i in range(max_b):
+        for b in buckets:
+            if i < len(b) and len(seqs) < n_seqs:
+                seqs.append(b[i])
+
+    # Top up from FineWeb-Edu train tail (idx >= 512) if any optional source was short
+    if len(seqs) < n_seqs:
+        extra = _collect_stream("HuggingFaceFW/fineweb-edu", "sample-10BT", "train", lambda r: str(r.get("text", "")), n_seqs - len(seqs) + 8)
+        for s in extra:
+            if len(seqs) < n_seqs:
+                seqs.append(s)
+
+    if len(seqs) < n_seqs:
+        raise RuntimeError(f"Insufficient calibration sequences gathered ({len(seqs)} < {n_seqs})")
+    counts_str = "/".join(str(len(b)) for b in buckets)
+    print(f"[Calib] 4-domain train mix (FineWeb/Code/Math/Chat): {counts_str} -> {len(seqs)} seqs x {seq_len} tok", flush=True)
+    return torch.tensor(seqs[:n_seqs], dtype=torch.long).contiguous()
 
 
 # ===========================================================================
@@ -1644,8 +1666,12 @@ def quantize_stage1_streaming(
             res_fp_cpu[s0:s1].copy_(_hc_combine(rfp, y_ffn_fp_3d[s0:s1], inj_fp_all[s0:s1].to(dev), cfg).cpu())
         del y_ffn_fp, y_ffn_fp_3d, inj_fp_all
 
-        # Shared expert Q8_0
+        # Shared expert Q8_0 (with exact 0-error V11 SwiGLU up<->down equalization!)
         hd_ffn_q = xq_2d.float().square().mean(dim=0).clamp_min(1e-8)
+        sh_act_fp = F.silu(F.linear(xfp_2d, w_sh_g)) * F.linear(xfp_2d, w_sh_u)
+        sh_rms = sh_act_fp.float().square().mean(dim=0).sqrt()
+        _, w_sh_u, w_sh_d = v11.equalize_swiglu_up_down(sh_rms, w_sh_u, w_sh_d)
+        del sh_act_fp, sh_rms
         w_sh_g_q = _quant_dense_q8(f"blk.{il}.ffn_gate_shexp.weight", w_sh_g, hd_ffn_q)
         w_sh_u_q = _quant_dense_q8(f"blk.{il}.ffn_up_shexp.weight", w_sh_u, hd_ffn_q)
         sh_act_q = F.silu(F.linear(xq_2d, w_sh_g_q)) * F.linear(xq_2d, w_sh_u_q)
@@ -1729,6 +1755,13 @@ def quantize_stage1_streaming(
 
                 Wg_e = w_gu[ei, :inter, :].float().contiguous()
                 Wu_e = w_gu[ei, inter:, :].float().contiguous()
+                # Exact 0-error V11 SwiGLU up<->down equalization per active routed expert!
+                if rw_sub[-1] >= 16:
+                    a_eq = F.silu(xe_fp_sub[-1] @ Wg_e.T) * (xe_fp_sub[-1] @ Wu_e.T)
+                    rms_eq = a_eq.square().mean(dim=0).sqrt()
+                    _, Wu_e, wdn_eq = v11.equalize_swiglu_up_down(rms_eq, Wu_e, w_dn[ei])
+                    w_dn[ei].copy_(wdn_eq)
+                    del a_eq, rms_eq, wdn_eq
                 H_gu_list.append(H_reg)
                 Hd_gu_list.append(H_d)
                 Heff_gu_list.append(H_eff if H_eff is not None else H_reg)
