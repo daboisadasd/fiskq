@@ -380,7 +380,9 @@ def _moe_forward_batched(
             gu_out = torch._grouped_mm(xe, w_gu.transpose(-1, -2), offs=offs)
             g_act, u_act = gu_out.split(inter, dim=-1)
             act = F.silu(g_act) * u_act
+            del gu_out, g_act, u_act
             y = torch._grouped_mm(act, w_dn.transpose(-1, -2), offs=offs)
+            del act, xe
         except RuntimeError:
             use_gmm = False
     if not use_gmm:
@@ -394,9 +396,14 @@ def _moe_forward_batched(
                 ge, ue = gu_e.split(inter, dim=-1)
                 y[pos:pos + cnt] = F.linear(F.silu(ge) * ue, w_dn[e])
                 pos += cnt
+        del xe
 
     moe_out = torch.zeros((N, D), device=x.device, dtype=torch.float32)
-    moe_out.index_add_(0, tok, (y.float() * sw.float()[:, None]))
+    # Chunk index_add_ to avoid allocating 4+ GiB of temporary FP32 buffers on 16 GiB GPUs
+    for c0 in range(0, y.shape[0], 32768):
+        c1 = min(y.shape[0], c0 + 32768)
+        moe_out.index_add_(0, tok[c0:c1], y[c0:c1].float() * sw[c0:c1].float()[:, None])
+    del y, tok, sw, order, flat_idx, hist, offs
 
     sh_act = F.silu(F.linear(x, w_sh_g)) * F.linear(x, w_sh_u)
     sh_out = F.linear(sh_act, w_sh_d).float() * torch.sigmoid(F.linear(x.float(), w_sh_gate.float()))
@@ -1717,6 +1724,11 @@ def quantize_stage1_streaming(
         writer.write_bytes(f"blk.{il}.ffn_down_exps.weight", raw_down_all)
         writer.flush()
         del raw_gate_all, raw_up_all, raw_down_all
+        # Free last expert batch scratch tensors before MoE forward (prevents 16 GB WDDM cuMemMap spike!)
+        del H_gu_list, Hd_gu_list, Heff_gu_list, W_g_list, W_u_list, T_g_list, T_u_list
+        del xe_fp_sub, xe_q_sub, H_gu_stack, C_g_stack, C_u_stack, caches_e, layout_e
+        del H_dn_list, H_dn_fq_list, rg, qg, ru, qu, rd, qd
+        torch.cuda.empty_cache()
 
         # Advance quantized student residual through quantized MoE
         y_ffn_q, _, _ = _moe_forward_batched(
