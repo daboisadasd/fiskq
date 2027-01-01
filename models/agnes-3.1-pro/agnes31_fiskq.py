@@ -2764,10 +2764,10 @@ def stage2_kl_recovery(
     gguf_path: Path,
     cache_root: Path,
     steps: int = 24,
-    mb: int = 4,
-    grad_accum: int = 2,
-    lr_scale: float = 3.0e-3,
-    lr_norm: float = 1.5e-3,
+    mb: int = 8,
+    grad_accum: int = 1,
+    lr_scale: float = 4.0e-4,
+    lr_norm: float = 2.5e-4,
     local_model_dir: Path | None = None,
     ple_bf16_gguf: Path | None = None,
 ) -> dict[str, float]:
@@ -2907,8 +2907,12 @@ def stage2_kl_recovery(
 
     # 3. Initialize canonical trainable scales (s_row=1.0) & F32 norm/bias parameters on CPU
     #    Every single parameter folds 1-to-1 into existing GGUF bytes!
+    #    Uses V11 Global-RMS-Floored Anchored Masked AdamW (prevents noise-row explosion across 48-56 layers!)
     scale_params: dict[str, nn.Parameter] = {}
     norm_params: dict[str, nn.Parameter] = {}
+    norm_init: dict[str, torch.Tensor] = {}
+    m_state: dict[str, torch.Tensor] = {}
+    v_state: dict[str, torch.Tensor] = {}
     norm_suffixes = (
         "hc_attn_norm.weight", "hc_ffn_norm.weight", "output_hc_norm.weight",
         "ssm_norm.weight", "ssm_dt.bias", "attn_q_norm.weight", "attn_k_norm.weight",
@@ -2922,22 +2926,70 @@ def stage2_kl_recovery(
             shape_pt = tuple(int(d) for d in reversed(dims_ggml))
             t_f32 = raw_t.view(torch.float32).reshape(shape_pt).clone()
             norm_params[name] = nn.Parameter(t_f32)
+            norm_init[name] = t_f32.clone()
+            m_state[f"n:{name}"] = torch.zeros_like(t_f32)
+            v_state[f"n:{name}"] = torch.zeros_like(t_f32)
         elif name not in skip_scale_names and gt not in (GGML_F32, GGML_F16, GGML_BF16, GGML_MXFP4):
             shape_pt = tuple(int(d) for d in reversed(dims_ggml))
-            scale_params[name] = nn.Parameter(torch.ones(shape_pt[:-1], dtype=torch.float32))
+            p_sc = torch.ones(shape_pt[:-1], dtype=torch.float32)
+            scale_params[name] = nn.Parameter(p_sc)
+            m_state[f"s:{name}"] = torch.zeros_like(p_sc)
+            v_state[f"s:{name}"] = torch.zeros_like(p_sc)
 
     n_sc = sum(p.numel() for p in scale_params.values())
     n_nm = sum(p.numel() for p in norm_params.values())
     print(f"[Stage 2] Canonical trainable params: {len(scale_params)} scale tensors ({n_sc/1e6:.2f}M) + {len(norm_params)} norms ({n_nm/1e6:.2f}M)", flush=True)
 
-    opt = torch.optim.AdamW(
-        [
-            {"params": list(scale_params.values()), "lr": lr_scale, "weight_decay": 0.0},
-            {"params": list(norm_params.values()), "lr": lr_norm, "weight_decay": 0.0},
-        ],
-        betas=(0.9, 0.98),
-        eps=1e-8,
-    )
+    @torch.no_grad()
+    def _anchored_rms_adamw_step(
+        p: nn.Parameter,
+        m_buf: torch.Tensor,
+        v_buf: torch.Tensor,
+        step_i: int,
+        lr: float,
+        anchor: torch.Tensor | float,
+        anchor_wd: float = 0.02,
+        rms_eps_ratio: float = 0.25,
+        clamp_range: tuple[float, float] | None = None,
+        masked_nonzero: bool = False,
+    ) -> None:
+        g = p.grad
+        if g is None:
+            return
+        g_rms = float(g.square().mean().sqrt().item())
+        if g_rms <= 1e-12:
+            p.grad = None
+            return
+        b1, b2 = 0.9, 0.98
+        bc1 = 1.0 - (b1 ** step_i)
+        bc2 = 1.0 - (b2 ** step_i)
+        eps_floor = max(1e-8, rms_eps_ratio * g_rms)
+        if masked_nonzero:
+            mask = g.ne(0.0)
+            m_buf[mask] = b1 * m_buf[mask] + (1.0 - b1) * g[mask]
+            v_buf[mask] = b2 * v_buf[mask] + (1.0 - b2) * g[mask].square()
+            mh = m_buf[mask] / bc1
+            vh = (v_buf[mask] / bc2).sqrt().clamp_min(eps_floor)
+            upd = mh / vh
+            if isinstance(anchor, float):
+                p.data[mask].add_(upd, alpha=-lr).add_(p.data[mask] - anchor, alpha=-lr * anchor_wd)
+            else:
+                p.data[mask].add_(upd, alpha=-lr).add_(p.data[mask] - anchor[mask], alpha=-lr * anchor_wd)
+        else:
+            m_buf.mul_(b1).add_(g, alpha=1.0 - b1)
+            v_buf.mul_(b2).addcmul_(g, g, value=1.0 - b2)
+            mh = m_buf / bc1
+            vh = (v_buf / bc2).sqrt().clamp_min(eps_floor)
+            p.data.addcdiv_(mh, vh, value=-lr)
+            if anchor_wd > 0.0:
+                if isinstance(anchor, float):
+                    p.data.add_(p.data - anchor, alpha=-lr * anchor_wd)
+                else:
+                    p.data.add_(p.data - anchor, alpha=-lr * anchor_wd)
+        if clamp_range is not None:
+            p.data.clamp_(clamp_range[0], clamp_range[1])
+        p.grad = None
+
     cos_rope, sin_rope = _yarn_rope_cos_sin(T, cfg, dev)
     nk, nv, dk = cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_key_head_dim
     conv_dim = 2 * nk * dk + nv * dk
@@ -3144,9 +3196,12 @@ def stage2_kl_recovery(
         else:
             prog = float(step - 2) / float(max(1, steps - 2))
             lr_mul = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
-        opt.param_groups[0]["lr"] = lr_scale * lr_mul
-        opt.param_groups[1]["lr"] = lr_norm * lr_mul
-        opt.zero_grad(set_to_none=True)
+        cur_lr_sc = lr_scale * lr_mul
+        cur_lr_nm = lr_norm * lr_mul
+        for p in scale_params.values():
+            p.grad = None
+        for p in norm_params.values():
+            p.grad = None
 
         step_loss = 0.0
         for acc in range(grad_accum):
@@ -3190,13 +3245,22 @@ def stage2_kl_recovery(
             del layer_ins, grad_res, cur_x
             torch.cuda.empty_cache()
 
-        # Clip gradients & step AdamW, clamping canonical scales safely into [0.75, 1.33]
+        # Global gradient clip + V11 Global-RMS-Floored Anchored Masked AdamW step!
         all_p = list(scale_params.values()) + list(norm_params.values())
         torch.nn.utils.clip_grad_norm_(all_p, 1.0)
-        opt.step()
-        with torch.no_grad():
-            for p in scale_params.values():
-                p.clamp_(0.75, 1.33)
+        for name, p in scale_params.items():
+            is_moe_exp = ("_exps.weight" in name)
+            _anchored_rms_adamw_step(
+                p, m_state[f"s:{name}"], v_state[f"s:{name}"], step, cur_lr_sc,
+                anchor=1.0, anchor_wd=0.02, rms_eps_ratio=0.25,
+                clamp_range=(0.75, 1.33), masked_nonzero=is_moe_exp,
+            )
+        for name, p in norm_params.items():
+            _anchored_rms_adamw_step(
+                p, m_state[f"n:{name}"], v_state[f"n:{name}"], step, cur_lr_nm,
+                anchor=norm_init[name], anchor_wd=0.02, rms_eps_ratio=0.25,
+                clamp_range=None, masked_nonzero=False,
+            )
 
         dt_st = time.perf_counter() - t_st
         # Evaluate internal_dev KL every 6 steps + final step
@@ -3453,8 +3517,8 @@ def main() -> None:
     ap.add_argument("--stage2", action="store_true", help="Run Stage 2 End-to-End KL Recovery (zero-byte FP16 canonical fold-back) after Stage 1")
     ap.add_argument("--stage2-only", action="store_true", help="Skip Stage 1 and run Stage 2 End-to-End KL Recovery on existing --out-gguf")
     ap.add_argument("--stage2-steps", type=int, default=24)
-    ap.add_argument("--stage2-mb", type=int, default=4)
-    ap.add_argument("--stage2-accum", type=int, default=2)
+    ap.add_argument("--stage2-mb", type=int, default=8)
+    ap.add_argument("--stage2-accum", type=int, default=1)
     ap.add_argument("--eval-kl", action="store_true", help="Run strictly disjoint post-build Blind KL & PPL evaluation after quantizing/Stage 2")
     ap.add_argument("--eval-only", action="store_true", help="Skip quantization and run Blind KL & PPL evaluation on an existing --out-gguf")
     ap.add_argument("--eval-seqs", type=int, default=8, help="Blind eval sequences per domain (FineWeb + WikiText-2)")
