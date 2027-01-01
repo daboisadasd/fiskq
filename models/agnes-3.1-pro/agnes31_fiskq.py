@@ -776,18 +776,27 @@ class ResumableSplitGGUFWriter:
 # ===========================================================================
 # 3. HF Shard-Streaming Loader + Unique BF16 PLE Calibration Gatherer
 # ===========================================================================
-def _load_tokenizer_metadata(repo_id: str, cache_dir: Path) -> tuple[Any, dict[str, Any]]:
-    """Loads HF tokenizer + extracts exact gpt2/qwen35 GGUF tokenizer arrays."""
-    from huggingface_hub import hf_hub_download
-    from transformers import AutoTokenizer
+class _RustFastTokenizer:
+    """Direct Rust `tokenizers.Tokenizer.from_file` wrapper (zero AutoTokenizer / trust_remote_code errors)."""
+    def __init__(self, tj_path: str):
+        from tokenizers import Tokenizer
+        self._tok = Tokenizer.from_file(tj_path)
 
-    tok = AutoTokenizer.from_pretrained(repo_id, cache_dir=str(cache_dir), trust_remote_code=False)
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return self._tok.encode(text, add_special_tokens=add_special_tokens).ids
+
+
+def _load_tokenizer_metadata(repo_id: str, cache_dir: Path) -> tuple[Any, dict[str, Any]]:
+    """Loads HF tokenizer.json directly via Rust tokenizers + extracts exact gpt2/qwen35 GGUF arrays."""
+    from huggingface_hub import hf_hub_download
+
     if Path(repo_id).is_dir():
         tj_path = str(Path(repo_id) / "tokenizer.json")
         tc_path = str(Path(repo_id) / "tokenizer_config.json")
     else:
         tj_path = hf_hub_download(repo_id, "tokenizer.json", cache_dir=str(cache_dir))
         tc_path = hf_hub_download(repo_id, "tokenizer_config.json", cache_dir=str(cache_dir))
+    tok = _RustFastTokenizer(tj_path)
     tj = json.loads(Path(tj_path).read_text(encoding="utf-8"))
     tc = json.loads(Path(tc_path).read_text(encoding="utf-8"))
 
