@@ -2031,18 +2031,17 @@ class SplitGGUFReader:
         if qk == 32:
             out = eng_q32.unpack_bf16(fmt, raw_t.to(dev), shape_pt)
             return out.to(dtype=dtype) if dtype != torch.bfloat16 else out
-        # QK=256 K/I-quant: unpack in row chunks on GPU to keep peak VRAM low!
+        # QK=256 K/I-quant: unpack directly into pre-allocated GPU buffer (0 GPU->CPU->GPU roundtrips!)
         n_rows = int(math.prod(shape_pt[:-1])) if len(shape_pt) > 1 else 1
         k_dim = shape_pt[-1]
         raw_2d = raw_t.view(n_rows, k_dim // 256, bpb)
-        if n_rows <= 16384:
-            out = eng.unpack(fmt, raw_2d.to(dev)).to(dtype=dtype)
-            return out.reshape(shape_pt)
-        chunks = []
-        for r0 in range(0, n_rows, 8192):
-            r1 = min(n_rows, r0 + 8192)
-            chunks.append(eng.unpack(fmt, raw_2d[r0:r1].to(dev)).to(dtype=dtype).cpu())
-        return torch.cat(chunks, dim=0).reshape(shape_pt).to(dev)
+        if n_rows <= 32768:
+            return eng.unpack(fmt, raw_2d.to(dev)).to(dtype=dtype).reshape(shape_pt)
+        out = torch.empty((n_rows, k_dim), device=dev, dtype=dtype)
+        for r0 in range(0, n_rows, 32768):
+            r1 = min(n_rows, r0 + 32768)
+            out[r0:r1].copy_(eng.unpack(fmt, raw_2d[r0:r1].to(dev)).to(dtype=dtype))
+        return out.reshape(shape_pt)
 
     def read_rows(
         self,
@@ -2963,14 +2962,14 @@ def stage2_kl_recovery(
         n_rows = int(math.prod(shape_pt[:-1])) if len(shape_pt) > 1 else 1
         k_dim = shape_pt[-1]
         raw_2d = raw_t.view(n_rows, k_dim // 256, bpb)
-        if n_rows <= 16384:
+        if n_rows <= 32768:
             return eng.unpack(fmt, raw_2d if raw_2d.is_cuda else raw_2d.to(dev)).to(dtype=dtype).reshape(shape_pt)
-        chunks = []
-        for r0 in range(0, n_rows, 8192):
-            r1 = min(n_rows, r0 + 8192)
+        out = torch.empty((n_rows, k_dim), device=dev, dtype=dtype)
+        for r0 in range(0, n_rows, 32768):
+            r1 = min(n_rows, r0 + 32768)
             sl = raw_2d[r0:r1]
-            chunks.append(eng.unpack(fmt, sl if sl.is_cuda else sl.to(dev)).to(dtype=dtype).cpu())
-        return torch.cat(chunks, dim=0).reshape(shape_pt).to(dev)
+            out[r0:r1].copy_(eng.unpack(fmt, sl if sl.is_cuda else sl.to(dev)).to(dtype=dtype))
+        return out.reshape(shape_pt)
 
     # Pre-embed train & dev inputs once (token_embd stays fixed)
     D, hc = cfg.hidden_size, cfg.hc_count
