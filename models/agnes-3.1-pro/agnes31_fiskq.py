@@ -54,32 +54,69 @@ from fiskq import v11_upgrades as v11
 # GGML type IDs (exact stock llama.cpp)
 GGML_F32 = 0
 GGML_F16 = 1
+GGML_Q5_0 = 6
 GGML_Q8_0 = 8
+GGML_Q4_K = 12
+GGML_Q5_K = 13
 GGML_Q6_K = 14
+GGML_IQ2_XXS = 16
+GGML_IQ2_XS = 17
+GGML_IQ3_XXS = 18
 GGML_IQ4_NL = 20
 GGML_IQ3_S = 22
 GGML_IQ4_XS = 23
+GGML_IQ2_S = 28
 GGML_BF16 = 30
+GGML_MXFP4 = 39
 
 GGML_SPEC = {
-    GGML_F32:    (1,   4),
-    GGML_F16:    (1,   2),
-    GGML_BF16:   (1,   2),
-    GGML_Q8_0:   (32,  34),
-    GGML_IQ4_NL: (32,  18),
-    GGML_Q6_K:   (256, 210),
-    GGML_IQ4_XS: (256, 136),
-    GGML_IQ3_S:  (256, 110),
+    GGML_F32:     (1,   4),
+    GGML_F16:     (1,   2),
+    GGML_BF16:    (1,   2),
+    GGML_Q5_0:    (32,  22),
+    GGML_Q8_0:    (32,  34),
+    GGML_MXFP4:   (32,  17),
+    GGML_IQ4_NL:  (32,  18),
+    GGML_Q4_K:    (256, 144),
+    GGML_Q5_K:    (256, 176),
+    GGML_Q6_K:    (256, 210),
+    GGML_IQ2_XXS: (256, 66),
+    GGML_IQ2_XS:  (256, 74),
+    GGML_IQ2_S:   (256, 82),
+    GGML_IQ3_XXS: (256, 98),
+    GGML_IQ3_S:   (256, 110),
+    GGML_IQ4_XS:  (256, 136),
 }
 FMT_TO_GGML = {
     "F32": GGML_F32,
     "F16": GGML_F16,
     "BF16": GGML_BF16,
+    "Q5_0": GGML_Q5_0,
     "Q8_0": GGML_Q8_0,
-    "Q6_K": GGML_Q6_K,
+    "MXFP4": GGML_MXFP4,
     "IQ4_NL": GGML_IQ4_NL,
-    "IQ4_XS": GGML_IQ4_XS,
+    "Q4_K": GGML_Q4_K,
+    "Q5_K": GGML_Q5_K,
+    "Q6_K": GGML_Q6_K,
+    "IQ2_XXS": GGML_IQ2_XXS,
+    "IQ2_XS": GGML_IQ2_XS,
+    "IQ2_S": GGML_IQ2_S,
+    "IQ3_XXS": GGML_IQ3_XXS,
     "IQ3_S": GGML_IQ3_S,
+    "IQ4_XS": GGML_IQ4_XS,
+}
+GGML_TO_FMT = {v: k for k, v in FMT_TO_GGML.items()}
+
+# Complete Agnes-3.1 preset ladder (bottom-up: ultra-compact -> max-quality; 100% stock llama.cpp GGUF)
+# Tuple fields: (edge_gu_fmt, mid_gu_fmt, down_fmt, lm_head_fmt, file_type, tier_label, gu_sweeps)
+PRESET_CONFIG: dict[str, dict[str, Any]] = {
+    "iq2_xxs":       {"edge_gu": "IQ3_XXS", "mid_gu": "IQ2_XXS", "down": "MXFP4",  "lm_head": "Q6_K", "file_type": 26, "label": "IQ2_XXS",      "sweeps": 5},
+    "iq2_s":         {"edge_gu": "IQ3_S",   "mid_gu": "IQ2_S",   "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 28, "label": "IQ2_S",        "sweeps": 5},
+    "iq3_xxs":       {"edge_gu": "IQ4_XS",  "mid_gu": "IQ3_XXS", "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 29, "label": "IQ3_XXS",      "sweeps": 5},
+    "compact":       {"edge_gu": "IQ4_XS",  "mid_gu": "IQ3_S",   "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 36, "label": "Compact",      "sweeps": 5},
+    "near-lossless": {"edge_gu": "IQ4_XS",  "mid_gu": "IQ4_XS",  "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 30, "label": "NearLossless", "sweeps": 4},
+    "max-quality":   {"edge_gu": "Q4_K",    "mid_gu": "Q4_K",    "down": "Q5_0",   "lm_head": "Q8_0", "file_type": 15, "label": "MaxQuality",   "sweeps": 4},
+    "q5_k":          {"edge_gu": "Q5_K",    "mid_gu": "Q5_K",    "down": "Q5_0",   "lm_head": "Q8_0", "file_type": 17, "label": "Q5_K",         "sweeps": 3},
 }
 
 # GGUF KV value types
@@ -489,17 +526,18 @@ def build_agnes31_tensor_plan(cfg: Agnes31Config, preset: str) -> list[tuple[str
     vdim = nv * dk
     idx_nh, idx_hd = cfg.indexer_n_heads, cfg.indexer_head_dim
 
+    pcfg = PRESET_CONFIG[preset]
+    edge_gu_gt = FMT_TO_GGML[pcfg["edge_gu"]]
+    mid_gu_gt = FMT_TO_GGML[pcfg["mid_gu"]]
+    down_gt = FMT_TO_GGML[pcfg["down"]]
+    lm_gt = FMT_TO_GGML[pcfg["lm_head"]]
+
     plan: list[tuple[str, tuple[int, ...], int]] = [
         ("token_embd.weight", (D, V), GGML_Q8_0),
     ]
     for il in range(cfg.num_hidden_layers):
-        # Routed expert gate/up format per preset:
-        #   near-lossless: IQ4_XS everywhere (~79.5 GB trunk)
-        #   compact:       IQ4_XS on first 4 & last 4 layers, IQ3_S on middle 48 layers (~69.5 GB trunk)
-        if preset == "near-lossless" or il < 4 or il >= cfg.num_hidden_layers - 4:
-            exp_gu_gt = GGML_IQ4_XS
-        else:
-            exp_gu_gt = GGML_IQ3_S
+        is_edge = (il < 4 or il >= cfg.num_hidden_layers - 4)
+        exp_gu_gt = edge_gu_gt if is_edge else mid_gu_gt
 
         plan.extend([
             (f"blk.{il}.hc_attn_norm.weight", (hc_dim,), GGML_F32),
@@ -545,7 +583,7 @@ def build_agnes31_tensor_plan(cfg: Agnes31Config, preset: str) -> list[tuple[str
             (f"blk.{il}.ffn_gate_inp.weight", (D, E), GGML_F32),
             (f"blk.{il}.ffn_gate_exps.weight", (D, inter, E), exp_gu_gt),
             (f"blk.{il}.ffn_up_exps.weight", (D, inter, E), exp_gu_gt),
-            (f"blk.{il}.ffn_down_exps.weight", (inter, D, E), GGML_IQ4_NL),
+            (f"blk.{il}.ffn_down_exps.weight", (inter, D, E), down_gt),
             (f"blk.{il}.ffn_gate_inp_shexp.weight", (D,), GGML_F32),
             (f"blk.{il}.ffn_gate_shexp.weight", (D, sh_inter), GGML_Q8_0),
             (f"blk.{il}.ffn_up_shexp.weight", (D, sh_inter), GGML_Q8_0),
@@ -555,7 +593,7 @@ def build_agnes31_tensor_plan(cfg: Agnes31Config, preset: str) -> list[tuple[str
         ("output_hc_norm.weight", (hc_dim,), GGML_F32),
         ("output_hc_down.weight", (hc_dim, hc_lr), GGML_Q8_0),
         ("output_hc_up.weight", (hc_lr, hc_dim), GGML_Q8_0),
-        ("output.weight", (D, V), GGML_Q6_K),
+        ("output.weight", (D, V), lm_gt),
     ])
     return plan
 
@@ -1193,17 +1231,18 @@ def quantize_stage1_streaming(
     keep_shards: bool = False,
     local_model_dir: Path | None = None,
     export_ple_bf16: Path | None = None,
+    shared_cache_dir: Path | None = None,
 ) -> list[Path]:
     """
-    Runs complete FiskQ V22.6 streaming Stage 1 quantization for Agnes-3.1-Pro:
-      1. Auto-detects GPU (`sm_80` A100 80 GB or `sm_120` G4 96 GB) and compiles all CUBINs.
-      2. Streams BF16 PLE unique calibration rows (zero 102 GB disk footprint!).
-      3. Streams trunk layers 0..55 one by one with background shard prefetch & deletion:
+    Runs complete FiskQ V22.6 streaming Stage 1 quantization for Agnes-3.1-Pro & Agnes-3.1-Flash:
+      1. Auto-detects GPU (`sm_80` A100 40/80 GB or `sm_120` 5070Ti/5080/G4) and compiles all CUBINs.
+      2. Streams BF16 PLE unique calibration rows once into `shared_cache_dir` (reused across all tiers!).
+      3. Streams trunk layers one by one with background shard prefetch & immediate deletion:
            - Exact BF16 teacher + quantized student dual forward
            - Offline 100%-invariant channel smoothing
-           - 2D-batched IQ4_XS / IQ3_S (Pass 1 + H24 + 3D-batched V15 Full-H Polish)
-           - 2D-batched IQ4_NL `ffn_down_exps` (Hessian CD-VP + batched multi-block exact FP16 `d` refit)
-           - Q8_0 attention / GDN / HC / shared expert + Q6_K Qronos+V15 LM-head
+           - 2D-batched QK=256 `gate_exps`/`up_exps` (Pass 1 + H24 + 3D-batched V15 Full-H Polish)
+           - 2D-batched QK=32 `down_exps` (Hessian CD-VP + batched multi-block exact FP16 `d` refit)
+           - Q8_0 attention / GDN / HC / shared expert + Q6_K/Q8_0 Qronos+V15 LM-head
       4. Writes directly into resumable stock llama.cpp GGUF v3 file(s).
     """
     from huggingface_hub import hf_hub_download
@@ -1212,10 +1251,17 @@ def quantize_stage1_streaming(
     import sm120_deltanet as dn
     import sm120_gguf_qwen4_formats as q4f
 
+    pcfg = PRESET_CONFIG[preset]
     dev = torch.device("cuda:0")
     prof = _rt.detect_gpu(0)
-    print(f"[FiskQ V22.6] GPU: {prof.name} ({prof.sm_arch}, {prof.vram_gib:.1f} GiB VRAM) | preset={preset}", flush=True)
+    print(
+        f"[FiskQ V22.6] GPU: {prof.name} ({prof.sm_arch}, {prof.vram_gib:.1f} GiB VRAM) | "
+        f"preset={preset} (edge={pcfg['edge_gu']}, mid={pcfg['mid_gu']}, down={pcfg['down']}, head={pcfg['lm_head']})",
+        flush=True,
+    )
     work_dir.mkdir(parents=True, exist_ok=True)
+    cache_root = shared_cache_dir if shared_cache_dir is not None else work_dir
+    cache_root.mkdir(parents=True, exist_ok=True)
 
     # Compile kernels upfront so any environment issue fails in 5s, not 20 min!
     dn._SM120DeltaNetKernels.get(dev)
@@ -1229,17 +1275,17 @@ def quantize_stage1_streaming(
         idx_path = str(local_model_dir / "model.safetensors.index.json")
         tok_src = str(local_model_dir)
     else:
-        cfg_path = hf_hub_download(repo_id, "config.json", cache_dir=str(work_dir / "meta"))
-        idx_path = hf_hub_download(repo_id, "model.safetensors.index.json", cache_dir=str(work_dir / "meta"))
+        cfg_path = hf_hub_download(repo_id, "config.json", cache_dir=str(cache_root / "meta"))
+        idx_path = hf_hub_download(repo_id, "model.safetensors.index.json", cache_dir=str(cache_root / "meta"))
         tok_src = repo_id
     cfg = Agnes31Config(json.loads(Path(cfg_path).read_text(encoding="utf-8")))
     wm: dict[str, str] = json.loads(Path(idx_path).read_text(encoding="utf-8"))["weight_map"]
     model_name = repo_id.split("/")[-1] if "/" in repo_id else repo_id
 
-    tok, tok_meta = _load_tokenizer_metadata(tok_src, work_dir / "meta")
+    tok, tok_meta = _load_tokenizer_metadata(tok_src, cache_root / "meta")
 
-    # Build/load strictly train-only calibration tokens
-    cal_pt = work_dir / "calib_tokens.pt"
+    # Build/load strictly train-only calibration tokens (reused across all tiers via cache_root)
+    cal_pt = cache_root / "calib_tokens.pt"
     if cal_pt.exists():
         calib_ids = torch.load(cal_pt, map_location="cpu", weights_only=True)
     else:
@@ -1253,7 +1299,7 @@ def quantize_stage1_streaming(
 
     # Stream unique BF16 PLE embeddings for Layer 1 (+ optional lossless BF16 PLE GGUF export)
     ple_emb_cpu, ple_meta = stream_gather_ple_calib(
-        repo_id, wm, calib_ids, cfg, work_dir,
+        repo_id, wm, calib_ids, cfg, cache_root,
         keep_shards=keep_shards, local_model_dir=local_model_dir, export_ple_bf16=export_ple_bf16,
     )
 
@@ -1262,8 +1308,8 @@ def quantize_stage1_streaming(
     total_gb = sum(_tensor_nbytes(d, g) for _, d, g in plan) / (1024 ** 3)
     if split_count <= 0:
         split_count = 1 if total_gb < 42.0 else max(2, int(math.ceil(total_gb / 40.0)))
-    tier_name = "NearLossless" if preset == "near-lossless" else "Compact"
-    file_type = 23 if preset == "near-lossless" else 22  # MOSTLY_IQ4_XS / MOSTLY_IQ3_S
+    tier_name = pcfg["label"]
+    file_type = int(pcfg["file_type"])
     kvs = build_agnes31_kv_list(cfg, ple_meta, tok_meta, tier_name, file_type, model_name=model_name)
     writer = ResumableSplitGGUFWriter(out_gguf, plan, kvs, split_count=split_count, resume=resume)
     print(f"[GGUF] Pre-allocated {len(plan)} tensors ({total_gb:.2f} GiB across {split_count} file(s))", flush=True)
@@ -1609,13 +1655,16 @@ def quantize_stage1_streaming(
         for c in counts_q:
             starts_q.append(starts_q[-1] + c)
 
-        # Choose routed gate/up format for this layer
-        exp_fmt = "IQ4_XS" if (preset == "near-lossless" or il < 4 or il >= cfg.num_hidden_layers - 4) else "IQ3_S"
-        sw_gu = 4 if exp_fmt == "IQ4_XS" else 5
-        bpb_gu = 136 if exp_fmt == "IQ4_XS" else 110
+        # Choose routed gate/up & down format for this layer from PRESET_CONFIG
+        is_edge = (il < 4 or il >= cfg.num_hidden_layers - 4)
+        exp_fmt = pcfg["edge_gu"] if is_edge else pcfg["mid_gu"]
+        down_fmt = pcfg["down"]
+        sw_gu = int(pcfg["sweeps"])
+        bpb_gu = GGML_SPEC[FMT_TO_GGML[exp_fmt]][1]
+        bpb_dn = GGML_SPEC[FMT_TO_GGML[down_fmt]][1]
         raw_gate_all = torch.empty((E, inter, D // 256, bpb_gu), dtype=torch.uint8)
         raw_up_all = torch.empty((E, inter, D // 256, bpb_gu), dtype=torch.uint8)
-        raw_down_all = torch.empty((E, D, inter // 32, 18), dtype=torch.uint8)
+        raw_down_all = torch.empty((E, D, inter // 32, bpb_dn), dtype=torch.uint8)
 
         # Quantize ALL 512 experts in batches of `exp_bs` using V22.6 2D/3D-batched kernels!
         for e0 in range(0, E, exp_bs):
@@ -1707,9 +1756,9 @@ def quantize_stage1_streaming(
                     H_dn_list.append(eye_dn)
                     H_dn_fq_list.append(eye_dn)
 
-            # V22.6 2D-batched QK=32 IQ4_NL Hessian CD-VP + batched multi-block FP16 `d` refit!
+            # V22.6 2D-batched QK=32 Hessian CD-VP + batched multi-block FP16 `d` refit!
             rd, qd = eng_q32.quantize_hessian_cdvp_batch(
-                "IQ4_NL",
+                down_fmt,
                 w_dn[e0:e1],
                 torch.stack(H_dn_list),
                 H_fq_b=torch.stack(H_dn_fq_list),
@@ -1759,13 +1808,14 @@ def quantize_stage1_streaming(
         eta_m = dt_l * (cfg.num_hidden_layers - 1 - il) / 60.0
         print(
             f"[Layer {il:2d}/{cfg.num_hidden_layers - 1}] {'GDN' if is_lin else 'QSA'} | "
-            f"exp={exp_fmt}+IQ4_NL | sm_alpha={alpha_f:.2f} | res_cos={cos_l:.5f} | "
+            f"exp={exp_fmt}+{down_fmt} | sm_alpha={alpha_f:.2f} | res_cos={cos_l:.5f} | "
             f"{dt_l:.1f}s (ETA {eta_m:.1f} min)",
             flush=True,
         )
 
-    # ---- C. Final Output HC Mixer + Q6_K Qronos+V15 LM-Head ----
-    print("[Head] Quantizing output_hc_mixer (Q8_0) + lm_head (Q6_K Qronos + V15)...", flush=True)
+    # ---- C. Final Output HC Mixer + Q6_K/Q8_0 LM-Head ----
+    lm_head_fmt = pcfg["lm_head"]
+    print(f"[Head] Quantizing output_hc_mixer (Q8_0) + lm_head ({lm_head_fmt})...", flush=True)
     ohc_norm = mgr.get_tensor("model.language_model.hyper_connection_mixer.hc_norm.weight", dev, torch.float32)
     ohc_dn = mgr.get_tensor("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", dev, torch.bfloat16)
     ohc_up = mgr.get_tensor("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", dev, torch.bfloat16)
@@ -1800,28 +1850,657 @@ def quantize_stage1_streaming(
     _quant_dense_q8("output_hc_down.weight", ohc_dn, hd_ohc)
     _quant_dense_q8("output_hc_up.weight", ohc_up, hd_ohc_up)
 
-    H_lm_reg, H_lm_d, H_lm_eff = v9.qronos_regularize_hessian_pair(
-        H_lm, H_lm_fq, norm2_lm_fp, N_tok, alpha_off=0.02, percdamp=0.01, qronos_beta_max=0.45,
-    )
-    h_lm_cache = eng.prepare_projection_cache(H_lm_reg, ("Q6_K",))
-    raw_lm_chunks = []
-    for r0 in range(0, cfg.vocab_size, 4096):
-        r1 = min(cfg.vocab_size, r0 + 4096)
-        Wc = W_lm[r0:r1].to(dev, dtype=torch.float32)
-        C_t = Wc @ (H_lm_eff if H_lm_eff is not None else H_lm_reg)
-        rc, qc = v9.qronos_refine_projection(eng, "Q6_K", Wc, H_lm_reg, H_lm_d, C_t, h_cache=h_lm_cache, refine_passes=1)
-        rc, _, _ = v9.refit_superblock_d_inplace("Q6_K", rc, qc, H_lm_reg, C_t, scale_passes=2, code_passes=1)
-        raw_lm_chunks.append(rc.cpu())
-    writer.write_bytes("output.weight", torch.cat(raw_lm_chunks, dim=0))
+    if lm_head_fmt == "Q8_0":
+        hd_lm = (H_lm.diagonal() / float(max(1, N_tok))).clamp_min(1e-8)
+        raw_lm_chunks = []
+        for r0 in range(0, cfg.vocab_size, 8192):
+            r1 = min(cfg.vocab_size, r0 + 8192)
+            rc, _ = eng_q32.quantize_imatrix("Q8_0", W_lm[r0:r1].to(dev), hd_lm, n_iter=2)
+            raw_lm_chunks.append(rc.cpu())
+        writer.write_bytes("output.weight", torch.cat(raw_lm_chunks, dim=0))
+    else:
+        H_lm_reg, H_lm_d, H_lm_eff = v9.qronos_regularize_hessian_pair(
+            H_lm, H_lm_fq, norm2_lm_fp, N_tok, alpha_off=0.02, percdamp=0.01, qronos_beta_max=0.45,
+        )
+        h_lm_cache = eng.prepare_projection_cache(H_lm_reg, (lm_head_fmt,))
+        raw_lm_chunks = []
+        for r0 in range(0, cfg.vocab_size, 4096):
+            r1 = min(cfg.vocab_size, r0 + 4096)
+            Wc = W_lm[r0:r1].to(dev, dtype=torch.float32)
+            C_t = Wc @ (H_lm_eff if H_lm_eff is not None else H_lm_reg)
+            rc, qc = v9.qronos_refine_projection(eng, lm_head_fmt, Wc, H_lm_reg, H_lm_d, C_t, h_cache=h_lm_cache, refine_passes=1)
+            rc, _, _ = v9.refit_superblock_d_inplace(lm_head_fmt, rc, qc, H_lm_reg, C_t, scale_passes=2, code_passes=1)
+            raw_lm_chunks.append(rc.cpu())
+        writer.write_bytes("output.weight", torch.cat(raw_lm_chunks, dim=0))
     writer.close()
     mgr.release_files(head_files)
     mgr.close()
 
     tot_min = (time.perf_counter() - t_all) / 60.0
-    print(f"\n[DONE] Agnes-3.1-Pro FiskQ V22.6 ({preset}) finished in {tot_min:.1f} min!", flush=True)
+    print(f"\n[DONE] {model_name} FiskQ V22.6 ({preset}) finished in {tot_min:.1f} min!", flush=True)
     for p_out in writer.paths:
         print(f"  -> {p_out} ({p_out.stat().st_size / (1024 ** 3):.2f} GiB)", flush=True)
     return writer.paths
+
+
+# ===========================================================================
+# 5.5. Pure-Python Split GGUF Reader + Strict Zero-Leak Blind KL Evaluator
+# ===========================================================================
+def _resolve_split_gguf_paths(path: Path) -> list[Path]:
+    """Resolves a single GGUF, a base stem before `-00001-of-0000N.gguf`, or any shard path."""
+    import re
+    if path.exists():
+        m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", path.name)
+        if m:
+            stem, total = m.group(1), int(m.group(3))
+            cands = [path.parent / f"{stem}-{i:05d}-of-{total:05d}.gguf" for i in range(1, total + 1)]
+            if all(c.exists() for c in cands):
+                return cands
+        return [path]
+    stem = path.with_suffix("").name
+    found = sorted(path.parent.glob(f"{stem}-*-of-*.gguf"))
+    if found:
+        return found
+    raise FileNotFoundError(f"Could not find GGUF file(s) matching {path}")
+
+
+def _skip_gguf_val(fp, vtype: int) -> None:
+    fixed = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    if vtype in fixed:
+        fp.seek(fixed[vtype], 1)
+    elif vtype == 8:
+        n = struct.unpack("<Q", fp.read(8))[0]
+        fp.seek(n, 1)
+    elif vtype == 9:
+        atype, cnt = struct.unpack("<IQ", fp.read(12))
+        if atype in fixed:
+            fp.seek(fixed[atype] * cnt, 1)
+        else:
+            for _ in range(cnt):
+                _skip_gguf_val(fp, atype)
+    else:
+        raise ValueError(f"Unsupported GGUF KV type {vtype}")
+
+
+class SplitGGUFReader:
+    """Zero-dependency pure-Python GGUF v3 reader supporting single & multi-split files + GPU unpack."""
+    def __init__(self, path: Path):
+        self.paths = _resolve_split_gguf_paths(path)
+        self.fps = [open(p, "rb") for p in self.paths]
+        self.tensors: dict[str, tuple[int, int, tuple[int, ...], int, int]] = {}
+        for si, fp in enumerate(self.fps):
+            magic = fp.read(4)
+            if magic != b"GGUF":
+                raise ValueError(f"Not a GGUF file: {self.paths[si]}")
+            ver, n_tensors, n_kv = struct.unpack("<IQQ", fp.read(20))
+            if ver not in (2, 3):
+                raise ValueError(f"Unsupported GGUF version {ver}")
+            for _ in range(n_kv):
+                klen = struct.unpack("<Q", fp.read(8))[0]
+                fp.seek(klen, 1)
+                vtype = struct.unpack("<I", fp.read(4))[0]
+                _skip_gguf_val(fp, vtype)
+            entries = []
+            for _ in range(n_tensors):
+                nlen = struct.unpack("<Q", fp.read(8))[0]
+                name = fp.read(nlen).decode("utf-8")
+                ndims = struct.unpack("<I", fp.read(4))[0]
+                dims = struct.unpack(f"<{ndims}Q", fp.read(8 * ndims))
+                gt, rel_off = struct.unpack("<IQ", fp.read(12))
+                nb = _tensor_nbytes(dims, gt)
+                entries.append((name, dims, gt, rel_off, nb))
+            data_start = _align32(fp.tell())
+            for name, dims, gt, rel_off, nb in entries:
+                self.tensors[name] = (si, data_start + rel_off, dims, gt, nb)
+
+    def read_tensor(
+        self,
+        name: str,
+        dev: torch.device,
+        eng: Any,
+        eng_q32: Any,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> torch.Tensor:
+        si, abs_off, dims_ggml, gt, nb = self.tensors[name]
+        fp = self.fps[si]
+        fp.seek(abs_off)
+        raw_np = np.frombuffer(fp.read(nb), dtype=np.uint8).copy()
+        shape_pt = tuple(int(d) for d in reversed(dims_ggml))
+        if gt == GGML_F32:
+            return torch.from_numpy(raw_np).view(torch.float32).reshape(shape_pt).to(dev, dtype=dtype)
+        if gt == GGML_F16:
+            return torch.from_numpy(raw_np).view(torch.float16).reshape(shape_pt).to(dev, dtype=dtype)
+        if gt == GGML_BF16:
+            return torch.from_numpy(raw_np).view(torch.bfloat16).reshape(shape_pt).to(dev, dtype=dtype)
+        fmt = GGML_TO_FMT[gt]
+        qk, bpb = GGML_SPEC[gt]
+        raw_t = torch.from_numpy(raw_np)
+        if qk == 32:
+            out = eng_q32.unpack_bf16(fmt, raw_t.to(dev), shape_pt)
+            return out.to(dtype=dtype) if dtype != torch.bfloat16 else out
+        # QK=256 K/I-quant: unpack in row chunks on GPU to keep peak VRAM low!
+        n_rows = int(math.prod(shape_pt[:-1])) if len(shape_pt) > 1 else 1
+        k_dim = shape_pt[-1]
+        raw_2d = raw_t.view(n_rows, k_dim // 256, bpb)
+        if n_rows <= 16384:
+            out = eng.unpack(fmt, raw_2d.to(dev)).to(dtype=dtype)
+            return out.reshape(shape_pt)
+        chunks = []
+        for r0 in range(0, n_rows, 8192):
+            r1 = min(n_rows, r0 + 8192)
+            chunks.append(eng.unpack(fmt, raw_2d[r0:r1].to(dev)).to(dtype=dtype).cpu())
+        return torch.cat(chunks, dim=0).reshape(shape_pt).to(dev)
+
+    def read_rows(
+        self,
+        name: str,
+        r0: int,
+        r1: int,
+        dev: torch.device,
+        eng: Any,
+        eng_q32: Any,
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> torch.Tensor:
+        """Reads a [r0:r1, K] slice of a 2D tensor without loading the entire 248K-row table into VRAM."""
+        si, abs_off, dims_ggml, gt, _ = self.tensors[name]
+        k_dim, _ = int(dims_ggml[0]), int(dims_ggml[1])
+        qk, bpb = GGML_SPEC[gt]
+        row_bytes = (k_dim // qk) * bpb
+        fp = self.fps[si]
+        fp.seek(abs_off + r0 * row_bytes)
+        n_rows = r1 - r0
+        raw_np = np.frombuffer(fp.read(n_rows * row_bytes), dtype=np.uint8).copy()
+        shape_pt = (n_rows, k_dim)
+        if gt == GGML_F32:
+            return torch.from_numpy(raw_np).view(torch.float32).reshape(shape_pt).to(dev, dtype=dtype)
+        if gt == GGML_F16:
+            return torch.from_numpy(raw_np).view(torch.float16).reshape(shape_pt).to(dev, dtype=dtype)
+        if gt == GGML_BF16:
+            return torch.from_numpy(raw_np).view(torch.bfloat16).reshape(shape_pt).to(dev, dtype=dtype)
+        fmt = GGML_TO_FMT[gt]
+        raw_t = torch.from_numpy(raw_np)
+        if qk == 32:
+            out = eng_q32.unpack_bf16(fmt, raw_t.to(dev), shape_pt)
+            return out.to(dtype=dtype) if dtype != torch.bfloat16 else out
+        raw_2d = raw_t.view(n_rows, k_dim // 256, bpb).to(dev)
+        return eng.unpack(fmt, raw_2d).to(dtype=dtype)
+
+    def close(self) -> None:
+        for fp in self.fps:
+            fp.close()
+        self.fps.clear()
+
+
+def build_blind_eval_tokens(tok: Any, n_per_domain: int = 8, seq_len: int = 512) -> dict[str, torch.Tensor]:
+    """
+    Strictly held-out blind evaluation sets (ZERO overlap with Stage 1 train rows idx>=64!):
+      - `fineweb_blind`: HuggingFaceFW/fineweb-edu sample-10BT rows idx < 32
+      - `wikitext_blind`: Salesforce/wikitext wikitext-2-raw-v1 test split (blind OOD)
+    """
+    from datasets import load_dataset
+    splits: dict[str, torch.Tensor] = {}
+
+    # 1. Held-out FineWeb-Edu prefix (idx < 32; Stage 1 strictly starts at idx >= 64)
+    fw_ids: list[int] = []
+    ds_fw = load_dataset("HuggingFaceFW/fineweb-edu", "sample-10BT", split="train", streaming=True)
+    for idx, row in enumerate(ds_fw):
+        if idx >= 32:
+            break
+        txt = str(row.get("text", "")).strip()
+        if len(txt) < 200:
+            continue
+        fw_ids.extend(tok.encode(txt, add_special_tokens=False))
+        fw_ids.append(248044)
+        if len(fw_ids) >= n_per_domain * seq_len:
+            break
+    if len(fw_ids) >= n_per_domain * seq_len:
+        splits["fineweb_blind"] = torch.tensor(fw_ids[:n_per_domain * seq_len], dtype=torch.long).view(n_per_domain, seq_len)
+
+    # 2. Blind OOD WikiText-2 test split
+    try:
+        wt_ids: list[int] = []
+        ds_wt = load_dataset("Salesforce/wikitext", "wikitext-2-raw-v1", split="test")
+        joined = "\n".join(str(r["text"]) for r in ds_wt if str(r.get("text", "")).strip())
+        wt_ids = tok.encode(joined, add_special_tokens=False)
+        if len(wt_ids) >= n_per_domain * seq_len:
+            splits["wikitext_blind"] = torch.tensor(wt_ids[:n_per_domain * seq_len], dtype=torch.long).view(n_per_domain, seq_len)
+    except Exception as e:
+        print(f"[EvalKL] Warning: could not load blind WikiText-2 test split: {e}", flush=True)
+
+    if not splits:
+        raise RuntimeError("Could not build any blind evaluation splits!")
+    return splits
+
+
+@torch.no_grad()
+def _gather_ple_for_ids_from_local_gguf(
+    ple_gguf: Path,
+    eval_ids: torch.Tensor,
+    ple_meta: dict[str, list[int]],
+    cfg: Agnes31Config,
+) -> torch.Tensor:
+    """Fast <2s unique BF16 PLE row gather directly from local lossless BF16 PLE GGUF."""
+    rdr = SplitGGUFReader(ple_gguf)
+    si, abs_off, dims_ggml, gt, _ = rdr.tensors["per_layer_token_embd.weight"]
+    assert gt == GGML_BF16, f"PLE GGUF must be BF16 (30), got {gt}"
+    hdim = int(dims_ggml[0])
+    ng_ids = _compute_ple_ngram_ids(
+        eval_ids, ple_meta["layer_multipliers"], ple_meta["head_vocab_sizes"], ple_meta["head_offsets"],
+        ngram_size=cfg.ngram_size, heads_per_ngram=cfg.heads_per_ngram, eos_token_id=cfg.eos_token_id,
+    )
+    uniq, inv = torch.unique(ng_ids.reshape(-1), return_inverse=True)
+    U = int(uniq.numel())
+    emb_uniq = torch.empty((U, hdim), dtype=torch.bfloat16)
+    row_bytes = hdim * 2
+    fp = rdr.fps[si]
+    u_list = uniq.tolist()
+    for i, ridx in enumerate(u_list):
+        fp.seek(abs_off + int(ridx) * row_bytes)
+        raw = np.frombuffer(fp.read(row_bytes), dtype=np.uint8).copy()
+        emb_uniq[i] = torch.from_numpy(raw).view(torch.bfloat16)
+    rdr.close()
+    N, T, H = ng_ids.shape
+    return emb_uniq[inv].view(N, T, H * hdim).contiguous()
+
+
+@torch.no_grad()
+def evaluate_gguf_blind_kl(
+    repo_id: str,
+    gguf_path: Path,
+    cache_root: Path,
+    n_per_domain: int = 8,
+    seq_len: int = 512,
+    local_model_dir: Path | None = None,
+    ple_bf16_gguf: Path | None = None,
+) -> dict[str, Any]:
+    """
+    Post-build zero-leak Blind KL & PPL Evaluator (strictly disjoint from Stage 1 calibration!).
+    - Computes exact BF16 teacher top-256 log-probs + tail mass + exact teacher PPL ONCE and caches
+      `blind_eval_teacher.pt` (~18 MB) in `cache_root`.
+    - Subsequent tiers evaluate ONLY the quantized split GGUF (~60-90s, ZERO HF downloads!).
+    """
+    from huggingface_hub import hf_hub_download
+    import nvrtc_qk32 as qk32
+    import sm120_deltanet as dn
+    import sm120_gguf_qwen4_formats as q4f
+
+    t0 = time.perf_counter()
+    dev = torch.device("cuda:0")
+    dn._SM120DeltaNetKernels.get(dev)
+    eng = q4f.SM120Qwen4FormatEngine(dev)
+    eng_q32 = qk32.NVRTCQK32Engine.get(dev)
+
+    cache_root.mkdir(parents=True, exist_ok=True)
+    if local_model_dir is not None and (local_model_dir / "config.json").exists():
+        cfg_path = str(local_model_dir / "config.json")
+        idx_path = str(local_model_dir / "model.safetensors.index.json")
+        tok_src = str(local_model_dir)
+    else:
+        cfg_path = hf_hub_download(repo_id, "config.json", cache_dir=str(cache_root / "meta"))
+        idx_path = hf_hub_download(repo_id, "model.safetensors.index.json", cache_dir=str(cache_root / "meta"))
+        tok_src = repo_id
+    cfg = Agnes31Config(json.loads(Path(cfg_path).read_text(encoding="utf-8")))
+    wm: dict[str, str] = json.loads(Path(idx_path).read_text(encoding="utf-8"))["weight_map"]
+    tok, _ = _load_tokenizer_metadata(tok_src, cache_root / "meta")
+
+    eval_tok_pt = cache_root / "blind_eval_tokens.pt"
+    if eval_tok_pt.exists():
+        eval_splits: dict[str, torch.Tensor] = torch.load(eval_tok_pt, map_location="cpu", weights_only=True)
+    else:
+        eval_splits = build_blind_eval_tokens(tok, n_per_domain=n_per_domain, seq_len=seq_len)
+        torch.save(eval_splits, eval_tok_pt)
+
+    domain_names = sorted(eval_splits.keys())
+    all_ids = torch.cat([eval_splits[k] for k in domain_names], dim=0)  # [N_tot, T]
+    dom_slices: dict[str, tuple[int, int]] = {}
+    cur = 0
+    for k in domain_names:
+        n_k = int(eval_splits[k].shape[0])
+        dom_slices[k] = (cur, cur + n_k)
+        cur += n_k
+    N_tot, T = all_ids.shape
+    mb = min(4, N_tot)
+    D, hc = cfg.hidden_size, cfg.hc_count
+    cos_rope, sin_rope = _yarn_rope_cos_sin(T, cfg, dev)
+
+    # 1. Gather or load BF16 PLE embeddings for blind eval tokens (cached once!)
+    eval_ple_pt = cache_root / "blind_eval_ple.pt"
+    if eval_ple_pt.exists():
+        ck_p = torch.load(eval_ple_pt, map_location="cpu", weights_only=False)
+        ple_eval_cpu = ck_p["ple_emb"]
+    else:
+        calib_ple_pt = cache_root / "ple_calib_cache.pt"
+        if ple_bf16_gguf is not None and ple_bf16_gguf.exists() and calib_ple_pt.exists():
+            ple_meta = torch.load(calib_ple_pt, map_location="cpu", weights_only=False)["ple_meta"]
+            print(f"[EvalKL] Gathering blind-eval BF16 PLE rows directly from {ple_bf16_gguf.name}...", flush=True)
+            ple_eval_cpu = _gather_ple_for_ids_from_local_gguf(ple_bf16_gguf, all_ids, ple_meta, cfg)
+        else:
+            eval_ple_work = cache_root / "_eval_ple_tmp"
+            ple_eval_cpu, ple_meta = stream_gather_ple_calib(
+                repo_id, wm, all_ids, cfg, eval_ple_work,
+                keep_shards=False, local_model_dir=local_model_dir, export_ple_bf16=None,
+            )
+        torch.save({"ple_emb": ple_eval_cpu, "shape": tuple(all_ids.shape)}, eval_ple_pt)
+
+    # 2. Compute or load exact BF16 Teacher top-256 log-probs + tail mass + exact NLL (cached once!)
+    teacher_pt = cache_root / "blind_eval_teacher.pt"
+    if teacher_pt.exists():
+        t_cache = torch.load(teacher_pt, map_location="cpu", weights_only=True)
+        print(f"[EvalKL] Loaded cached BF16 teacher blind eval logits ({teacher_pt.name})", flush=True)
+    else:
+        print(f"[EvalKL] Computing BF16 teacher blind eval reference ({N_tot} seqs x {T} tok, cached for all tiers)...", flush=True)
+        mgr = ShardStreamManager(repo_id, wm, cache_root / "_eval_shard_tmp", keep_shards=False, local_model_dir=local_model_dir)
+        def _lkeys(il: int) -> list[str]:
+            pr = f"model.language_model.layers.{il}."
+            return [k for k in wm if k.startswith(pr) and "ngram_embedding.shard_" not in k]
+        lfiles = [set(wm[k] for k in _lkeys(il)) for il in range(cfg.num_hidden_layers)]
+        emb_f = wm["model.language_model.embed_tokens.weight"]
+        head_fs = {
+            wm["lm_head.weight"],
+            wm["model.language_model.hyper_connection_mixer.hc_norm.weight"],
+            wm["model.language_model.hyper_connection_mixer.input_mix_weight_down.weight"],
+            wm["model.language_model.hyper_connection_mixer.input_mix_weight_up.weight"],
+        }
+        last_u: dict[str, int] = {emb_f: -1}
+        for il, fs in enumerate(lfiles):
+            for fn in fs:
+                last_u[fn] = il
+        for fn in head_fs:
+            last_u[fn] = cfg.num_hidden_layers
+
+        mgr.prefetch_files({emb_f} | lfiles[0])
+        W_emb = mgr.get_tensor("model.language_model.embed_tokens.weight", "cpu", torch.bfloat16)
+        x0 = F.embedding(all_ids, W_emb)
+        res_t = x0.unsqueeze(2).expand(N_tot, T, hc, D).reshape(N_tot, T, hc * D).contiguous()
+        del W_emb, x0
+        if last_u.get(emb_f, 999) <= -1:
+            mgr.release_files({emb_f})
+
+        for il in range(cfg.num_hidden_layers):
+            mgr.prefetch_files(lfiles[il + 1] if il + 1 < cfg.num_hidden_layers else head_fs)
+            pr = f"model.language_model.layers.{il}."
+            is_lin = cfg.is_linear(il)
+            if il == cfg.ple_layer_0idx:
+                ple_w = {
+                    "key_proj": mgr.get_tensor(pr + "ple.key_proj.weight", dev, torch.bfloat16),
+                    "value_proj": mgr.get_tensor(pr + "ple.value_proj.weight", dev, torch.bfloat16),
+                    "norm_key": mgr.get_tensor(pr + "ple.norm_key.weight", dev, torch.float32),
+                    "norm_query": mgr.get_tensor(pr + "ple.norm_query.weight", dev, torch.float32),
+                    "norm_conv": mgr.get_tensor(pr + "ple.norm_conv.weight", dev, torch.float32),
+                    "conv1d": mgr.get_tensor(pr + "ple.conv1d.weight", dev, torch.float16),
+                }
+                for s0 in range(0, N_tot, mb):
+                    s1 = min(N_tot, s0 + mb)
+                    res_t[s0:s1].copy_(_ple_forward(res_t[s0:s1].to(dev), ple_eval_cpu[s0:s1].to(dev), ple_w, cfg).cpu())
+                del ple_w
+            hc_an = mgr.get_tensor(pr + "attn_hyper_connection.hc_norm.weight", dev, torch.float32)
+            hc_ad = mgr.get_tensor(pr + "attn_hyper_connection.input_mix_weight_down.weight", dev, torch.bfloat16)
+            hc_au = mgr.get_tensor(pr + "attn_hyper_connection.input_mix_weight_up.weight", dev, torch.bfloat16)
+            hc_ai = mgr.get_tensor(pr + "attn_hyper_connection.block_inject_weight.weight", dev, torch.bfloat16)
+            if is_lin:
+                aw = {
+                    "in_proj_qkv": mgr.get_tensor(pr + "linear_attn.in_proj_qkv.weight", dev, torch.bfloat16),
+                    "in_proj_z": mgr.get_tensor(pr + "linear_attn.in_proj_z.weight", dev, torch.bfloat16),
+                    "in_proj_a": mgr.get_tensor(pr + "linear_attn.in_proj_a.weight", dev, torch.bfloat16),
+                    "in_proj_b": mgr.get_tensor(pr + "linear_attn.in_proj_b.weight", dev, torch.bfloat16),
+                    "conv1d": mgr.get_tensor(pr + "linear_attn.conv1d.weight", dev, torch.float32),
+                    "dt_bias": mgr.get_tensor(pr + "linear_attn.dt_bias", dev, torch.float32),
+                    "A_log": mgr.get_tensor(pr + "linear_attn.A_log", dev, torch.float32),
+                    "norm": mgr.get_tensor(pr + "linear_attn.norm.weight", dev, torch.float32),
+                    "out_proj": mgr.get_tensor(pr + "linear_attn.out_proj.weight", dev, torch.bfloat16),
+                }
+            else:
+                aw = {
+                    "q_proj": mgr.get_tensor(pr + "self_attn.q_proj.weight", dev, torch.bfloat16),
+                    "k_proj": mgr.get_tensor(pr + "self_attn.k_proj.weight", dev, torch.bfloat16),
+                    "v_proj": mgr.get_tensor(pr + "self_attn.v_proj.weight", dev, torch.bfloat16),
+                    "o_proj": mgr.get_tensor(pr + "self_attn.o_proj.weight", dev, torch.bfloat16),
+                    "q_norm": mgr.get_tensor(pr + "self_attn.q_norm.weight", dev, torch.float32),
+                    "k_norm": mgr.get_tensor(pr + "self_attn.k_norm.weight", dev, torch.float32),
+                }
+            for s0 in range(0, N_tot, mb):
+                s1 = min(N_tot, s0 + mb)
+                r_s = res_t[s0:s1].to(dev)
+                mx, ij, _ = _hc_mix(r_s, hc_an, hc_ad, hc_au, hc_ai, cfg)
+                ao = _gdn_forward(mx, aw, cfg) if is_lin else _qsa_forward(mx, aw, cos_rope, sin_rope, cfg)
+                res_t[s0:s1].copy_(_hc_combine(r_s, ao, ij, cfg).cpu())
+            del aw, hc_an, hc_ad, hc_au, hc_ai
+
+            hc_fn = mgr.get_tensor(pr + "mlp_hyper_connection.hc_norm.weight", dev, torch.float32)
+            hc_fd = mgr.get_tensor(pr + "mlp_hyper_connection.input_mix_weight_down.weight", dev, torch.bfloat16)
+            hc_fu = mgr.get_tensor(pr + "mlp_hyper_connection.input_mix_weight_up.weight", dev, torch.bfloat16)
+            hc_fi = mgr.get_tensor(pr + "mlp_hyper_connection.block_inject_weight.weight", dev, torch.bfloat16)
+            wr = mgr.get_tensor(pr + "mlp.gate.weight", dev, torch.float32)
+            wgu = mgr.get_tensor(pr + "mlp.experts.gate_up_proj", dev, torch.bfloat16)
+            wdn = mgr.get_tensor(pr + "mlp.experts.down_proj", dev, torch.bfloat16)
+            wsg = mgr.get_tensor(pr + "mlp.shared_expert.gate_proj.weight", dev, torch.bfloat16)
+            wsu = mgr.get_tensor(pr + "mlp.shared_expert.up_proj.weight", dev, torch.bfloat16)
+            wsd = mgr.get_tensor(pr + "mlp.shared_expert.down_proj.weight", dev, torch.bfloat16)
+            wsgate = mgr.get_tensor(pr + "mlp.shared_expert_gate.weight", dev, torch.float32)
+            for s0 in range(0, N_tot, mb):
+                s1 = min(N_tot, s0 + mb)
+                r_s = res_t[s0:s1].to(dev)
+                mx, ij, _ = _hc_mix(r_s, hc_fn, hc_fd, hc_fu, hc_fi, cfg)
+                yo, _, _ = _moe_forward_batched(mx.reshape(-1, D), wr, wgu, wdn, wsg, wsu, wsd, wsgate, cfg)
+                res_t[s0:s1].copy_(_hc_combine(r_s, yo.view(s1 - s0, T, D), ij, cfg).cpu())
+            del hc_fn, hc_fd, hc_fu, hc_fi, wr, wgu, wdn, wsg, wsu, wsd, wsgate
+            torch.cuda.empty_cache()
+            mgr.release_files({fn for fn in lfiles[il] if last_u.get(fn, 999) <= il})
+            if (il + 1) % 8 == 0 or il == cfg.num_hidden_layers - 1:
+                print(f"  [EvalKL Teacher] Layer {il + 1}/{cfg.num_hidden_layers} ({time.perf_counter() - t0:.1f}s)", flush=True)
+
+        ohc_n = mgr.get_tensor("model.language_model.hyper_connection_mixer.hc_norm.weight", dev, torch.float32)
+        ohc_d = mgr.get_tensor("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", dev, torch.bfloat16)
+        ohc_u = mgr.get_tensor("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", dev, torch.bfloat16)
+        W_lm = mgr.get_tensor("lm_head.weight", dev, torch.bfloat16)
+        h_fin = torch.empty((N_tot, T, D), dtype=torch.bfloat16)
+        for s0 in range(0, N_tot, mb):
+            s1 = min(N_tot, s0 + mb)
+            hf, _, _ = _hc_mix(res_t[s0:s1].to(dev), ohc_n, ohc_d, ohc_u, None, cfg)
+            h_fin[s0:s1].copy_(hf.cpu())
+        # Compute exact top-256 log-probs + tail mass + target NLL on next-token positions [:, :-1]
+        h_flat = h_fin[:, :-1, :].reshape(-1, D)
+        tgt_flat = all_ids[:, 1:].reshape(-1)
+        M_pos = int(h_flat.shape[0])
+        K_top = 256
+        top_idx = torch.empty((M_pos, K_top), dtype=torch.int32)
+        top_logp = torch.empty((M_pos, K_top), dtype=torch.float32)
+        tail_p = torch.empty((M_pos,), dtype=torch.float32)
+        t_nll = torch.empty((M_pos,), dtype=torch.float32)
+        for c0 in range(0, M_pos, 256):
+            c1 = min(M_pos, c0 + 256)
+            lg = F.linear(h_flat[c0:c1].to(dev), W_lm).float()
+            lp = F.log_softmax(lg, dim=-1)
+            tv, ti = torch.topk(lp, K_top, dim=-1)
+            top_idx[c0:c1].copy_(ti.to(torch.int32).cpu())
+            top_logp[c0:c1].copy_(tv.cpu())
+            mass = tv.exp().sum(dim=-1)
+            tail_p[c0:c1].copy_((1.0 - mass).clamp_min(1e-12).cpu())
+            tgt_c = tgt_flat[c0:c1].to(dev)
+            t_nll[c0:c1].copy_((-lp.gather(-1, tgt_c[:, None]).squeeze(-1)).cpu())
+        del W_lm, ohc_n, ohc_d, ohc_u, res_t, h_fin
+        mgr.release_files(head_fs)
+        mgr.close()
+        torch.cuda.empty_cache()
+        t_cache = {"top_idx": top_idx, "top_logp": top_logp, "tail_p": tail_p, "t_nll": t_nll}
+        torch.save(t_cache, teacher_pt)
+        print(f"[EvalKL] Saved BF16 teacher blind reference -> {teacher_pt} ({time.perf_counter() - t0:.1f}s)", flush=True)
+
+    # 3. Stream Quantized GGUF Layer-by-Layer and Score Exact Blind KL & ΔPPL!
+    t_q0 = time.perf_counter()
+    rdr = SplitGGUFReader(gguf_path)
+    print(f"[EvalKL] Evaluating {len(rdr.paths)} GGUF file(s): {rdr.paths[0].name}...", flush=True)
+
+    # Gather token_embd rows for unique eval token IDs (zero 248K-row VRAM allocation)
+    uniq_toks, inv_toks = torch.unique(all_ids.reshape(-1), return_inverse=True)
+    W_emb_all = torch.empty((cfg.vocab_size, D), dtype=torch.bfloat16)
+    for r0 in range(0, cfg.vocab_size, 8192):
+        r1 = min(cfg.vocab_size, r0 + 8192)
+        W_emb_all[r0:r1].copy_(rdr.read_rows("token_embd.weight", r0, r1, dev, eng, eng_q32, torch.bfloat16).cpu())
+    x0_q = F.embedding(all_ids, W_emb_all)
+    res_q = x0_q.unsqueeze(2).expand(N_tot, T, hc, D).reshape(N_tot, T, hc * D).contiguous()
+    del W_emb_all, x0_q, uniq_toks, inv_toks
+
+    nk, nv, dk = cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_key_head_dim
+    conv_dim = 2 * nk * dk + nv * dk
+    for il in range(cfg.num_hidden_layers):
+        is_lin = cfg.is_linear(il)
+        if il == cfg.ple_layer_0idx:
+            ple_w = {
+                "key_proj": rdr.read_tensor(f"blk.{il}.ple_key.weight", dev, eng, eng_q32, torch.bfloat16),
+                "value_proj": rdr.read_tensor(f"blk.{il}.ple_value.weight", dev, eng, eng_q32, torch.bfloat16),
+                "norm_key": rdr.read_tensor(f"blk.{il}.ple_norm_key.weight", dev, eng, eng_q32, torch.float32) - 1.0,
+                "norm_query": rdr.read_tensor(f"blk.{il}.ple_norm_query.weight", dev, eng, eng_q32, torch.float32) - 1.0,
+                "norm_conv": rdr.read_tensor(f"blk.{il}.ple_norm_conv.weight", dev, eng, eng_q32, torch.float32) - 1.0,
+                "conv1d": rdr.read_tensor(f"blk.{il}.ple_conv1d.weight", dev, eng, eng_q32, torch.float16).unsqueeze(1),
+            }
+            for s0 in range(0, N_tot, mb):
+                s1 = min(N_tot, s0 + mb)
+                res_q[s0:s1].copy_(_ple_forward(res_q[s0:s1].to(dev), ple_eval_cpu[s0:s1].to(dev), ple_w, cfg).cpu())
+            del ple_w
+
+        hc_an = rdr.read_tensor(f"blk.{il}.hc_attn_norm.weight", dev, eng, eng_q32, torch.float32) - 1.0
+        hc_adi = rdr.read_tensor(f"blk.{il}.hc_attn_down_inject.weight", dev, eng, eng_q32, torch.bfloat16)
+        hc_ad, hc_ai = hc_adi[:cfg.hc_lowrank], hc_adi[cfg.hc_lowrank:]
+        hc_au = rdr.read_tensor(f"blk.{il}.hc_attn_up.weight", dev, eng, eng_q32, torch.bfloat16)
+        if is_lin:
+            qkvz = rdr.read_tensor(f"blk.{il}.attn_qkv_gate.weight", dev, eng, eng_q32, torch.bfloat16)
+            ba = rdr.read_tensor(f"blk.{il}.ssm_beta_alpha.weight", dev, eng, eng_q32, torch.bfloat16)
+            ssm_a = rdr.read_tensor(f"blk.{il}.ssm_a", dev, eng, eng_q32, torch.float32)
+            aw = {
+                "in_proj_qkv": qkvz[:conv_dim],
+                "in_proj_z": qkvz[conv_dim:],
+                "in_proj_b": ba[:nv],
+                "in_proj_a": ba[nv:],
+                "conv1d": rdr.read_tensor(f"blk.{il}.ssm_conv1d.weight", dev, eng, eng_q32, torch.float32).unsqueeze(1),
+                "dt_bias": rdr.read_tensor(f"blk.{il}.ssm_dt.bias", dev, eng, eng_q32, torch.float32),
+                "A_log": torch.log((-ssm_a).clamp_min(1e-30)),
+                "norm": rdr.read_tensor(f"blk.{il}.ssm_norm.weight", dev, eng, eng_q32, torch.float32),
+                "out_proj": rdr.read_tensor(f"blk.{il}.ssm_out.weight", dev, eng, eng_q32, torch.bfloat16),
+            }
+            del qkvz, ba, ssm_a
+        else:
+            aw = {
+                "q_proj": rdr.read_tensor(f"blk.{il}.attn_q.weight", dev, eng, eng_q32, torch.bfloat16),
+                "k_proj": rdr.read_tensor(f"blk.{il}.attn_k.weight", dev, eng, eng_q32, torch.bfloat16),
+                "v_proj": rdr.read_tensor(f"blk.{il}.attn_v.weight", dev, eng, eng_q32, torch.bfloat16),
+                "o_proj": rdr.read_tensor(f"blk.{il}.attn_output.weight", dev, eng, eng_q32, torch.bfloat16),
+                "q_norm": rdr.read_tensor(f"blk.{il}.attn_q_norm.weight", dev, eng, eng_q32, torch.float32) - 1.0,
+                "k_norm": rdr.read_tensor(f"blk.{il}.attn_k_norm.weight", dev, eng, eng_q32, torch.float32) - 1.0,
+            }
+        for s0 in range(0, N_tot, mb):
+            s1 = min(N_tot, s0 + mb)
+            r_s = res_q[s0:s1].to(dev)
+            mx, ij, _ = _hc_mix(r_s, hc_an, hc_ad, hc_au, hc_ai, cfg)
+            ao = _gdn_forward(mx, aw, cfg) if is_lin else _qsa_forward(mx, aw, cos_rope, sin_rope, cfg)
+            res_q[s0:s1].copy_(_hc_combine(r_s, ao, ij, cfg).cpu())
+        del aw, hc_an, hc_adi, hc_ad, hc_au, hc_ai
+
+        hc_fn = rdr.read_tensor(f"blk.{il}.hc_ffn_norm.weight", dev, eng, eng_q32, torch.float32) - 1.0
+        hc_fdi = rdr.read_tensor(f"blk.{il}.hc_ffn_down_inject.weight", dev, eng, eng_q32, torch.bfloat16)
+        hc_fd, hc_fi = hc_fdi[:cfg.hc_lowrank], hc_fdi[cfg.hc_lowrank:]
+        hc_fu = rdr.read_tensor(f"blk.{il}.hc_ffn_up.weight", dev, eng, eng_q32, torch.bfloat16)
+        wr = rdr.read_tensor(f"blk.{il}.ffn_gate_inp.weight", dev, eng, eng_q32, torch.float32)
+        wg_e = rdr.read_tensor(f"blk.{il}.ffn_gate_exps.weight", dev, eng, eng_q32, torch.bfloat16)
+        wu_e = rdr.read_tensor(f"blk.{il}.ffn_up_exps.weight", dev, eng, eng_q32, torch.bfloat16)
+        wgu = torch.cat([wg_e, wu_e], dim=1).contiguous()
+        del wg_e, wu_e
+        wdn = rdr.read_tensor(f"blk.{il}.ffn_down_exps.weight", dev, eng, eng_q32, torch.bfloat16)
+        wsg = rdr.read_tensor(f"blk.{il}.ffn_gate_shexp.weight", dev, eng, eng_q32, torch.bfloat16)
+        wsu = rdr.read_tensor(f"blk.{il}.ffn_up_shexp.weight", dev, eng, eng_q32, torch.bfloat16)
+        wsd = rdr.read_tensor(f"blk.{il}.ffn_down_shexp.weight", dev, eng, eng_q32, torch.bfloat16)
+        wsgate = rdr.read_tensor(f"blk.{il}.ffn_gate_inp_shexp.weight", dev, eng, eng_q32, torch.float32).unsqueeze(0)
+        for s0 in range(0, N_tot, mb):
+            s1 = min(N_tot, s0 + mb)
+            r_s = res_q[s0:s1].to(dev)
+            mx, ij, _ = _hc_mix(r_s, hc_fn, hc_fd, hc_fu, hc_fi, cfg)
+            yo, _, _ = _moe_forward_batched(mx.reshape(-1, D), wr, wgu, wdn, wsg, wsu, wsd, wsgate, cfg)
+            res_q[s0:s1].copy_(_hc_combine(r_s, yo.view(s1 - s0, T, D), ij, cfg).cpu())
+        del hc_fn, hc_fdi, hc_fd, hc_fu, hc_fi, wr, wgu, wdn, wsg, wsu, wsd, wsgate
+        torch.cuda.empty_cache()
+        if (il + 1) % 12 == 0 or il == cfg.num_hidden_layers - 1:
+            print(f"  [EvalKL Quant] Layer {il + 1}/{cfg.num_hidden_layers} ({time.perf_counter() - t_q0:.1f}s)", flush=True)
+
+    ohc_n = rdr.read_tensor("output_hc_norm.weight", dev, eng, eng_q32, torch.float32) - 1.0
+    ohc_d = rdr.read_tensor("output_hc_down.weight", dev, eng, eng_q32, torch.bfloat16)
+    ohc_u = rdr.read_tensor("output_hc_up.weight", dev, eng, eng_q32, torch.bfloat16)
+    h_qfin = torch.empty((N_tot, T, D), dtype=torch.bfloat16)
+    for s0 in range(0, N_tot, mb):
+        s1 = min(N_tot, s0 + mb)
+        hq, _, _ = _hc_mix(res_q[s0:s1].to(dev), ohc_n, ohc_d, ohc_u, None, cfg)
+        h_qfin[s0:s1].copy_(hq.cpu())
+    del res_q, ohc_n, ohc_d, ohc_u
+
+    # Unpack output.weight in chunks onto CPU/GPU to fit 16 GB GPUs cleanly
+    W_lm_q = torch.empty((cfg.vocab_size, D), dtype=torch.bfloat16)
+    for r0 in range(0, cfg.vocab_size, 8192):
+        r1 = min(cfg.vocab_size, r0 + 8192)
+        W_lm_q[r0:r1].copy_(rdr.read_rows("output.weight", r0, r1, dev, eng, eng_q32, torch.bfloat16).cpu())
+    rdr.close()
+    W_lm_q = W_lm_q.to(dev)
+
+    hq_flat = h_qfin[:, :-1, :].reshape(-1, D)
+    tgt_flat = all_ids[:, 1:].reshape(-1)
+    M_pos = int(hq_flat.shape[0])
+    top_idx = t_cache["top_idx"]
+    top_logp = t_cache["top_logp"]
+    tail_p = t_cache["tail_p"]
+    t_nll = t_cache["t_nll"]
+
+    kl_arr = torch.empty((M_pos,), dtype=torch.float32)
+    q_nll = torch.empty((M_pos,), dtype=torch.float32)
+    top1_ok = torch.empty((M_pos,), dtype=torch.float32)
+    for c0 in range(0, M_pos, 256):
+        c1 = min(M_pos, c0 + 256)
+        lg = F.linear(hq_flat[c0:c1].to(dev), W_lm_q).float()
+        lp = F.log_softmax(lg, dim=-1)
+        ti = top_idx[c0:c1].long().to(dev)
+        tlp = top_logp[c0:c1].to(dev)
+        tp = tlp.exp()
+        qlp = lp.gather(-1, ti)
+        q_tail = (1.0 - qlp.exp().sum(dim=-1)).clamp_min(1e-12)
+        p_tail = tail_p[c0:c1].to(dev)
+        kl_c = (tp * (tlp - qlp)).sum(dim=-1) + p_tail * (p_tail.log() - q_tail.log())
+        kl_arr[c0:c1].copy_(kl_c.clamp_min(0.0).cpu())
+        tgt_c = tgt_flat[c0:c1].to(dev)
+        q_nll[c0:c1].copy_((-lp.gather(-1, tgt_c[:, None]).squeeze(-1)).cpu())
+        top1_ok[c0:c1].copy_((lp.argmax(dim=-1) == ti[:, 0]).float().cpu())
+    del W_lm_q
+    torch.cuda.empty_cache()
+
+    pos_per_seq = T - 1
+    results: dict[str, Any] = {"gguf": str(gguf_path), "domains": {}}
+    kls = []
+    print("\n================ BLIND KL EVALUATION ================", flush=True)
+    for dname in domain_names:
+        s0, s1 = dom_slices[dname]
+        p0, p1 = s0 * pos_per_seq, s1 * pos_per_seq
+        d_kl = float(kl_arr[p0:p1].mean().item())
+        d_tppl = float(math.exp(min(20.0, float(t_nll[p0:p1].mean().item()))))
+        d_qppl = float(math.exp(min(20.0, float(q_nll[p0:p1].mean().item()))))
+        d_top1 = float(top1_ok[p0:p1].mean().item()) * 100.0
+        results["domains"][dname] = {
+            "kl": round(d_kl, 6),
+            "teacher_ppl": round(d_tppl, 4),
+            "quant_ppl": round(d_qppl, 4),
+            "delta_ppl": round(d_qppl - d_tppl, 4),
+            "top1_agree_pct": round(d_top1, 2),
+        }
+        kls.append(d_kl)
+        print(
+            f"  {dname:15s} | KL={d_kl:.5f} | PPL={d_qppl:.3f} (ref {d_tppl:.3f}, dPPL={d_qppl - d_tppl:+.3f}) | Top1={d_top1:.2f}%",
+            flush=True,
+        )
+    mean_kl = sum(kls) / max(1, len(kls))
+    results["mean_blind_kl"] = round(mean_kl, 6)
+    results["eval_seconds"] = round(time.perf_counter() - t_q0, 1)
+    print(f"  MEAN BLIND KL   | {mean_kl:.5f} ({results['eval_seconds']:.1f}s)", flush=True)
+    print("=====================================================\n", flush=True)
+
+    rep_path = gguf_path.with_suffix(".eval_kl.json")
+    rep_path.write_text(json.dumps(results, indent=2), encoding="utf-8")
+    print(f"[EvalKL] Wrote report -> {rep_path}", flush=True)
+    return results
 
 
 # ===========================================================================
@@ -1915,14 +2594,18 @@ def run_self_test() -> None:
     qsa_out = _qsa_forward(mixed, qsa_w, cos, sin, cfg)
     assert qsa_out.shape == (B, T, D) and qsa_out.isfinite().all()
 
-    # 2. Test ResumableSplitGGUFWriter (2-split roundtrip + exact header structure!)
+    # 2. Test ResumableSplitGGUFWriter + SplitGGUFReader roundtrip across ALL 7 presets!
+    for pname in PRESET_CONFIG:
+        p_plan = build_agnes31_tensor_plan(cfg, pname)
+        assert len(p_plan) > 20, f"Empty plan for preset {pname}"
+
     plan = build_agnes31_tensor_plan(cfg, "near-lossless")
     ple_meta = {
         "layer_multipliers": [23703573157769, 20109073645365, 8052911324071],
         "head_offsets": [i * 1000 for i in range(16)],
         "head_vocab_sizes": [1000] * 16,
     }
-    kvs = build_agnes31_kv_list(cfg, ple_meta, {}, "NearLossless", 23)
+    kvs = build_agnes31_kv_list(cfg, ple_meta, {}, "NearLossless", 30)
     with tempfile.TemporaryDirectory() as td:
         out_p = Path(td) / "agnes31_test.gguf"
         wr = ResumableSplitGGUFWriter(out_p, plan, kvs, split_count=2, resume=False)
@@ -1934,23 +2617,39 @@ def run_self_test() -> None:
         # Re-open in resume mode and verify size stability
         wr2 = ResumableSplitGGUFWriter(out_p, plan, kvs, split_count=2, resume=True)
         wr2.close()
-    print("[PASS] Agnes-3.1-Pro standalone forward (HC+PLE+GDN+QSA+MoE) + 2-split ResumableGGUFWriter verified!", flush=True)
+        # Verify SplitGGUFReader reads ALL tensors across both splits & unpacks on GPU
+        rdr = SplitGGUFReader(out_p)
+        assert len(rdr.tensors) == len(plan), f"Reader tensor count mismatch: {len(rdr.tensors)} vs {len(plan)}"
+        t_emb = rdr.read_rows("token_embd.weight", 0, 16, dev, eng, eng_q32, torch.bfloat16)
+        assert t_emb.shape == (16, cfg.hidden_size)
+        t_g = rdr.read_tensor("blk.0.ffn_gate_exps.weight", dev, eng, eng_q32, torch.bfloat16)
+        assert t_g.shape == (cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size)
+        t_d = rdr.read_tensor("blk.0.ffn_down_exps.weight", dev, eng, eng_q32, torch.bfloat16)
+        assert t_d.shape == (cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size)
+        rdr.close()
+    print("[PASS] Agnes-3.1-Pro standalone forward + all 7 presets + 2-split Writer/Reader GPU unpack verified!", flush=True)
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="FiskQ V22.6 Streaming Quantizer for Agnes-3.1-Pro & Agnes-3.1-Flash")
+    ap = argparse.ArgumentParser(description="FiskQ V22.6 Streaming Quantizer & Blind KL Evaluator for Agnes-3.1-Pro & Agnes-3.1-Flash")
     ap.add_argument("--repo-id", default="Agnes-AI/Agnes-3.1-Flash")
     ap.add_argument("--local-model-dir", default="", help="Optional local HF snapshot directory (reads directly from NVMe without re-downloading)")
     ap.add_argument("--out-gguf", default="Agnes-3.1-Flash-FiskQ-NearLossless.gguf")
     ap.add_argument("--export-ple-bf16", default="", help="Optional path to export lossless BF16 PLE GGUF (per_layer_token_embd.weight)")
+    ap.add_argument("--ple-bf16-gguf", default="", help="Optional existing local lossless BF16 PLE GGUF (speeds up --eval-kl PLE gather to <2s)")
     ap.add_argument("--work-dir", default="work_agnes31")
-    ap.add_argument("--preset", choices=("near-lossless", "compact"), default="near-lossless")
+    ap.add_argument("--shared-cache-dir", default="", help="Shared cache dir for calib_tokens, ple_calib_cache, and blind_eval_teacher across tiers")
+    ap.add_argument("--preset", choices=tuple(PRESET_CONFIG.keys()), default="near-lossless")
     ap.add_argument("--n-calib", type=int, default=64)
     ap.add_argument("--seq-len", type=int, default=512)
     ap.add_argument("--split-count", type=int, default=0, help="0=auto (1 if <42 GiB, else <=40 GiB shards)")
     ap.add_argument("--no-resume", action="store_true")
     ap.add_argument("--keep-shards", action="store_true")
-    ap.add_argument("--hf-upload-repo", default="", help="Optional HF repo id (e.g. username/Agnes-3.1-Flash-FiskQ-GGUF) to upload finished GGUF shards")
+    ap.add_argument("--eval-kl", action="store_true", help="Run strictly disjoint post-build Blind KL & PPL evaluation after quantizing")
+    ap.add_argument("--eval-only", action="store_true", help="Skip quantization and run Blind KL & PPL evaluation on an existing --out-gguf")
+    ap.add_argument("--eval-seqs", type=int, default=8, help="Blind eval sequences per domain (FineWeb + WikiText-2)")
+    ap.add_argument("--hf-upload-repo", default="", help="Optional private HF repo id (e.g. 0xref/Agnes-3.1-Pro-FiskQ-GGUF) to upload finished GGUF shards")
+    ap.add_argument("--hf-public", action="store_true", help="Make auto-created HF repo public (default: private)")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
@@ -1958,26 +2657,52 @@ def main() -> None:
         run_self_test()
         return
 
-    paths = quantize_stage1_streaming(
-        repo_id=args.repo_id,
-        out_gguf=Path(args.out_gguf),
-        work_dir=Path(args.work_dir),
-        preset=args.preset,
-        n_calib=args.n_calib,
-        seq_len=args.seq_len,
-        split_count=args.split_count,
-        resume=(not args.no_resume),
-        keep_shards=args.keep_shards,
-        local_model_dir=(Path(args.local_model_dir) if args.local_model_dir else None),
-        export_ple_bf16=(Path(args.export_ple_bf16) if args.export_ple_bf16 else None),
-    )
-    if args.hf_upload_repo:
+    out_p = Path(args.out_gguf)
+    work_p = Path(args.work_dir)
+    cache_p = Path(args.shared_cache_dir) if args.shared_cache_dir else work_p
+    local_dir = Path(args.local_model_dir) if args.local_model_dir else None
+    ple_out = Path(args.export_ple_bf16) if args.export_ple_bf16 else None
+    ple_eval = Path(args.ple_bf16_gguf) if args.ple_bf16_gguf else ple_out
+
+    if args.eval_only:
+        paths = _resolve_split_gguf_paths(out_p)
+    else:
+        paths = quantize_stage1_streaming(
+            repo_id=args.repo_id,
+            out_gguf=out_p,
+            work_dir=work_p,
+            preset=args.preset,
+            n_calib=args.n_calib,
+            seq_len=args.seq_len,
+            split_count=args.split_count,
+            resume=(not args.no_resume),
+            keep_shards=args.keep_shards,
+            local_model_dir=local_dir,
+            export_ple_bf16=ple_out,
+            shared_cache_dir=cache_p,
+        )
+
+    if args.eval_kl or args.eval_only:
+        evaluate_gguf_blind_kl(
+            repo_id=args.repo_id,
+            gguf_path=out_p,
+            cache_root=cache_p,
+            n_per_domain=args.eval_seqs,
+            seq_len=args.seq_len,
+            local_model_dir=local_dir,
+            ple_bf16_gguf=ple_eval,
+        )
+
+    if args.hf_upload_repo and not args.eval_only:
         from huggingface_hub import HfApi
         api = HfApi()
-        api.create_repo(args.hf_upload_repo, exist_ok=True, repo_type="model")
+        api.create_repo(args.hf_upload_repo, exist_ok=True, private=(not args.hf_public), repo_type="model")
         for p in paths:
             print(f"[Upload] Uploading {p.name} -> {args.hf_upload_repo}...", flush=True)
             api.upload_file(path_or_fileobj=str(p), path_in_repo=p.name, repo_id=args.hf_upload_repo, repo_type="model")
+        rep_p = out_p.with_suffix(".eval_kl.json")
+        if rep_p.exists():
+            api.upload_file(path_or_fileobj=str(rep_p), path_in_repo=rep_p.name, repo_id=args.hf_upload_repo, repo_type="model")
         print(f"[Upload] All {len(paths)} GGUF file(s) uploaded to https://huggingface.co/{args.hf_upload_repo}", flush=True)
 
 
