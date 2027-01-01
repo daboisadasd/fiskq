@@ -787,18 +787,34 @@ class _RustFastTokenizer:
 
 
 def _load_tokenizer_metadata(repo_id: str, cache_dir: Path) -> tuple[Any, dict[str, Any]]:
-    """Loads HF tokenizer.json directly via Rust tokenizers + extracts exact gpt2/qwen35 GGUF arrays."""
+    """Loads HF tokenizer.json (or tokenizer-compat/tokenizer.json) directly via Rust tokenizers + GGUF arrays."""
     from huggingface_hub import hf_hub_download
 
-    if Path(repo_id).is_dir():
-        tj_path = str(Path(repo_id) / "tokenizer.json")
-        tc_path = str(Path(repo_id) / "tokenizer_config.json")
-    else:
-        tj_path = hf_hub_download(repo_id, "tokenizer.json", cache_dir=str(cache_dir))
-        tc_path = hf_hub_download(repo_id, "tokenizer_config.json", cache_dir=str(cache_dir))
+    def _get_opt(candidates: tuple[str, ...]) -> str | None:
+        for rel in candidates:
+            if Path(repo_id).is_dir():
+                p = Path(repo_id) / rel
+                if p.exists():
+                    return str(p)
+            else:
+                try:
+                    return hf_hub_download(repo_id, rel, cache_dir=str(cache_dir))
+                except Exception:
+                    continue
+        return None
+
+    tj_path = _get_opt(("tokenizer.json", "tokenizer-compat/tokenizer.json"))
+    if tj_path is None:
+        raise FileNotFoundError(f"Could not find tokenizer.json or tokenizer-compat/tokenizer.json in {repo_id}")
+    tc_path = _get_opt(("tokenizer_config.json", "tokenizer-compat/tokenizer_config.json"))
+    ct_path = _get_opt(("chat_template.jinja", "tokenizer-compat/chat_template.jinja"))
+
     tok = _RustFastTokenizer(tj_path)
     tj = json.loads(Path(tj_path).read_text(encoding="utf-8"))
-    tc = json.loads(Path(tc_path).read_text(encoding="utf-8"))
+    tc = json.loads(Path(tc_path).read_text(encoding="utf-8")) if tc_path else {}
+    chat_tpl = tc.get("chat_template", "")
+    if not chat_tpl and ct_path:
+        chat_tpl = Path(ct_path).read_text(encoding="utf-8")
 
     vocab_dict: dict[str, int] = tj["model"]["vocab"]
     added_map: dict[int, dict[str, Any]] = {int(a["id"]): a for a in tj.get("added_tokens", [])}
@@ -826,7 +842,7 @@ def _load_tokenizer_metadata(repo_id: str, cache_dir: Path) -> tuple[Any, dict[s
         "eos_token_id": 248046,
         "bos_token_id": 248044,
         "pad_token_id": 248044,
-        "chat_template": tc.get("chat_template", ""),
+        "chat_template": chat_tpl,
     }
     return tok, meta
 
