@@ -592,7 +592,7 @@ def build_teacher_caches(bf16_gguf: Path, tok_dir: Path, cache_dir: Path) -> Non
     if tr_p.exists() and va_p.exists() and cal_p.exists():
         tr_chk = torch.load(tr_p, map_location="cpu", weights_only=False)
         n_fw_cached = int(tr_chk.get("fineweb", {}).get("ids", torch.empty(0)).shape[0])
-        if "tail16" in tr_chk.get("fineweb", {}) and "hid_taps" in tr_chk.get("fineweb", {}) and n_fw_cached >= 160:
+        if "hid_taps" in tr_chk.get("fineweb", {}) and n_fw_cached >= 160:
             print(f"[Qwen35MoE Teacher] Reusing existing V22 caches in {cache_dir}", flush=True)
             return
 
@@ -1850,9 +1850,10 @@ def run_stage2_tier(
         lc_tr = lc_raw
     del tc
 
-    # Adaptive GPU-resident raw byte budget based on ACTUAL free VRAM (avoids Windows WDDM thrashing!)
+    # Adaptive GPU-resident raw byte budget based on ACTUAL free VRAM (avoids Windows WDDM thrashing
+    # on 256-expert MoE + LongCtx T=4096 backward!).
     free_now_b, _ = torch.cuda.mem_get_info(dev)
-    res_gb = 7.5 if free_gb < 16.0 else (8.5 if vram_gb < 20.0 else (10.0 if vram_gb < 40.0 else 14.0))
+    res_gb = 11.2 if vram_gb < 20.0 else (12.0 if vram_gb < 40.0 else 15.0)
     gpu_raw_budget = max(0, free_now_b - int(res_gb * (1024 ** 3)))
     gpu_raw_used = 0
 
@@ -1958,11 +1959,12 @@ def run_stage2_tier(
     layer_fns = [make_layer_fn(il) for il in range(gg.n_layers)]
     rng = torch.Generator().manual_seed(2026)
 
-    # Step-cached LM head (248k x 2048 BF16 = 1.02 GB -> unpack once per step!)
+    # Step-cached LM head (248k x 2048 BF16 = 1.02 GB): only enable when >= 24 GB GPU has ample spare VRAM
+    # so 16 GB cards never hold an extra 2.04 GB (lm_w_step + lm_grad_acc) across 40-layer backward!
     lm_req_step = (lm_wrap.s_d is not None)
     free_b, _ = torch.cuda.mem_get_info(dev)
     lm_bytes_bf16 = lm_wrap.n_rows * lm_wrap.cols * 2
-    use_step_cached_lm = (not lm_req_step) or (free_b > int(lm_bytes_bf16 * 2.2) + 2 * (1024 ** 3))
+    use_step_cached_lm = (not lm_req_step) or (vram_gb >= 22.0 and free_b > int(lm_bytes_bf16 * 2.2) + 6 * (1024 ** 3))
 
     def _fwd_bwd_mb(
         ids_mb, ti_mb, tlp_mb, inv_ga: float, t16_mb=None, w_mb=None, hid_targets=None,
@@ -2124,7 +2126,7 @@ def run_stage2_tier(
                     for e, p in zip(ema_ssm, ssm_params):
                         e.mul_(ema_decay).add_(p.detach().cpu(), alpha=1.0 - ema_decay)
 
-        if step == 1 or step % 4 == 0 or step == steps:
+        if step <= 4 or step % 4 == 0 or step == steps:
             print(f"  [Qwen35MoE S2] step {step:02d}/{steps} | train_KL={loss_val:.5f} | lr={sched.get_last_lr()[0]:.5f} | {time.time()-t_s:.1f}s", flush=True)
 
     # Restore Scale Soup EMA
