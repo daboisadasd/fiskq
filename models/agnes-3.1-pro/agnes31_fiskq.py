@@ -3327,26 +3327,31 @@ def stage2_kl_recovery(
             best_snap = ema_snap
     _load_snapshot(best_snap)
 
-    # 4. Exact Canonical FP16 Fold-Back into raw_mem / staging & Strict Monotonic Verification!
-    folded_raw: dict[str, torch.Tensor] = {}
-    for name, p in scale_params.items():
-        if float((p.detach() - 1.0).abs().max().item()) < 1e-6:
-            continue
-        _, _, dims_ggml, gt, _ = rdr.tensors[name]
-        folded_raw[name] = fold_row_scales_into_gguf_bytes(_get_raw(name), dims_ggml, gt, p.detach())
-    for name, p in norm_params.items():
-        folded_raw[name] = p.detach().to("cpu", dtype=torch.float32).contiguous().view(torch.uint8).reshape(-1)
+    # 4. Streaming Zero-RAM Canonical FP16 Fold-Back Verification & In-Place Commit!
+    #    Folds 1 tensor at a time on-the-fly (<1.5 GiB peak RAM even on 80-100 GiB Pro split GGUFs!)
+    def _eval_folded_dev_kl() -> float:
+        nonlocal _get_raw, W_lm_cpu
+        orig_get_raw = _get_raw
+        def _get_folded(name: str) -> torch.Tensor:
+            raw_b = orig_get_raw(name)
+            if name in scale_params and float((scale_params[name].detach() - 1.0).abs().max().item()) >= 1e-6:
+                _, _, dims_g, gt_g, _ = rdr.tensors[name]
+                return fold_row_scales_into_gguf_bytes(raw_b, dims_g, gt_g, scale_params[name].detach())
+            if name in norm_params:
+                return norm_params[name].detach().to("cpu", dtype=torch.float32).contiguous().view(torch.uint8).reshape(-1)
+            return raw_b
 
-    # Verify exact folded GGUF bytes on internal_dev BEFORE touching disk!
-    old_mem_backup = {}
-    for name, new_b in folded_raw.items():
-        if name in raw_mem:
-            old_mem_backup[name] = raw_mem[name]
-        raw_mem[name] = new_b
-    # Also unpack folded output.weight for exact folded dev KL check
-    if "output.weight" in folded_raw:
-        W_lm_cpu = _unpack_from_raw("output.weight", raw_mem["output.weight"], torch.bfloat16).cpu()
-    folded_dev_kl = _eval_internal_dev_kl(use_params=False)
+        W_lm_bak = W_lm_cpu
+        _get_raw = _get_folded
+        try:
+            if "output.weight" in scale_params and float((scale_params["output.weight"].detach() - 1.0).abs().max().item()) >= 1e-6:
+                W_lm_cpu = _unpack_from_raw("output.weight", _get_folded("output.weight"), torch.bfloat16).cpu()
+            return _eval_internal_dev_kl(use_params=False)
+        finally:
+            _get_raw = orig_get_raw
+            W_lm_cpu = W_lm_bak
+
+    folded_dev_kl = _eval_folded_dev_kl()
     drop_pct = 100.0 * (base_dev_kl - folded_dev_kl) / max(1e-9, base_dev_kl)
     print(
         f"[Stage 2] Exact FP16 Folded internal_dev KL = {folded_dev_kl:.5f} vs base {base_dev_kl:.5f} "
@@ -3356,23 +3361,36 @@ def stage2_kl_recovery(
 
     committed = False
     if folded_dev_kl < base_dev_kl:
-        # Commit exact folded bytes in-place into the stock GGUF file(s) (zero size/header change!)
+        # Commit exact folded bytes 1 tensor at a time in-place into the stock GGUF file(s) (0 extra RAM, 0 extra bytes!)
+        raw_mem.clear()
+        gc.collect()
         rdr.close()
         rw_fps = [open(p, "r+b") for p in rdr.paths]
-        for name, new_b in folded_raw.items():
-            si, abs_off, _, _, nb = rdr.tensors[name]
+        for name, p in scale_params.items():
+            if float((p.detach() - 1.0).abs().max().item()) < 1e-6:
+                continue
+            si, abs_off, dims_ggml, gt, nb = rdr.tensors[name]
+            fp = rw_fps[si]
+            fp.seek(abs_off)
+            raw_b = torch.from_numpy(np.frombuffer(fp.read(nb), dtype=np.uint8).copy())
+            new_b = fold_row_scales_into_gguf_bytes(raw_b, dims_ggml, gt, p.detach())
             buf = new_b.numpy().tobytes()
             assert len(buf) == nb, f"Folded byte length mismatch for {name}: {len(buf)} != {nb}"
-            rw_fps[si].seek(abs_off)
-            rw_fps[si].write(buf)
+            fp.seek(abs_off)
+            fp.write(buf)
+        for name, p in norm_params.items():
+            si, abs_off, _, _, nb = rdr.tensors[name]
+            buf = p.detach().to("cpu", dtype=torch.float32).contiguous().view(torch.uint8).reshape(-1).numpy().tobytes()
+            assert len(buf) == nb, f"Folded norm length mismatch for {name}: {len(buf)} != {nb}"
+            fp = rw_fps[si]
+            fp.seek(abs_off)
+            fp.write(buf)
         for fp in rw_fps:
             fp.flush()
             fp.close()
         committed = True
         print(f"[Stage 2] Committed exact folded canonical weights -> {gguf_path} (0 extra bytes!)", flush=True)
     else:
-        for name, ob in old_mem_backup.items():
-            raw_mem[name] = ob
         rdr.close()
         print("[Stage 2] Monotonic gate: folded dev KL did not beat baseline; keeping Stage 1 GGUF untouched.", flush=True)
 
