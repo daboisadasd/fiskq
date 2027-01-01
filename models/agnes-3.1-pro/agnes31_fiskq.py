@@ -3022,7 +3022,15 @@ def stage2_kl_recovery(
 
     n_sc = sum(p.numel() for p in scale_params.values())
     n_nm = sum(p.numel() for p in norm_params.values())
-    print(f"[Stage 2] Canonical trainable params: {len(scale_params)} scale tensors ({n_sc/1e6:.2f}M) + {len(norm_params)} norms ({n_nm/1e6:.2f}M)", flush=True)
+    # Auto-scale LR smoothly for deeper models (56L Pro has 705 stacked scale tensors vs 48L Flash!)
+    depth_mul = 1.0 if cfg.num_hidden_layers <= 48 else 0.30
+    eff_lr_scale = lr_scale * depth_mul
+    eff_lr_norm = lr_norm * depth_mul
+    print(
+        f"[Stage 2] Canonical trainable params: {len(scale_params)} scale tensors ({n_sc/1e6:.2f}M) + "
+        f"{len(norm_params)} norms ({n_nm/1e6:.2f}M) | lr_scale={eff_lr_scale:.1e} lr_norm={eff_lr_norm:.1e}",
+        flush=True,
+    )
 
     @torch.no_grad()
     def _anchored_rms_adamw_step(
@@ -3271,6 +3279,8 @@ def stage2_kl_recovery(
     g_perm = torch.Generator().manual_seed(2027)
     seq_cursor = 0
     perm = torch.randperm(N_tr, generator=g_perm).tolist()
+    ref_train_loss: float | None = None
+    eval_every = 4 if steps <= 20 else 6
 
     for step in range(1, steps + 1):
         t_st = time.perf_counter()
@@ -3280,8 +3290,8 @@ def stage2_kl_recovery(
         else:
             prog = float(step - 2) / float(max(1, steps - 2))
             lr_mul = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * prog))
-        cur_lr_sc = lr_scale * lr_mul
-        cur_lr_nm = lr_norm * lr_mul
+        cur_lr_sc = eff_lr_scale * lr_mul
+        cur_lr_nm = eff_lr_norm * lr_mul
         for p in scale_params.values():
             p.grad = None
         for p in norm_params.values():
@@ -3329,6 +3339,25 @@ def stage2_kl_recovery(
             del layer_ins, grad_res, cur_x
             torch.cuda.empty_cache()
 
+        # Automatic instability guard: if train_loss spikes > 1.45x Step 1, backtrack to best_snap & halve LR!
+        if ref_train_loss is None:
+            ref_train_loss = max(1e-4, step_loss)
+        elif step_loss > 1.45 * ref_train_loss:
+            _load_snapshot(best_snap)
+            for buf in m_state.values():
+                buf.zero_()
+            for buf in v_state.values():
+                buf.zero_()
+            eff_lr_scale *= 0.5
+            eff_lr_norm *= 0.5
+            dt_st = time.perf_counter() - t_st
+            print(
+                f"[Stage 2] Step {step:2d}/{steps} | train_loss={step_loss:.5f} SPIKE -> rolled back to best & halved LR "
+                f"(lr_scale={eff_lr_scale:.1e}, lr_norm={eff_lr_norm:.1e}) | {dt_st:.1f}s",
+                flush=True,
+            )
+            continue
+
         # Global gradient clip + V11 Global-RMS-Floored Anchored Masked AdamW step!
         all_p = list(scale_params.values()) + list(norm_params.values())
         torch.nn.utils.clip_grad_norm_(all_p, 1.0)
@@ -3340,15 +3369,17 @@ def stage2_kl_recovery(
                 clamp_range=(0.75, 1.33), masked_nonzero=is_moe_exp,
             )
         for name, p in norm_params.items():
+            # GDN recurrence dt_bias/ssm_norm have exponential sensitivity across 512 tokens -> 0.25x norm LR
+            nm_lr = cur_lr_nm * (0.25 if ("ssm_" in name) else 1.0)
             _anchored_rms_adamw_step(
-                p, m_state[f"n:{name}"], v_state[f"n:{name}"], step, cur_lr_nm,
+                p, m_state[f"n:{name}"], v_state[f"n:{name}"], step, nm_lr,
                 anchor=norm_init[name], anchor_wd=0.02, rms_eps_ratio=0.25,
                 clamp_range=None, masked_nonzero=False,
             )
 
         dt_st = time.perf_counter() - t_st
-        # Evaluate internal_dev KL every 6 steps + final step
-        if step % 6 == 0 or step == steps:
+        # Evaluate internal_dev KL periodically + final step
+        if step % eval_every == 0 or step == steps:
             dv_kl = _eval_internal_dev_kl(use_params=True)
             tag = ""
             if dv_kl < best_dev_kl:
