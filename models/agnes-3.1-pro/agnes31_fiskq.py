@@ -2874,23 +2874,72 @@ def stage2_kl_recovery(
         repo_id, cfg, wm, train_ids, dev_ids, ple_tr, ple_dv, cache_root, local_model_dir=local_model_dir,
     )
 
-    # 2. Open GGUF & preload raw bytes into CPU RAM if <= 32 GiB (zero disk I/O during all steps!)
+    # 2. Open GGUF & preload as many raw compressed tensors as safely fit into CPU RAM + GPU VRAM!
+    #    Eliminates 185 MB/s Colab virtual SSD bottleneck (~15-20x faster Stage 2 on Pro 77 GiB!)
+    def _avail_ram_gib() -> float:
+        try:
+            if os.name == "nt":
+                import ctypes
+                class _MEMSTAT(ctypes.Structure):
+                    _fields_ = [
+                        ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                    ]
+                ms = _MEMSTAT(dwLength=ctypes.sizeof(_MEMSTAT))
+                ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
+                return float(ms.ullAvailPhys) / (1024 ** 3)
+            for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    return float(line.split()[1]) / (1024 ** 2)
+        except Exception:
+            pass
+        return 32.0
+
     rdr = SplitGGUFReader(gguf_path)
     tot_gguf_gb = sum(p.stat().st_size for p in rdr.paths) / (1024 ** 3)
-    preload_ram = (tot_gguf_gb <= 32.0)
+    avail_ram_gb = _avail_ram_gib()
+    free_vram_gb = float(torch.cuda.mem_get_info(dev)[0]) / (1024 ** 3)
+    # Keep 15 GiB RAM headroom (for params/m/v/layer_ins/OS) and 22 GiB VRAM headroom (for 1-layer mb=8 bwd)
+    ram_budget_b = int(max(0.0, avail_ram_gb - 15.0) * (1024 ** 3))
+    vram_budget_b = int(max(0.0, free_vram_gb - 22.0) * (1024 ** 3))
+
     raw_mem: dict[str, torch.Tensor] = {}
-    if preload_ram:
-        print(f"[Stage 2] Preloading {tot_gguf_gb:.2f} GiB quantized GGUF into CPU RAM for zero-I/O RCO...", flush=True)
-        for name, (si, abs_off, dims_ggml, gt, nb) in rdr.tensors.items():
+    raw_vram: dict[str, torch.Tensor] = {}
+    ram_used_b = 0
+    vram_used_b = 0
+    ssd_left_b = 0
+    # Skip preloading token_embd / output.weight since they are unpacked separately once below
+    skip_preload = {"token_embd.weight", "output.weight"}
+    for name, (si, abs_off, dims_ggml, gt, nb) in rdr.tensors.items():
+        if name in skip_preload:
+            continue
+        if ram_used_b + nb <= ram_budget_b:
             fp = rdr.fps[si]
             fp.seek(abs_off)
             raw_mem[name] = torch.from_numpy(np.frombuffer(fp.read(nb), dtype=np.uint8).copy())
-    else:
-        print(f"[Stage 2] Streaming {tot_gguf_gb:.2f} GiB split GGUF from SSD during RCO...", flush=True)
+            ram_used_b += nb
+        elif vram_used_b + nb <= vram_budget_b:
+            fp = rdr.fps[si]
+            fp.seek(abs_off)
+            raw_vram[name] = torch.from_numpy(np.frombuffer(fp.read(nb), dtype=np.uint8).copy()).to(dev)
+            vram_used_b += nb
+        else:
+            ssd_left_b += nb
+    print(
+        f"[Stage 2] Hybrid GGUF cache ({tot_gguf_gb:.2f} GiB): "
+        f"RAM={ram_used_b/(1024**3):.2f} GiB | VRAM={vram_used_b/(1024**3):.2f} GiB | SSD={ssd_left_b/(1024**3):.2f} GiB "
+        f"(avail RAM={avail_ram_gb:.1f} GiB, free VRAM={free_vram_gb:.1f} GiB)",
+        flush=True,
+    )
 
     def _get_raw(name: str) -> torch.Tensor:
         if name in raw_mem:
             return raw_mem[name]
+        if name in raw_vram:
+            return raw_vram[name]
         si, abs_off, _, _, nb = rdr.tensors[name]
         fp = rdr.fps[si]
         fp.seek(abs_off)
@@ -2909,17 +2958,18 @@ def stage2_kl_recovery(
         fmt = GGML_TO_FMT[gt]
         qk, bpb = GGML_SPEC[gt]
         if qk == 32:
-            out = eng_q32.unpack_bf16(fmt, raw_t.to(dev), shape_pt)
+            out = eng_q32.unpack_bf16(fmt, raw_t if raw_t.is_cuda else raw_t.to(dev), shape_pt)
             return out.to(dtype=dtype) if dtype != torch.bfloat16 else out
         n_rows = int(math.prod(shape_pt[:-1])) if len(shape_pt) > 1 else 1
         k_dim = shape_pt[-1]
         raw_2d = raw_t.view(n_rows, k_dim // 256, bpb)
         if n_rows <= 16384:
-            return eng.unpack(fmt, raw_2d.to(dev)).to(dtype=dtype).reshape(shape_pt)
+            return eng.unpack(fmt, raw_2d if raw_2d.is_cuda else raw_2d.to(dev)).to(dtype=dtype).reshape(shape_pt)
         chunks = []
         for r0 in range(0, n_rows, 8192):
             r1 = min(n_rows, r0 + 8192)
-            chunks.append(eng.unpack(fmt, raw_2d[r0:r1].to(dev)).to(dtype=dtype).cpu())
+            sl = raw_2d[r0:r1]
+            chunks.append(eng.unpack(fmt, sl if sl.is_cuda else sl.to(dev)).to(dtype=dtype).cpu())
         return torch.cat(chunks, dim=0).reshape(shape_pt).to(dev)
 
     # Pre-embed train & dev inputs once (token_embd stays fixed)
@@ -2956,6 +3006,8 @@ def stage2_kl_recovery(
     for name, (_, _, dims_ggml, gt, _) in rdr.tensors.items():
         if name.endswith(norm_suffixes) and gt == GGML_F32:
             raw_t = _get_raw(name)
+            if raw_t.is_cuda:
+                raw_t = raw_t.cpu()
             shape_pt = tuple(int(d) for d in reversed(dims_ggml))
             t_f32 = raw_t.view(torch.float32).reshape(shape_pt).clone()
             norm_params[name] = nn.Parameter(t_f32)
@@ -3336,7 +3388,8 @@ def stage2_kl_recovery(
             raw_b = orig_get_raw(name)
             if name in scale_params and float((scale_params[name].detach() - 1.0).abs().max().item()) >= 1e-6:
                 _, _, dims_g, gt_g, _ = rdr.tensors[name]
-                return fold_row_scales_into_gguf_bytes(raw_b, dims_g, gt_g, scale_params[name].detach())
+                raw_cpu = raw_b.cpu() if raw_b.is_cuda else raw_b
+                return fold_row_scales_into_gguf_bytes(raw_cpu, dims_g, gt_g, scale_params[name].detach())
             if name in norm_params:
                 return norm_params[name].detach().to("cpu", dtype=torch.float32).contiguous().view(torch.uint8).reshape(-1)
             return raw_b
@@ -3363,7 +3416,9 @@ def stage2_kl_recovery(
     if folded_dev_kl < base_dev_kl:
         # Commit exact folded bytes 1 tensor at a time in-place into the stock GGUF file(s) (0 extra RAM, 0 extra bytes!)
         raw_mem.clear()
+        raw_vram.clear()
         gc.collect()
+        torch.cuda.empty_cache()
         rdr.close()
         rw_fps = [open(p, "r+b") for p in rdr.paths]
         for name, p in scale_params.items():
