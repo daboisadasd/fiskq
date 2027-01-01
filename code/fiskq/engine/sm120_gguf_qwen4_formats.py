@@ -1213,6 +1213,32 @@ class SM120Qwen4FormatEngine(f5.SM120V5TenFormatEngine):
             cache["gptq_factors"] = B, bs, conditional, inv_sb_order, col_perm, inv_col_perm
         return cache
 
+    @torch.no_grad()
+    def prepare_projection_cache_batch(self, H_stack: torch.Tensor, formats):
+        """V22.6 Batched projection cache + layout prep across B experts in 1 GPU sort+gather."""
+        formats = set(formats)
+        needs_cdvp = bool(formats - {"Q3_K", "Q5_K", "Q6_K", "Q8_0", "Q2_K"})
+        needs_gptq = bool(formats & {"Q3_K", "Q5_K", "Q6_K"})
+        if needs_cdvp and not needs_gptq:
+            return self.prepare_hessian_cache_batch(H_stack)
+        if not needs_cdvp and not needs_gptq:
+            return [{} for _ in range(H_stack.shape[0])], None
+        caches, layout = self.prepare_hessian_cache_batch(H_stack)
+        if needs_gptq:
+            dev = H_stack.device
+            d_in = H_stack.shape[1]
+            n_sb = d_in // QK_K
+            ar = torch.arange(QK_K, device=dev).unsqueeze(0)
+            for c in caches:
+                inv_sb = c["inv_sb_order"]
+                inv_col_perm = (inv_sb.unsqueeze(1) * QK_K + ar).reshape(-1)
+                B_f = self._safe_reverse_cholesky(c["H_p"])
+                blocks = B_f.unfold(0, QK_K, QK_K).unfold(1, QK_K, QK_K)
+                bs = blocks.diagonal(dim1=0, dim2=1).movedim(-1, 0).contiguous()
+                conditional = bs.square().sum(-1).reshape(-1)
+                c["gptq_factors"] = B_f, bs, conditional, inv_sb, c["col_perm"], inv_col_perm
+        return caches, layout
+
     def _quantize_projection(self, fmt, W, H, A, cache):
         # min tr(Q H Q.T) - 2 tr(A Q.T) = min ||Q_p B - A_p B^(-T)||^2 + const (descending sb_order).
         if cache is None or "gptq_factors" not in cache:

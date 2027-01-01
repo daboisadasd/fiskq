@@ -1001,12 +1001,13 @@ class BlackwellNVRTCKernels:
             torch.cuda.synchronize(self.device)
         nvrtc_path = _find_nvrtc_dll()
         if nvrtc_path is None:
-            raise FileNotFoundError("Could not locate nvrtc64_*.dll.")
+            raise FileNotFoundError("Could not locate libnvrtc.so* / nvrtc64_*.dll.")
         if os.name == "nt" and hasattr(os, "add_dll_directory"):
             os.add_dll_directory(os.path.dirname(nvrtc_path))
 
+        from fiskq import runtime as _rt
         self.nvrtc = ctypes.CDLL(nvrtc_path)
-        self.cuda = ctypes.WinDLL("nvcuda.dll") if os.name == "nt" else ctypes.CDLL("libcuda.so.1")
+        self.cuda = _rt.load_cuda_driver()
 
         self.nvrtc.nvrtcCreateProgram.argtypes = [
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_char_p,

@@ -56,20 +56,31 @@ static __device__ __constant__ float IQ4NL_LUT[16] = {
 };
 
 extern "C" __global__ void v15_full_h_code_cd_f32(
-    int* __restrict__ q_flat,         // [R, D] int32
-    const float* __restrict__ a_flat, // [R, D] fp32 step
-    float* __restrict__ Q_out,        // [R, D] fp32
-    float* __restrict__ Res,          // [R, D] fp32 (Q @ H - C)
-    const float* __restrict__ H,      // [D, D] fp32
-    const float* __restrict__ H_diag, // [D] fp32
+    int* __restrict__ q_flat,         // [B, R, D] int32
+    const float* __restrict__ a_flat, // [B, R, D] fp32 step
+    float* __restrict__ Q_out,        // [B, R, D] fp32
+    float* __restrict__ Res,          // [B, R, D] fp32 (Q @ H - C)
+    const float* __restrict__ H,      // [B, D, D] fp32
+    const float* __restrict__ H_diag, // [B, D] fp32
     int* __restrict__ moved_out,      // [1] int32 atomic counter
     int R, int D, int lo, int hi, int passes, int is_iq4nl
 ) {
-    const int RB = 16;
+    const int RB = 32;
+    const int b_exp = blockIdx.y;
+    const long long rd_off = (long long)b_exp * R * D;
+    q_flat += rd_off;
+    a_flat += rd_off;
+    Q_out  += rd_off;
+    Res    += rd_off;
+    H      += (long long)b_exp * D * D;
+    H_diag += (long long)b_exp * D;
+
     const int r0 = blockIdx.x * RB;
     const int tid = threadIdx.x;
     __shared__ float s_dw[RB];
-    __shared__ int s_any;
+    __shared__ int s_act_r[RB];
+    __shared__ float s_act_dw[RB];
+    __shared__ int s_n_act;
     __shared__ int s_moved_blk;
     if (tid == 0) s_moved_blk = 0;
     __syncthreads();
@@ -77,8 +88,6 @@ extern "C" __global__ void v15_full_h_code_cd_f32(
     for (int p = 0; p < passes; ++p) {
         int pass_moves_local = 0;
         for (int c = 0; c < D; ++c) {
-            if (tid == 0) s_any = 0;
-            __syncthreads();
             if (tid < RB) {
                 int r = r0 + tid;
                 float dw_ok = 0.0f;
@@ -135,30 +144,32 @@ extern "C" __global__ void v15_full_h_code_cd_f32(
                     }
                 }
                 s_dw[tid] = dw_ok;
-                if (dw_ok != 0.0f) atomicExch(&s_any, 1);
             }
             __syncthreads();
-            if (s_any == 0) continue;
+            if (tid == 0) {
+                int na = 0;
+                #pragma unroll
+                for (int k = 0; k < RB; ++k) {
+                    if (s_dw[k] != 0.0f) {
+                        s_act_r[na] = r0 + k;
+                        s_act_dw[na] = s_dw[k];
+                        na++;
+                    }
+                }
+                s_n_act = na;
+            }
+            __syncthreads();
+            const int n_act = s_n_act;
+            if (n_act == 0) continue;
 
             const float4* H_row4 = reinterpret_cast<const float4*>(H + (long long)c * D);
-            int n_act = 0;
-            int act_r[RB];
-            float act_dw[RB];
-            #pragma unroll
-            for (int k = 0; k < RB; ++k) {
-                if (s_dw[k] != 0.0f) {
-                    act_r[n_act] = r0 + k;
-                    act_dw[n_act] = s_dw[k];
-                    n_act++;
-                }
-            }
             const int D4 = D >> 2;
             for (int j4 = tid; j4 < D4; j4 += blockDim.x) {
                 float4 hj = H_row4[j4];
                 for (int k = 0; k < n_act; ++k) {
-                    float4* rp = reinterpret_cast<float4*>(Res + (long long)act_r[k] * D) + j4;
+                    float4* rp = reinterpret_cast<float4*>(Res + (long long)s_act_r[k] * D) + j4;
                     float4 rv = *rp;
-                    float dwk = act_dw[k];
+                    float dwk = s_act_dw[k];
                     rv.x = fmaf(dwk, hj.x, rv.x);
                     rv.y = fmaf(dwk, hj.y, rv.y);
                     rv.z = fmaf(dwk, hj.z, rv.z);
@@ -182,16 +193,22 @@ extern "C" __global__ void v15_full_h_code_cd_f32(
 }
 
 // Single-launch fused full-H sub-block scale CD for ALL 9 single-scale formats
-// (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q3_K, Q6_K) — 23x-70x faster!
+// (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q3_K, Q6_K) — 3D expert batched, 0 stack spills!
 extern "C" __global__ void v15_single_scale_cd_f32(
-    int* __restrict__ ls_all,       // [R, n_sb, n_sub] int32
-    float* __restrict__ Q,          // [R, D] fp32
-    float* __restrict__ Res,        // [R, D] fp32
-    const float* __restrict__ H,    // [D, D] fp32
+    int* __restrict__ ls_all,       // [B, R, n_sb, n_sub] int32
+    float* __restrict__ Q,          // [B, R, D] fp32
+    float* __restrict__ Res,        // [B, R, D] fp32
+    const float* __restrict__ H,    // [B, D, D] fp32
     int* __restrict__ moved_out,    // [1] int32
     int R, int D, int n_sb, int n_sub, int sub_w, int lo, int hi, int is_odd, int passes
 ) {
     const int RB = 8;
+    const int b_exp = blockIdx.y;
+    ls_all += (long long)b_exp * R * n_sb * n_sub;
+    Q      += (long long)b_exp * R * D;
+    Res    += (long long)b_exp * R * D;
+    H      += (long long)b_exp * D * D;
+
     const int r0 = blockIdx.x * RB;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -201,7 +218,9 @@ extern "C" __global__ void v15_single_scale_cd_f32(
     __shared__ float s_qb[RB * 32];
     __shared__ float s_resb[RB * 32];
     __shared__ float s_al[RB];
-    __shared__ int s_any;
+    __shared__ int s_act_k[RB];
+    __shared__ float s_act_al[RB];
+    __shared__ int s_n_act;
     __shared__ int s_moved;
     if (tid == 0) s_moved = 0;
     __syncthreads();
@@ -231,7 +250,6 @@ extern "C" __global__ void v15_single_scale_cd_f32(
                         s_resb[idx] = 0.0f;
                     }
                 }
-                if (tid == 0) s_any = 0;
                 __syncthreads();
 
                 if (warp < RB) {
@@ -262,6 +280,7 @@ extern "C" __global__ void v15_single_scale_cd_f32(
                                 float best_d = 0.0f;
                                 int best_l = l_cur;
                                 const int steps[4] = {-2, -1, 1, 2};
+                                #pragma unroll
                                 for (int si = 0; si < 4; ++si) {
                                     int lc = l_cur + steps[si];
                                     if (lc < lo) lc = lo;
@@ -284,46 +303,80 @@ extern "C" __global__ void v15_single_scale_cd_f32(
                             }
                         }
                         s_al[k] = al_ok;
-                        if (al_ok != 0.0f) atomicExch(&s_any, 1);
                     }
                 }
                 __syncthreads();
-                if (s_any == 0) continue;
-
-                int n_act = 0;
-                int act_k[RB];
-                float act_al[RB];
-                for (int k = 0; k < RB; ++k) {
-                    if (s_al[k] != 0.0f) { act_k[n_act] = k; act_al[n_act] = s_al[k]; n_act++; }
+                if (tid == 0) {
+                    int na = 0;
+                    #pragma unroll
+                    for (int k = 0; k < RB; ++k) {
+                        if (s_al[k] != 0.0f) { s_act_k[na] = k; s_act_al[na] = s_al[k]; na++; }
+                    }
+                    s_n_act = na;
                 }
+                __syncthreads();
+                const int n_act = s_n_act;
+                if (n_act == 0) continue;
+
                 if (tid < sub_w) {
                     for (int a = 0; a < n_act; ++a) {
-                        int k = act_k[a];
-                        float dq = act_al[a] * s_qb[k * sub_w + tid];
+                        int k = s_act_k[a];
+                        float dq = s_act_al[a] * s_qb[k * sub_w + tid];
                         Q[(long long)(r0 + k) * D + (c0 + tid)] += dq;
                         s_qb[k * sub_w + tid] = dq;
                     }
                 }
                 __syncthreads();
+                // 4-wide static-register tile loop: 0 local stack spills & 2x sm_80 occupancy!
                 const int D4 = D >> 2;
-                for (int j4 = tid; j4 < D4; j4 += blockDim.x) {
-                    float4 acc[RB];
-                    for (int a = 0; a < n_act; ++a) acc[a] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    for (int u = 0; u < sub_w; ++u) {
-                        float4 huj = reinterpret_cast<const float4*>(H + (long long)(c0 + u) * D)[j4];
-                        for (int a = 0; a < n_act; ++a) {
-                            float qv = s_qb[act_k[a] * sub_w + u];
-                            acc[a].x = fmaf(qv, huj.x, acc[a].x);
-                            acc[a].y = fmaf(qv, huj.y, acc[a].y);
-                            acc[a].z = fmaf(qv, huj.z, acc[a].z);
-                            acc[a].w = fmaf(qv, huj.w, acc[a].w);
+                for (int base_a = 0; base_a < n_act; base_a += 4) {
+                    const int cnt = (n_act - base_a < 4) ? (n_act - base_a) : 4;
+                    const int k0 = s_act_k[base_a];
+                    const int k1 = (cnt > 1) ? s_act_k[base_a + 1] : k0;
+                    const int k2 = (cnt > 2) ? s_act_k[base_a + 2] : k0;
+                    const int k3 = (cnt > 3) ? s_act_k[base_a + 3] : k0;
+                    for (int j4 = tid; j4 < D4; j4 += blockDim.x) {
+                        float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        float4 a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        float4 a2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        float4 a3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                        for (int u = 0; u < sub_w; ++u) {
+                            float4 huj = reinterpret_cast<const float4*>(H + (long long)(c0 + u) * D)[j4];
+                            float q0 = s_qb[k0 * sub_w + u];
+                            a0.x = fmaf(q0, huj.x, a0.x); a0.y = fmaf(q0, huj.y, a0.y);
+                            a0.z = fmaf(q0, huj.z, a0.z); a0.w = fmaf(q0, huj.w, a0.w);
+                            if (cnt > 1) {
+                                float q1 = s_qb[k1 * sub_w + u];
+                                a1.x = fmaf(q1, huj.x, a1.x); a1.y = fmaf(q1, huj.y, a1.y);
+                                a1.z = fmaf(q1, huj.z, a1.z); a1.w = fmaf(q1, huj.w, a1.w);
+                            }
+                            if (cnt > 2) {
+                                float q2 = s_qb[k2 * sub_w + u];
+                                a2.x = fmaf(q2, huj.x, a2.x); a2.y = fmaf(q2, huj.y, a2.y);
+                                a2.z = fmaf(q2, huj.z, a2.z); a2.w = fmaf(q2, huj.w, a2.w);
+                            }
+                            if (cnt > 3) {
+                                float q3 = s_qb[k3 * sub_w + u];
+                                a3.x = fmaf(q3, huj.x, a3.x); a3.y = fmaf(q3, huj.y, a3.y);
+                                a3.z = fmaf(q3, huj.z, a3.z); a3.w = fmaf(q3, huj.w, a3.w);
+                            }
                         }
-                    }
-                    for (int a = 0; a < n_act; ++a) {
-                        float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + act_k[a]) * D) + j4;
-                        float4 rv = *rp;
-                        rv.x += acc[a].x; rv.y += acc[a].y; rv.z += acc[a].z; rv.w += acc[a].w;
-                        *rp = rv;
+                        {
+                            float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + k0) * D) + j4;
+                            float4 rv = *rp; rv.x += a0.x; rv.y += a0.y; rv.z += a0.z; rv.w += a0.w; *rp = rv;
+                        }
+                        if (cnt > 1) {
+                            float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + k1) * D) + j4;
+                            float4 rv = *rp; rv.x += a1.x; rv.y += a1.y; rv.z += a1.z; rv.w += a1.w; *rp = rv;
+                        }
+                        if (cnt > 2) {
+                            float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + k2) * D) + j4;
+                            float4 rv = *rp; rv.x += a2.x; rv.y += a2.y; rv.z += a2.z; rv.w += a2.w; *rp = rv;
+                        }
+                        if (cnt > 3) {
+                            float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + k3) * D) + j4;
+                            float4 rv = *rp; rv.x += a3.x; rv.y += a3.y; rv.z += a3.z; rv.w += a3.w; *rp = rv;
+                        }
                     }
                 }
                 __syncthreads();
@@ -337,18 +390,26 @@ extern "C" __global__ void v15_single_scale_cd_f32(
     }
 }
 
-// Single-launch fused full-H 2-scale (sc, m) sub-block CD for Q2_K, Q4_K, Q5_K — 21x-44x faster!
+// Single-launch fused full-H 2-scale (sc, m) sub-block CD for Q2_K, Q4_K, Q5_K — 3D expert batched, 0 stack spills!
 extern "C" __global__ void v15_2scale_cd_f32(
-    int* __restrict__ sc_all,        // [R, n_sb, n_sub] int32
-    int* __restrict__ m_all,         // [R, n_sb, n_sub] int32
-    const float* __restrict__ dm_sb, // [R, n_sb] fp32
-    float* __restrict__ Q,           // [R, D] fp32
-    float* __restrict__ Res,         // [R, D] fp32
-    const float* __restrict__ H,     // [D, D] fp32
+    int* __restrict__ sc_all,        // [B, R, n_sb, n_sub] int32
+    int* __restrict__ m_all,         // [B, R, n_sb, n_sub] int32
+    const float* __restrict__ dm_sb, // [B, R, n_sb] fp32
+    float* __restrict__ Q,           // [B, R, D] fp32
+    float* __restrict__ Res,         // [B, R, D] fp32
+    const float* __restrict__ H,     // [B, D, D] fp32
     int* __restrict__ moved_out,     // [1] int32
     int R, int D, int n_sb, int n_sub, int sub_w, int max_v, int passes
 ) {
     const int RB = 8;
+    const int b_exp = blockIdx.y;
+    sc_all += (long long)b_exp * R * n_sb * n_sub;
+    m_all  += (long long)b_exp * R * n_sb * n_sub;
+    dm_sb  += (long long)b_exp * R * n_sb;
+    Q      += (long long)b_exp * R * D;
+    Res    += (long long)b_exp * R * D;
+    H      += (long long)b_exp * D * D;
+
     const int r0 = blockIdx.x * RB;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -359,8 +420,10 @@ extern "C" __global__ void v15_2scale_cd_f32(
     __shared__ float s_resb[RB * 32];
     __shared__ float s_al[RB];
     __shared__ float s_dl[RB];
+    __shared__ int s_act_k[RB];
+    __shared__ float s_act_v[RB];
+    __shared__ int s_n_act;
     __shared__ float s_oHo;
-    __shared__ int s_any;
     __shared__ int s_moved;
     if (tid == 0) s_moved = 0;
     __syncthreads();
@@ -392,7 +455,6 @@ extern "C" __global__ void v15_2scale_cd_f32(
                         s_resb[idx] = 0.0f;
                     }
                 }
-                if (tid == 0) s_any = 0;
                 __syncthreads();
 
                 if (warp < RB) {
@@ -421,6 +483,7 @@ extern "C" __global__ void v15_2scale_cd_f32(
                                 float best_d = 0.0f;
                                 int best_sc = sc_c;
                                 const int steps[4] = {-2, -1, 1, 2};
+                                #pragma unroll
                                 for (int si = 0; si < 4; ++si) {
                                     int cand = sc_c + steps[si];
                                     if (cand < 0) cand = 0;
@@ -438,7 +501,6 @@ extern "C" __global__ void v15_2scale_cd_f32(
                             }
                         }
                         s_al[k] = al_ok;
-                        if (al_ok != 0.0f) atomicExch(&s_any, 1);
                     }
                 }
                 if (warp == 0) {
@@ -448,54 +510,99 @@ extern "C" __global__ void v15_2scale_cd_f32(
                     if (lane == 0) s_oHo = sum_h;
                 }
                 __syncthreads();
-
-                if (s_any != 0) {
-                    int n_act = 0, act_k[RB];
-                    float act_al[RB];
+                if (tid == 0) {
+                    int na = 0;
+                    #pragma unroll
                     for (int k = 0; k < RB; ++k) {
-                        if (s_al[k] != 0.0f) { act_k[n_act] = k; act_al[n_act] = s_al[k]; n_act++; }
+                        if (s_al[k] != 0.0f) { s_act_k[na] = k; s_act_v[na] = s_al[k]; na++; }
                     }
+                    s_n_act = na;
+                }
+                __syncthreads();
+
+                const int n_act_sc = s_n_act;
+                if (n_act_sc != 0) {
                     if (tid < sub_w) {
-                        for (int a = 0; a < n_act; ++a) {
-                            int k = act_k[a];
-                            float dq = act_al[a] * s_Ab[k * sub_w + tid];
+                        for (int a = 0; a < n_act_sc; ++a) {
+                            int k = s_act_k[a];
+                            float dq = s_act_v[a] * s_Ab[k * sub_w + tid];
                             Q[(long long)(r0 + k) * D + (c0 + tid)] += dq;
                             s_Ab[k * sub_w + tid] = dq;
                         }
                     }
                     __syncthreads();
                     const int D4 = D >> 2;
-                    for (int j4 = tid; j4 < D4; j4 += blockDim.x) {
-                        float4 acc[RB];
-                        for (int a = 0; a < n_act; ++a) acc[a] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                        for (int u = 0; u < sub_w; ++u) {
-                            float4 huj = reinterpret_cast<const float4*>(H + (long long)(c0 + u) * D)[j4];
-                            for (int a = 0; a < n_act; ++a) {
-                                float qv = s_Ab[act_k[a] * sub_w + u];
-                                acc[a].x = fmaf(qv, huj.x, acc[a].x);
-                                acc[a].y = fmaf(qv, huj.y, acc[a].y);
-                                acc[a].z = fmaf(qv, huj.z, acc[a].z);
-                                acc[a].w = fmaf(qv, huj.w, acc[a].w);
+                    for (int base_a = 0; base_a < n_act_sc; base_a += 4) {
+                        const int cnt = (n_act_sc - base_a < 4) ? (n_act_sc - base_a) : 4;
+                        const int k0 = s_act_k[base_a];
+                        const int k1 = (cnt > 1) ? s_act_k[base_a + 1] : k0;
+                        const int k2 = (cnt > 2) ? s_act_k[base_a + 2] : k0;
+                        const int k3 = (cnt > 3) ? s_act_k[base_a + 3] : k0;
+                        for (int j4 = tid; j4 < D4; j4 += blockDim.x) {
+                            float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            float4 a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            float4 a2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            float4 a3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            for (int u = 0; u < sub_w; ++u) {
+                                float4 huj = reinterpret_cast<const float4*>(H + (long long)(c0 + u) * D)[j4];
+                                float q0 = s_Ab[k0 * sub_w + u];
+                                a0.x = fmaf(q0, huj.x, a0.x); a0.y = fmaf(q0, huj.y, a0.y);
+                                a0.z = fmaf(q0, huj.z, a0.z); a0.w = fmaf(q0, huj.w, a0.w);
+                                if (cnt > 1) {
+                                    float q1 = s_Ab[k1 * sub_w + u];
+                                    a1.x = fmaf(q1, huj.x, a1.x); a1.y = fmaf(q1, huj.y, a1.y);
+                                    a1.z = fmaf(q1, huj.z, a1.z); a1.w = fmaf(q1, huj.w, a1.w);
+                                }
+                                if (cnt > 2) {
+                                    float q2 = s_Ab[k2 * sub_w + u];
+                                    a2.x = fmaf(q2, huj.x, a2.x); a2.y = fmaf(q2, huj.y, a2.y);
+                                    a2.z = fmaf(q2, huj.z, a2.z); a2.w = fmaf(q2, huj.w, a2.w);
+                                }
+                                if (cnt > 3) {
+                                    float q3 = s_Ab[k3 * sub_w + u];
+                                    a3.x = fmaf(q3, huj.x, a3.x); a3.y = fmaf(q3, huj.y, a3.y);
+                                    a3.z = fmaf(q3, huj.z, a3.z); a3.w = fmaf(q3, huj.w, a3.w);
+                                }
                             }
-                        }
-                        int j0 = j4 << 2;
-                        for (int a = 0; a < n_act; ++a) {
-                            float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + act_k[a]) * D) + j4;
-                            float4 rv = *rp;
-                            rv.x += acc[a].x; rv.y += acc[a].y; rv.z += acc[a].z; rv.w += acc[a].w;
-                            *rp = rv;
-                            if (j0 >= c0 && j0 < c0 + sub_w) {
-                                int loc = act_k[a] * sub_w + (j0 - c0);
-                                s_resb[loc + 0] = rv.x; s_resb[loc + 1] = rv.y;
-                                s_resb[loc + 2] = rv.z; s_resb[loc + 3] = rv.w;
+                            const int j0 = j4 << 2;
+                            const bool in_sub = (j0 >= c0 && j0 < c0 + sub_w);
+                            {
+                                float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + k0) * D) + j4;
+                                float4 rv = *rp; rv.x += a0.x; rv.y += a0.y; rv.z += a0.z; rv.w += a0.w; *rp = rv;
+                                if (in_sub) {
+                                    int loc = k0 * sub_w + (j0 - c0);
+                                    s_resb[loc] = rv.x; s_resb[loc + 1] = rv.y; s_resb[loc + 2] = rv.z; s_resb[loc + 3] = rv.w;
+                                }
+                            }
+                            if (cnt > 1) {
+                                float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + k1) * D) + j4;
+                                float4 rv = *rp; rv.x += a1.x; rv.y += a1.y; rv.z += a1.z; rv.w += a1.w; *rp = rv;
+                                if (in_sub) {
+                                    int loc = k1 * sub_w + (j0 - c0);
+                                    s_resb[loc] = rv.x; s_resb[loc + 1] = rv.y; s_resb[loc + 2] = rv.z; s_resb[loc + 3] = rv.w;
+                                }
+                            }
+                            if (cnt > 2) {
+                                float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + k2) * D) + j4;
+                                float4 rv = *rp; rv.x += a2.x; rv.y += a2.y; rv.z += a2.z; rv.w += a2.w; *rp = rv;
+                                if (in_sub) {
+                                    int loc = k2 * sub_w + (j0 - c0);
+                                    s_resb[loc] = rv.x; s_resb[loc + 1] = rv.y; s_resb[loc + 2] = rv.z; s_resb[loc + 3] = rv.w;
+                                }
+                            }
+                            if (cnt > 3) {
+                                float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + k3) * D) + j4;
+                                float4 rv = *rp; rv.x += a3.x; rv.y += a3.y; rv.z += a3.z; rv.w += a3.w; *rp = rv;
+                                if (in_sub) {
+                                    int loc = k3 * sub_w + (j0 - c0);
+                                    s_resb[loc] = rv.x; s_resb[loc + 1] = rv.y; s_resb[loc + 2] = rv.z; s_resb[loc + 3] = rv.w;
+                                }
                             }
                         }
                     }
                     __syncthreads();
                 }
 
-                if (tid == 0) s_any = 0;
-                __syncthreads();
                 if (warp < RB) {
                     int k = warp;
                     int r = r0 + k;
@@ -512,6 +619,7 @@ extern "C" __global__ void v15_2scale_cd_f32(
                                 float best_d = 0.0f;
                                 int best_m = m_c;
                                 const int steps[4] = {-2, -1, 1, 2};
+                                #pragma unroll
                                 for (int si = 0; si < 4; ++si) {
                                     int cand = m_c + steps[si];
                                     if (cand < 0) cand = 0;
@@ -529,19 +637,23 @@ extern "C" __global__ void v15_2scale_cd_f32(
                             }
                         }
                         s_dl[k] = dl_ok;
-                        if (dl_ok != 0.0f) atomicExch(&s_any, 1);
                     }
                 }
                 __syncthreads();
-                if (s_any != 0) {
-                    int n_act = 0, act_k[RB];
-                    float act_dl[RB];
+                if (tid == 0) {
+                    int na = 0;
+                    #pragma unroll
                     for (int k = 0; k < RB; ++k) {
-                        if (s_dl[k] != 0.0f) { act_k[n_act] = k; act_dl[n_act] = s_dl[k]; n_act++; }
+                        if (s_dl[k] != 0.0f) { s_act_k[na] = k; s_act_v[na] = s_dl[k]; na++; }
                     }
+                    s_n_act = na;
+                }
+                __syncthreads();
+                const int n_act_m = s_n_act;
+                if (n_act_m != 0) {
                     if (tid < sub_w) {
-                        for (int a = 0; a < n_act; ++a) {
-                            Q[(long long)(r0 + act_k[a]) * D + (c0 + tid)] += act_dl[a];
+                        for (int a = 0; a < n_act_m; ++a) {
+                            Q[(long long)(r0 + s_act_k[a]) * D + (c0 + tid)] += s_act_v[a];
                         }
                     }
                     const int D4 = D >> 2;
@@ -551,10 +663,10 @@ extern "C" __global__ void v15_2scale_cd_f32(
                             float4 huj = reinterpret_cast<const float4*>(H + (long long)(c0 + u) * D)[j4];
                             hsum.x += huj.x; hsum.y += huj.y; hsum.z += huj.z; hsum.w += huj.w;
                         }
-                        for (int a = 0; a < n_act; ++a) {
-                            float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + act_k[a]) * D) + j4;
+                        for (int a = 0; a < n_act_m; ++a) {
+                            float4* rp = reinterpret_cast<float4*>(Res + (long long)(r0 + s_act_k[a]) * D) + j4;
                             float4 rv = *rp;
-                            float dlk = act_dl[a];
+                            float dlk = s_act_v[a];
                             rv.x = fmaf(dlk, hsum.x, rv.x);
                             rv.y = fmaf(dlk, hsum.y, rv.y);
                             rv.z = fmaf(dlk, hsum.z, rv.z);
@@ -626,8 +738,8 @@ class _V15CodeCDEngine:
     def _pack_args(self, vals):
         return (ctypes.c_void_p * len(vals))(*[ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in vals])
 
-    def launch(self, q_flat, a_flat, Q_out, Res, H, H_diag, moved_out, lo: int, hi: int, passes: int, is_iq4nl: int):
-        R, D = Q_out.shape
+    def launch(self, q_flat, a_flat, Q_out, Res, H, H_diag, moved_out, lo: int, hi: int, passes: int, is_iq4nl: int, batch: int = 1):
+        R, D = Q_out.shape[-2], Q_out.shape[-1]
         stream = torch.cuda.current_stream(Q_out.device).cuda_stream
         vals = [
             ctypes.c_uint64(q_flat.data_ptr()), ctypes.c_uint64(a_flat.data_ptr()),
@@ -638,13 +750,13 @@ class _V15CodeCDEngine:
             ctypes.c_int(passes), ctypes.c_int(is_iq4nl),
         ]
         rc = self.cu.cuLaunchKernel(
-            self.fn, (R + 15) // 16, 1, 1, 256, 1, 1, 0, ctypes.c_void_p(stream), self._pack_args(vals), None,
+            self.fn, (R + 31) // 32, int(batch), 1, 256, 1, 1, 0, ctypes.c_void_p(stream), self._pack_args(vals), None,
         )
         if rc != 0:
             raise RuntimeError(f"cuLaunchKernel(v15_full_h_code_cd_f32) failed: rc={rc}")
 
-    def launch_single_scale(self, ls_all, Q, Res, H, moved_out, n_sb: int, n_sub: int, sub_w: int, lo: int, hi: int, is_odd: int, passes: int):
-        R, D = Q.shape
+    def launch_single_scale(self, ls_all, Q, Res, H, moved_out, n_sb: int, n_sub: int, sub_w: int, lo: int, hi: int, is_odd: int, passes: int, batch: int = 1):
+        R, D = Q.shape[-2], Q.shape[-1]
         stream = torch.cuda.current_stream(Q.device).cuda_stream
         vals = [
             ctypes.c_uint64(ls_all.data_ptr()), ctypes.c_uint64(Q.data_ptr()),
@@ -654,13 +766,13 @@ class _V15CodeCDEngine:
             ctypes.c_int(sub_w), ctypes.c_int(lo), ctypes.c_int(hi), ctypes.c_int(is_odd), ctypes.c_int(passes),
         ]
         rc = self.cu.cuLaunchKernel(
-            self.fn_scale1, (R + 7) // 8, 1, 1, 256, 1, 1, 0, ctypes.c_void_p(stream), self._pack_args(vals), None,
+            self.fn_scale1, (R + 7) // 8, int(batch), 1, 256, 1, 1, 0, ctypes.c_void_p(stream), self._pack_args(vals), None,
         )
         if rc != 0:
             raise RuntimeError(f"cuLaunchKernel(v15_single_scale_cd_f32) failed: rc={rc}")
 
-    def launch_2scale(self, sc_all, m_all, dm_sb, Q, Res, H, moved_out, n_sb: int, n_sub: int, sub_w: int, max_v: int, passes: int):
-        R, D = Q.shape
+    def launch_2scale(self, sc_all, m_all, dm_sb, Q, Res, H, moved_out, n_sb: int, n_sub: int, sub_w: int, max_v: int, passes: int, batch: int = 1):
+        R, D = Q.shape[-2], Q.shape[-1]
         stream = torch.cuda.current_stream(Q.device).cuda_stream
         vals = [
             ctypes.c_uint64(sc_all.data_ptr()), ctypes.c_uint64(m_all.data_ptr()),
@@ -671,7 +783,7 @@ class _V15CodeCDEngine:
             ctypes.c_int(sub_w), ctypes.c_int(max_v), ctypes.c_int(passes),
         ]
         rc = self.cu.cuLaunchKernel(
-            self.fn_scale2, (R + 7) // 8, 1, 1, 256, 1, 1, 0, ctypes.c_void_p(stream), self._pack_args(vals), None,
+            self.fn_scale2, (R + 7) // 8, int(batch), 1, 256, 1, 1, 0, ctypes.c_void_p(stream), self._pack_args(vals), None,
         )
         if rc != 0:
             raise RuntimeError(f"cuLaunchKernel(v15_2scale_cd_f32) failed: rc={rc}")
@@ -1095,5 +1207,278 @@ def refine_v15_inplace(
                 fmt, raw, Q, H_gram, C_gram,
                 passes=1, ridge=ridge, clamp_range=clamp_range,
                 single_d_refit_fn=single_d_refit_fn,
+            )
+    return raw, Q, m1 + m2 + m3
+
+
+# ===========================================================================
+# V22.6: 3D-Batched V15 Full-Hessian Polish (B experts in 1 GPU grid, 7x-9x faster!)
+# ===========================================================================
+@torch.no_grad()
+def refine_codes_full_h_batch(
+    fmt: str,
+    raw_b: torch.Tensor,   # [B, R, n_sb, bb] uint8
+    Q_b: torch.Tensor,     # [B, R, D] fp32
+    H_b: torch.Tensor,     # [B, D, D] fp32
+    C_b: torch.Tensor,     # [B, R, D] fp32
+    passes: int = 2,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """V22.6 3D-batched Full-H discrete code CD over B experts in ONE grid_y=B kernel launch."""
+    if fmt not in CODE_CD_UNIFORM_SPEC and fmt != "IQ4_XS":
+        return raw_b, Q_b, 0
+    dev = Q_b.device
+    if dev.type != "cuda":
+        B = Q_b.shape[0]
+        raws, Qs, tot = [], [], 0
+        for bi in range(B):
+            r_i, q_i, m_i = refine_codes_full_h(fmt, raw_b[bi], Q_b[bi], H_b[bi], C_b[bi], passes=passes)
+            raws.append(r_i); Qs.append(q_i); tot += m_i
+        return torch.stack(raws), torch.stack(Qs), tot
+
+    B, R, D = Q_b.shape
+    n_sb, bb = raw_b.shape[2], raw_b.shape[3]
+    raw_dev = raw_b.to(device=dev).contiguous()
+    raw_flat = raw_dev.view(B * R, n_sb, bb)
+    Hf = H_b.to(device=dev, dtype=torch.float32).contiguous()
+    Cf = C_b.to(device=dev, dtype=torch.float32).contiguous()
+    H_diag = Hf.diagonal(dim1=1, dim2=2).contiguous()
+
+    if fmt == "Q2_K":
+        q, st = _extract_q2k_codes_and_steps(raw_flat); wr = _write_q2k_codes; lo, hi, is_iq = 0, 3, 0
+    elif fmt == "Q3_K":
+        q, st = v9c.extract_q3k_codes_and_steps(raw_flat); wr = v9c.write_q3k_codes; lo, hi, is_iq = -4, 3, 0
+    elif fmt == "Q4_K":
+        q, st = v9c.extract_q4k_codes_and_steps(raw_flat); wr = v9c.write_q4k_codes; lo, hi, is_iq = 0, 15, 0
+    elif fmt == "Q5_K":
+        q, st = v9c.extract_q5k_codes_and_steps(raw_flat); wr = v9c.write_q5k_codes; lo, hi, is_iq = 0, 31, 0
+    elif fmt == "Q6_K":
+        q, st = v9c.extract_q6k_codes_and_steps(raw_flat); wr = v9c.write_q6k_codes; lo, hi, is_iq = -32, 31, 0
+    else:  # IQ4_XS
+        q, st = v9c.extract_iq4xs_codes_and_steps(raw_flat); wr = v9c.write_iq4xs_codes; lo, hi, is_iq = 0, 15, 1
+
+    q_flat = q.reshape(B, R, D).to(torch.int32).contiguous()
+    a_flat = st.expand_as(q).reshape(B, R, D).float().contiguous()
+    Q_out = Q_b.float().clone().contiguous()
+    Res = (torch.bmm(Q_out, Hf) - Cf).contiguous()
+    moved_t = torch.zeros(1, device=dev, dtype=torch.int32)
+
+    _V15CodeCDEngine.get(dev).launch(q_flat, a_flat, Q_out, Res, Hf, H_diag, moved_t, lo, hi, passes, is_iq, batch=B)
+    n_mv = int(moved_t.item())
+    if n_mv == 0:
+        return raw_b, Q_b, 0
+    raw_out = wr(raw_flat, q_flat.view_as(q), inplace=False).view(B, R, n_sb, bb)
+    if raw_b.device != dev:
+        raw_out = raw_out.to(raw_b.device)
+    return raw_out, Q_out, n_mv
+
+
+@torch.no_grad()
+def refit_2scale_d_dmin_batch_inplace(
+    fmt: str,
+    raw_b: torch.Tensor,   # [B, R, n_sb, bb] uint8
+    Q_b: torch.Tensor,     # [B, R, D] fp32
+    H_b: torch.Tensor,     # [B, D, D] fp32
+    C_b: torch.Tensor,     # [B, R, D] fp32
+    ridge: float = 1e-2,
+    clamp_range: tuple[float, float] = (0.70, 1.40),
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """V22.6 Batched 2-Scale (d, dmin) Closed-Form Exact FP16 Refit over B experts (10 bmm + 1 solve_ex!)."""
+    if fmt not in TWO_SCALE_SPEC:
+        return raw_b, Q_b, 0
+    d_off, dm_off, n_sub, sub_w, _ = TWO_SCALE_SPEC[fmt]
+    B, R, D = Q_b.shape
+    n_sb = D // 256
+    dev = Q_b.device
+    Hf = H_b.to(device=dev, dtype=torch.float32)
+    Cf = C_b.to(device=dev, dtype=torch.float32)
+    Qf = Q_b.float()
+
+    raw_dev = raw_b.to(device=dev)
+    d_old = raw_dev[..., d_off:d_off + 2].contiguous().view(torch.float16).squeeze(-1).float()   # [B, R, n_sb]
+    dm_old = raw_dev[..., dm_off:dm_off + 2].contiguous().view(torch.float16).squeeze(-1).float()
+    _, m_all = _extract_2scale_sc_m(fmt, raw_dev)                                                 # [B, R, n_sb, n_sub]
+    B_blk = (dm_old.unsqueeze(-1) * m_all.float()).repeat_interleave(sub_w, dim=-1)               # [B, R, n_sb, 256]
+    Q_blk = Qf.view(B, R, n_sb, 256)
+    A_blk = Q_blk + B_blk
+    neg_B_blk = -B_blk
+    C_blk = Cf.view(B, R, n_sb, 256)
+
+    M = 2 * n_sb
+    G = torch.zeros((B, R, M, M), device=dev, dtype=torch.float32)
+    rhs = torch.empty((B, R, M), device=dev, dtype=torch.float32)
+    rhs[:, :, :n_sb] = (A_blk * C_blk).sum(dim=-1)
+    rhs[:, :, n_sb:] = (neg_B_blk * C_blk).sum(dim=-1)
+
+    for b in range(n_sb):
+        c0, c1 = b * 256, (b + 1) * 256
+        AB_b = torch.cat([A_blk[:, :, b, :], neg_B_blk[:, :, b, :]], dim=1)       # [B, 2R, 256]
+        ABH = torch.bmm(AB_b, Hf[:, c0:c1, c0:]).view(B, 2, R, n_sb - b, 256)
+        AH_tail, BH_tail = ABH[:, 0], ABH[:, 1]
+        A_tail, nB_tail = A_blk[:, :, b:, :], neg_B_blk[:, :, b:, :]
+        g_aa = (A_tail * AH_tail).sum(dim=-1)
+        g_ba = (nB_tail * AH_tail).sum(dim=-1)
+        g_ab = (A_tail * BH_tail).sum(dim=-1)
+        g_bb = (nB_tail * BH_tail).sum(dim=-1)
+        G[:, :, b:n_sb, b] = g_aa
+        G[:, :, b, b:n_sb] = g_aa
+        G[:, :, n_sb + b:, b] = g_ba
+        G[:, :, b, n_sb + b:] = g_ba
+        G[:, :, b:n_sb, n_sb + b] = g_ab
+        G[:, :, n_sb + b, b:n_sb] = g_ab
+        G[:, :, n_sb + b:, n_sb + b] = g_bb
+        G[:, :, n_sb + b, n_sb + b:] = g_bb
+        if b > 0:
+            AH_pre = torch.bmm(A_blk[:, :, b, :], Hf[:, c0:c1, :c0]).view(B, R, b, 256)
+            g_ba_pre = (neg_B_blk[:, :, :b, :] * AH_pre).sum(dim=-1)
+            G[:, :, n_sb:n_sb + b, b] = g_ba_pre
+            G[:, :, b, n_sb:n_sb + b] = g_ba_pre
+
+    G_flat = G.view(B * R, M, M)
+    rhs_flat = rhs.view(B * R, M)
+    tr = G_flat.diagonal(dim1=1, dim2=2).mean(dim=-1).clamp_min(1e-8)
+    eye_m = torch.eye(M, device=dev, dtype=torch.float32)[None, :, :]
+    sol, info = torch.linalg.solve_ex(
+        G_flat + (ridge * tr)[:, None, None] * eye_m,
+        (rhs_flat + (ridge * tr)[:, None]).unsqueeze(-1),
+    )
+    sol = sol.squeeze(-1).view(B, R, M)
+    bad = (info.view(B, R) != 0) | (~torch.isfinite(sol).all(dim=-1))
+    al_a = torch.where(bad.unsqueeze(-1), torch.ones_like(d_old), sol[:, :, :n_sb].clamp(clamp_range[0], clamp_range[1]))
+    al_b = torch.where(bad.unsqueeze(-1), torch.ones_like(dm_old), sol[:, :, n_sb:].clamp(clamp_range[0], clamp_range[1]))
+
+    nz_d = (d_old.abs() > 1e-12) & torch.isfinite(d_old)
+    nz_dm = (dm_old.abs() > 1e-12) & torch.isfinite(dm_old)
+    d_new = torch.where(nz_d, (d_old * al_a).clamp(-65504.0, 65504.0).to(torch.float16), d_old.to(torch.float16))
+    dm_new = torch.where(nz_dm, (dm_old * al_b).clamp(-65504.0, 65504.0).to(torch.float16), dm_old.to(torch.float16))
+    safe_d = torch.where(nz_d, d_old, torch.ones_like(d_old))
+    safe_dm = torch.where(nz_dm, dm_old, torch.ones_like(dm_old))
+    ra = torch.where(nz_d, d_new.float() / safe_d, torch.ones_like(d_old))
+    rb = torch.where(nz_dm, dm_new.float() / safe_dm, torch.ones_like(dm_old))
+
+    r_vec = torch.cat([ra, rb], dim=-1).view(B * R, M)
+    obj_old = G_flat.sum(dim=(-1, -2)) - 2.0 * rhs_flat.sum(dim=-1)
+    Gr = torch.bmm(G_flat, r_vec.unsqueeze(-1)).squeeze(-1)
+    obj_new = (r_vec * (Gr - 2.0 * rhs_flat)).sum(dim=-1)
+    acc = ((obj_new < obj_old - 1e-9) & torch.isfinite(obj_new)).view(B, R) & (~bad)
+    n_acc = int(acc.sum().item())
+    if n_acc == 0:
+        return raw_b, Qf, 0
+    Q_cand = (A_blk * ra.unsqueeze(-1) - B_blk * rb.unsqueeze(-1)).view(B, R, D)
+    raw_out = raw_dev.clone()
+    d_new_u8 = d_new.unsqueeze(-1).contiguous().view(torch.uint8)
+    dm_new_u8 = dm_new.unsqueeze(-1).contiguous().view(torch.uint8)
+    acc_u8 = acc[:, :, None, None]
+    raw_out[..., d_off:d_off + 2] = torch.where(acc_u8, d_new_u8, raw_out[..., d_off:d_off + 2])
+    raw_out[..., dm_off:dm_off + 2] = torch.where(acc_u8, dm_new_u8, raw_out[..., dm_off:dm_off + 2])
+    Q_out = torch.where(acc[:, :, None], Q_cand, Qf)
+    if raw_b.device != dev:
+        raw_out = raw_out.to(raw_b.device)
+    return raw_out, Q_out, n_acc
+
+
+@torch.no_grad()
+def refine_subblock_scales_correlated_batch(
+    fmt: str,
+    raw_b: torch.Tensor,   # [B, R, n_sb, bb] uint8
+    Q_b: torch.Tensor,     # [B, R, D] fp32
+    H_b: torch.Tensor,     # [B, D, D] fp32
+    C_b: torch.Tensor,     # [B, R, D] fp32
+    passes: int = 2,
+    ridge: float = 1e-2,
+    clamp_range: tuple[float, float] = (0.70, 1.40),
+    single_d_refit_batch_fn=None,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """V22.6 3D-batched Full-H correlated sub-block scale CD + batched super-block scale refit."""
+    dev = Q_b.device
+    B, R, D = Q_b.shape
+    n_sb, bb = raw_b.shape[2], raw_b.shape[3]
+    if dev.type != "cuda":
+        raws, Qs, tot = [], [], 0
+        for bi in range(B):
+            r_i, q_i, m_i = refine_subblock_scales_correlated(
+                fmt, raw_b[bi], Q_b[bi], H_b[bi], C_b[bi], passes=passes, ridge=ridge, clamp_range=clamp_range,
+            )
+            raws.append(r_i); Qs.append(q_i); tot += m_i
+        return torch.stack(raws), torch.stack(Qs), tot
+
+    Hf = H_b.to(device=dev, dtype=torch.float32).contiguous()
+    Cf = C_b.to(device=dev, dtype=torch.float32).contiguous()
+    Q = Q_b.float().clone().contiguous()
+    raw_dev = raw_b.to(device=dev).contiguous()
+    raw_flat = raw_dev.view(B * R, n_sb, bb)
+    n_tot = 0
+
+    if fmt in SINGLE_LS_SPEC:
+        lo, hi, is_odd = SINGLE_LS_SPEC[fmt]
+        ls_flat = v6sub.extract_subblock_ls(raw_flat, fmt).to(torch.int32).contiguous()
+        n_sub = ls_flat.shape[-1]
+        sub_w = 256 // n_sub
+        ls_cur = ls_flat.view(B, R, n_sb, n_sub)
+        Res = (torch.bmm(Q, Hf) - Cf).contiguous()
+        if sub_w <= 32:
+            mv_t = torch.zeros(1, device=dev, dtype=torch.int32)
+            _V15CodeCDEngine.get(dev).launch_single_scale(
+                ls_cur, Q, Res, Hf, mv_t, n_sb, n_sub, sub_w, lo, hi, 1 if is_odd else 0, passes, batch=B,
+            )
+            n_tot = int(mv_t.item())
+        raw_out = v6sub.write_subblock_ls(raw_flat, fmt, ls_cur.view(B * R, n_sb, n_sub)).view(B, R, n_sb, bb) if n_tot > 0 else raw_dev
+        if single_d_refit_batch_fn is not None:
+            raw_out, Q, n_d = single_d_refit_batch_fn(fmt, raw_out, Q, Hf, Cf, ridge=ridge, clamp_range=clamp_range)
+        else:
+            n_d = 0
+        if raw_b.device != dev:
+            raw_out = raw_out.to(raw_b.device)
+        return raw_out, Q, n_tot + n_d
+
+    if fmt in TWO_SCALE_SPEC:
+        d_off, dm_off, n_sub, sub_w, max_v = TWO_SCALE_SPEC[fmt]
+        dm_sb = raw_dev[..., dm_off:dm_off + 2].contiguous().view(torch.float16).squeeze(-1).float().contiguous()
+        sc, m = _extract_2scale_sc_m(fmt, raw_dev)
+        sc = sc.to(torch.int32).contiguous()
+        m = m.to(torch.int32).contiguous()
+        Res = (torch.bmm(Q, Hf) - Cf).contiguous()
+        if sub_w <= 32:
+            mv_t = torch.zeros(1, device=dev, dtype=torch.int32)
+            _V15CodeCDEngine.get(dev).launch_2scale(
+                sc, m, dm_sb, Q, Res, Hf, mv_t, n_sb, n_sub, sub_w, max_v, passes, batch=B,
+            )
+            n_tot = int(mv_t.item())
+        raw_out = _pack_2scale_sc_m(fmt, raw_dev, sc, m) if n_tot > 0 else raw_dev
+        raw_out, Q, n_d = refit_2scale_d_dmin_batch_inplace(fmt, raw_out, Q, Hf, Cf, ridge=ridge, clamp_range=clamp_range)
+        if raw_b.device != dev:
+            raw_out = raw_out.to(raw_b.device)
+        return raw_out, Q, n_tot + n_d
+
+    return raw_b, Q, 0
+
+
+@torch.no_grad()
+def refine_v15_batch_inplace(
+    fmt: str,
+    raw_b: torch.Tensor,   # [B, R, n_sb, bb] uint8
+    Q_b: torch.Tensor,     # [B, R, D] fp32
+    H_b: torch.Tensor,     # [B, D, D] fp32
+    C_b: torch.Tensor,     # [B, R, D] fp32
+    scale_passes: int = 2,
+    code_passes: int = 2,
+    ridge: float = 1e-2,
+    clamp_range: tuple[float, float] = (0.70, 1.40),
+    single_d_refit_batch_fn=None,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """V22.6 Unified 3D-Batched V15 Joint Scale+Code Polish over B experts simultaneously."""
+    raw, Q, m1 = refine_subblock_scales_correlated_batch(
+        fmt, raw_b, Q_b, H_b, C_b,
+        passes=scale_passes, ridge=ridge, clamp_range=clamp_range,
+        single_d_refit_batch_fn=single_d_refit_batch_fn,
+    )
+    m2 = 0
+    m3 = 0
+    if code_passes > 0 and (fmt in CODE_CD_UNIFORM_SPEC or fmt == "IQ4_XS"):
+        raw, Q, m2 = refine_codes_full_h_batch(fmt, raw, Q, H_b, C_b, passes=code_passes)
+        if m2 > 0:
+            raw, Q, m3 = refine_subblock_scales_correlated_batch(
+                fmt, raw, Q, H_b, C_b,
+                passes=1, ridge=ridge, clamp_range=clamp_range,
+                single_d_refit_batch_fn=single_d_refit_batch_fn,
             )
     return raw, Q, m1 + m2 + m3

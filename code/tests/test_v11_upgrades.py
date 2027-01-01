@@ -815,6 +815,58 @@ def main():
             assert (eng_v19.unpack(fmt_eb, rb_eb[0]) - wb_eb[0]).abs().max().item() < 1e-5
         print(f"[PASS 27] V22.5 Blackwell Round 3 (13-fmt FP32 unpack 0.0 diff, Q4_K/IQ4_XS/Q2_K 16-32x, 2D MoE batch) OK!")
 
+        # 28. V22.6 sm_80/A100 & 3D-Batched E2E Parity:
+        #     (2D single-SB IQ4_XS/Q4_K/IQ1_S/IQ1_M, 3D-batched V15, prepare_projection_cache_batch,
+        #      2D-batched QK=32 IQ4_NL/MXFP4/Q5_0/Q8_0 + scale fold, Stage 2 fused_moe_qk32_grad_bf16)
+        import nvrtc_qk32 as qk32_m
+        import qwen4_stage2_fast as s2f_m
+        H_eb_stack = torch.stack(hs_eb)
+        C_eb_stack = torch.bmm(torch.stack(ws_eb), H_eb_stack)
+        caches_eb_b, lay_eb_b = eng_v19.prepare_projection_cache_batch(H_eb_stack, ("IQ4_XS",))
+        for bi in range(4):
+            assert torch.equal(cs_eb[bi]["sb_order"], caches_eb_b[bi]["sb_order"])
+            assert (cs_eb[bi]["H_p"] - caches_eb_b[bi]["H_p"]).abs().max().item() == 0.0
+        for fmt28 in ("IQ4_XS", "Q4_K", "IQ3_S", "IQ1_S", "IQ1_M"):
+            rb28, qb28 = v9_m.qronos_iq_alt_refine_batch(
+                eng_v19, fmt28, ws_eb, hs_eb, ds_eb, [None] * 4, caches_eb_b, sweeps=3, layout=lay_eb_b, refine_passes=1,
+            )
+            rb28_v, qb28_v, _ = v9_m.refit_superblock_d_batch_inplace(fmt28, rb28, qb28, H_eb_stack, C_eb_stack)
+            q_unp28 = eng_v19.unpack(fmt28, rb28_v.reshape(-1, rb28_v.shape[2], rb28_v.shape[3])).reshape_as(qb28_v)
+            assert (q_unp28 - qb28_v).abs().max().item() < 1e-4, f"{fmt28} V22.6 batched V15 unpack mismatch"
+            l_pre = (torch.bmm(qb28.float() - torch.stack(ws_eb), H_eb_stack) * (qb28.float() - torch.stack(ws_eb))).sum().item()
+            l_post = (torch.bmm(qb28_v.float() - torch.stack(ws_eb), H_eb_stack) * (qb28_v.float() - torch.stack(ws_eb))).sum().item()
+            assert l_post <= l_pre + 1e-5, f"{fmt28} V22.6 batched V15 regressed: {l_pre} -> {l_post}"
+        eng_q32 = qk32_m.NVRTCQK32Engine.get(dev)
+        W32_t = torch.randn((4, 64, 640), device=dev) * 0.04
+        X32_t = torch.randn((4, 256, 640), device=dev)
+        H32_t = torch.bmm(X32_t.transpose(1, 2), X32_t) / 256.0 + 0.05 * torch.eye(640, device=dev)[None]
+        for fmt32 in ("IQ4_NL", "MXFP4", "Q5_0", "Q8_0"):
+            r32, wq32 = eng_q32.quantize_hessian_cdvp_batch(fmt32, W32_t, H32_t, return_fp32=True)
+            assert (eng_q32.unpack_fp32(fmt32, r32, W32_t.shape) - wq32).abs().max().item() < 1e-5
+            if qk32_m.QK32_META[fmt32]["has_fp16_d"]:
+                sd32 = 1.0 + 0.1 * torch.randn((4, 64, 640 // 32), device=dev)
+                u_sc = eng_q32.unpack_fp32(fmt32, r32, W32_t.shape, s_d=sd32)
+                r32_f = r32.clone()
+                eng_q32.fold_scales_inplace(fmt32, r32_f, sd32)
+                assert (u_sc - eng_q32.unpack_fp32(fmt32, r32_f, W32_t.shape)).abs().max().item() == 0.0
+        dy32 = torch.randn((256, 128), device=dev, dtype=torch.bfloat16)
+        x32 = torch.randn((256, 640), device=dev, dtype=torch.bfloat16)
+        w32_m = (torch.randn((8, 128, 640), device=dev) * 0.03).bfloat16()
+        inv32 = torch.rand((8, 128, 20), device=dev, dtype=torch.float32) + 0.5
+        cnt32 = [32, 0, 64, 32, 32, 32, 32, 32]
+        offs32 = torch.tensor(cnt32, device=dev, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+        sd_cu32 = torch.empty((8, 128, 20), device=dev, dtype=torch.float32)
+        s2f_m._FusedMoEGradEngine.get(dev).launch_qk32(dy32, x32, w32_m, inv32, offs32, sd_cu32, 8, 128, 640, 20)
+        sd_ref32 = torch.zeros_like(sd_cu32)
+        t_pos = 0
+        for ei, c_i in enumerate(cnt32):
+            if c_i > 0:
+                gw = torch.mm(dy32[t_pos:t_pos + c_i].T, x32[t_pos:t_pos + c_i], out_dtype=torch.float32)
+                sd_ref32[ei] = (gw * w32_m[ei].float()).view(128, 20, 32).sum(-1) * inv32[ei]
+            t_pos += c_i
+        assert float(torch.nn.functional.cosine_similarity(sd_cu32.flatten(), sd_ref32.flatten(), dim=0)) > 0.999999
+        print(f"[PASS 28] V22.6 sm_80/A100 3D-Batched Stage1/V15/QK32 + Stage2 Zero-dW QK32 Grad OK!")
+
     print("ALL V11+ SHARED UPGRADE TESTS PASSED!")
 
 

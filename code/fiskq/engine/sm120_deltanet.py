@@ -11,9 +11,14 @@ except Exception:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_iq3xxs_vs_ista as core
+from fiskq import runtime as _rt
 # Preserve original reference functions before any patching (version-safe across transformers releases)
 _ORIG_CHUNK_GATED_DELTA_RULE = getattr(qm, "torch_chunk_gated_delta_rule", None)
 _ORIG_CAUSAL_CONV1D_FORWARD = getattr(qm, "causal_conv1d_forward", None)
+
+
+def _l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
+    return x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
 
 CUDA_DELTANET_SRC = r'''
 // =========================================================================
@@ -131,14 +136,14 @@ class _SM120DeltaNetKernels:
         with torch.cuda.device(self.device):
             _ = torch.zeros(1, device=self.device)
             torch.cuda.synchronize(self.device)
-        nvrtc_path = core._find_nvrtc_dll()
+        nvrtc_path = _rt.find_nvrtc_lib()
         if nvrtc_path is None:
-            raise FileNotFoundError("Could not locate nvrtc64_*.dll.")
+            raise FileNotFoundError("Could not locate libnvrtc.so* / nvrtc64_*.dll.")
         if os.name == "nt" and hasattr(os, "add_dll_directory"):
             os.add_dll_directory(os.path.dirname(nvrtc_path))
 
         self.nvrtc = ctypes.CDLL(nvrtc_path)
-        self.cuda = ctypes.WinDLL("nvcuda.dll") if os.name == "nt" else ctypes.CDLL("libcuda.so.1")
+        self.cuda = _rt.load_cuda_driver()
 
         self.nvrtc.nvrtcCreateProgram.argtypes = [
             ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p, ctypes.c_char_p,
@@ -409,8 +414,8 @@ def fast_chunk_gated_delta_rule(
     key = key.transpose(1, 2).float()
     if use_qk_l2norm_in_kernel:
         qk_eps = float(kwargs.get("eps", _QK_L2NORM_EPS))
-        query = qm.l2norm(query, dim=-1, eps=qk_eps)
-        key = qm.l2norm(key, dim=-1, eps=qk_eps)
+        query = _l2norm(query, dim=-1, eps=qk_eps)
+        key = _l2norm(key, dim=-1, eps=qk_eps)
     query = query * (k_head_dim ** -0.5)
 
     if num_k_heads != num_v_heads:

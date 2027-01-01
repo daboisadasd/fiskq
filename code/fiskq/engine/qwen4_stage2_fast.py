@@ -166,6 +166,80 @@ extern "C" __global__ void fused_moe_sb_grad_bf16(
         }
     }
 }
+
+// V22.6: Single-launch Zero-dW Fused Fubini MoE QK=32 Gradient Kernel (IQ4_NL / Q5_0 / Q8_0 / MXFP4!)
+// Grid: (nb, (R + 7) // 8, E), Block: (256, 1, 1) -> 8 warps = 8 rows x 32 cols = 1 QK=32 block/warp.
+// 3 KB SMEM, ~24 regs/thread -> 100% A100/Blackwell occupancy, zero dW DRAM writes!
+extern "C" __global__ void fused_moe_qk32_grad_bf16(
+    const unsigned short* __restrict__ dy,      // [N, R] bf16 (sorted by expert)
+    const unsigned short* __restrict__ x,       // [N, D] bf16 (sorted by expert)
+    const unsigned short* __restrict__ W,       // [E, R, D] bf16
+    const float* __restrict__ inv_s,            // [E, R, nb] fp32 or nullptr
+    const int* __restrict__ offs,               // [E] int32 inclusive end offsets
+    float* __restrict__ out_sd,                 // [E, R, nb] fp32
+    int E, int R, int D, int nb
+) {
+    const int e = blockIdx.z;
+    const int t_start = (e == 0) ? 0 : offs[e - 1];
+    const int t_end = offs[e];
+    const int b = blockIdx.x;
+    const int r0 = blockIdx.y * 8;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;   // 0..7 -> row offset
+    const int lane = tid & 31;   // 0..31 -> exact col in QK=32 block
+    const int r = r0 + warp;
+
+    if (t_start >= t_end) {
+        if (r < R && lane == 0) {
+            out_sd[((long long)e * R + r) * nb + b] = 0.0f;
+        }
+        return;
+    }
+
+    const int col = (b << 5) + lane;
+    const float w_reg = (r < R) ? bf16_to_f32(W[((long long)e * R + r) * D + col]) : 0.0f;
+
+    const int TK = 32;
+    __shared__ unsigned short s_x[TK][32];
+    __shared__ float s_dy[TK][8];
+
+    float acc = 0.0f;
+    for (int t0 = t_start; t0 < t_end; t0 += TK) {
+        int nt = t_end - t0;
+        if (nt > TK) nt = TK;
+        for (int tr = warp; tr < nt; tr += 8) {
+            s_x[tr][lane] = x[(long long)(t0 + tr) * D + col];
+        }
+        if (tid < nt * 8) {
+            int tr = tid >> 3;
+            int rk = tid & 7;
+            int rr = r0 + rk;
+            s_dy[tr][rk] = (rr < R) ? bf16_to_f32(dy[(long long)(t0 + tr) * R + rr]) : 0.0f;
+        }
+        __syncthreads();
+
+        if (r < R) {
+            #pragma unroll 4
+            for (int tr = 0; tr < nt; ++tr) {
+                float xv = bf16_to_f32(s_x[tr][lane]);
+                acc = fmaf(s_dy[tr][warp], xv * w_reg, acc);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (r < R) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc += __shfl_down_sync(0xffffffff, acc, off);
+        }
+        if (lane == 0) {
+            long long oidx = ((long long)e * R + r) * nb + b;
+            if (inv_s != nullptr) acc *= inv_s[oidx];
+            out_sd[oidx] = acc;
+        }
+    }
+}
 """
 
 
@@ -195,7 +269,11 @@ class _FusedMoEGradEngine:
             rc = self.cu.cuModuleGetFunction(ctypes.byref(self.fn), self.mod, b"fused_moe_sb_grad_bf16")
             if rc != 0:
                 raise RuntimeError(f"cuModuleGetFunction(fused_moe_sb_grad_bf16) failed: rc={rc}")
-        print(f"[Kernel] NVRTC compiled Fused Zero-dW MoE Grad {arch} CUBIN in {time.perf_counter()-t0:.2f}s", flush=True)
+            self.fn_qk32 = ctypes.c_void_p()
+            rc = self.cu.cuModuleGetFunction(ctypes.byref(self.fn_qk32), self.mod, b"fused_moe_qk32_grad_bf16")
+            if rc != 0:
+                raise RuntimeError(f"cuModuleGetFunction(fused_moe_qk32_grad_bf16) failed: rc={rc}")
+        print(f"[Kernel] NVRTC compiled Fused Zero-dW MoE Grad (QK256+QK32) {arch} CUBIN in {time.perf_counter()-t0:.2f}s", flush=True)
 
     @classmethod
     def get(cls, device: torch.device) -> "_FusedMoEGradEngine":
@@ -228,6 +306,24 @@ class _FusedMoEGradEngine:
         )
         if rc != 0:
             raise RuntimeError(f"cuLaunchKernel(fused_moe_sb_grad_bf16) failed: rc={rc}")
+
+    def launch_qk32(self, dy, x, w, inv_s, offs, out_sd, E: int, R: int, D: int, nb: int):
+        vals = [
+            ctypes.c_uint64(dy.data_ptr()),
+            ctypes.c_uint64(x.data_ptr()),
+            ctypes.c_uint64(w.data_ptr()),
+            ctypes.c_uint64(inv_s.data_ptr() if inv_s is not None else 0),
+            ctypes.c_uint64(offs.data_ptr()),
+            ctypes.c_uint64(out_sd.data_ptr()),
+            ctypes.c_int(E), ctypes.c_int(R), ctypes.c_int(D), ctypes.c_int(nb),
+        ]
+        args = (ctypes.c_void_p * len(vals))(*[ctypes.cast(ctypes.byref(v), ctypes.c_void_p) for v in vals])
+        stream = torch.cuda.current_stream(dy.device).cuda_stream
+        rc = self.cu.cuLaunchKernel(
+            self.fn_qk32, nb, (R + 7) // 8, E, 256, 1, 1, 0, ctypes.c_void_p(stream), args, None,
+        )
+        if rc != 0:
+            raise RuntimeError(f"cuLaunchKernel(fused_moe_qk32_grad_bf16) failed: rc={rc}")
 
 
 def _routes(x, ids, weights, experts):
@@ -310,6 +406,29 @@ def _weight_grads(dy, x, counts, w, pos, neg, inv, basis, spec, use_min, use_ls,
     blocks = width // 256
     ns, length = spec
     main = pos if use_min else w
+
+    # V22.6: Single-launch Zero-dW Fused Fubini MoE QK=32 CUDA path (e.g. IQ4_NL width=640!)
+    if (
+        offs is not None
+        and dy.is_cuda
+        and dy.dtype == torch.bfloat16
+        and x.dtype == torch.bfloat16
+        and main.dtype == torch.bfloat16
+        and (not use_min)
+        and (not use_ls)
+        and (width % 256) != 0
+        and (width % 32) == 0
+    ):
+        nb = width // 32
+        dy_c = dy.contiguous()
+        x_c = x.contiguous()
+        w_c = main.contiguous()
+        inv_c = inv.contiguous() if inv is not None else None
+        sd = torch.empty((experts, rows, nb), dtype=torch.float32, device=w.device)
+        _FusedMoEGradEngine.get(w.device).launch_qk32(
+            dy_c, x_c, w_c, inv_c, offs, sd, experts, rows, width, nb,
+        )
+        return sd, None, None
 
     # Fast single-launch Zero-dW Fused Fubini CUDA path for BF16 MoE (cos=1.00000000, zero dW scratch!)
     if (

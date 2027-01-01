@@ -3084,7 +3084,7 @@ __device__ __forceinline__ int nearest_iq4nl_idx(float t, const float* s_mid) {
     return lo;
 }
 
-extern "C" __global__ __launch_bounds__(128, 4) void iq4xs_imatrix_fused_k(
+extern "C" __global__ __launch_bounds__(128, 3) void iq4xs_imatrix_fused_k(
     const float* __restrict__ W_f32,        // [R, D]
     const float* __restrict__ H_diag,       // [D]
     unsigned char* __restrict__ raw_out,    // [R * n_sb * 136] (mode==1)

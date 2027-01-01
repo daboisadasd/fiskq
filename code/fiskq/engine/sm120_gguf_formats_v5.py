@@ -1489,20 +1489,22 @@ class SM120V5TenFormatEngine(f3.SM120FastEightFormatEngine):
             l_list = [l0[e * rows:(e + 1) * rows, c["sb_order"], :] for e, c in enumerate(caches)]
             n_list = [neg0[e * rows:(e + 1) * rows, c["sb_order"], :] for e, c in enumerate(caches)]
             d_list = [d0[e * rows:(e + 1) * rows, c["sb_order"]] for e, c in enumerate(caches)]
+            qidx = torch.cat(q_list, dim=0).contiguous()
+            ls16 = torch.cat(l_list, dim=0).contiguous()
+            neg32 = torch.cat(n_list, dim=0).contiguous()
+            d = torch.cat(d_list, dim=0).to(torch.float16).float().contiguous()
+            del q_list, l_list, n_list, d_list
         else:
-            q_list, l_list, n_list, d_list = [], [], [], []
-            for w, diag, c in zip(weights, diagonals, caches):
-                q0, l0, neg0, d0 = self._imatrix_iq1m_v5(w, diag, iters=4)
-                so = c["sb_order"]
-                q_list.append(q0[:, so, :])
-                l_list.append(l0[:, so, :])
-                n_list.append(neg0[:, so, :])
-                d_list.append(d0[:, so])
-        qidx = torch.cat(q_list, dim=0).contiguous()
-        ls16 = torch.cat(l_list, dim=0).contiguous()
-        neg32 = torch.cat(n_list, dim=0).contiguous()
-        d = torch.cat(d_list, dim=0).to(torch.float16).float().contiguous()
-        del q_list, l_list, n_list, d_list
+            ids, _ = self._batch_orders(caches, rows)
+            x_cat = torch.stack(tuple(weights), dim=1).reshape(rows, batch * cols).contiguous()
+            h_cat = torch.cat(tuple(diagonals), dim=0).contiguous()
+            q0, l0, neg0, d0 = self._imatrix_iq1m_v5(x_cat, h_cat, iters=4)
+            del x_cat, h_cat
+            qidx = self._gather_fields(q0, ids, n_sb).contiguous()
+            ls16 = self._gather_fields(l0, ids, n_sb).contiguous()
+            neg32 = self._gather_fields(neg0, ids, n_sb).contiguous()
+            d = self._gather_fields(d0, ids, n_sb).to(torch.float16).float().contiguous()
+            del q0, l0, neg0, d0
 
         with f3._ieee_fp32_matmul(dev):
             rhs = [
@@ -1550,6 +1552,67 @@ class SM120V5TenFormatEngine(f3.SM120FastEightFormatEngine):
             return torch.cat([part.index_select(1, c["inv_sb_order"]) for part, c in zip(grouped.unbind(), caches)], dim=0)
         packed = pack_iq1_m(_restore(qidx), _restore(ls16), _restore(neg32), _restore(d))
         return packed.reshape(batch, rows, n_sb, -1), self.unpack("IQ1_M", packed).reshape(batch, rows, cols)
+
+    @torch.no_grad()
+    def quantize_expert_batch_single_sb(
+        self, fmt: str, weights_3d: torch.Tensor, H_sb_3d: torch.Tensor,
+        H_diag_2d: torch.Tensor, rhs_3d: torch.Tensor, sweeps: int = 4,
+        active_rows: torch.Tensor = None,
+    ):
+        batch, rows, cols = weights_3d.shape
+        if fmt != "IQ1_M" or batch <= 1:
+            return super().quantize_expert_batch_single_sb(
+                fmt, weights_3d, H_sb_3d, H_diag_2d, rhs_3d, sweeps=sweeps, active_rows=active_rows,
+            )
+        if cols != QK_K:
+            raise ValueError(f"Expected single-superblock cols=={QK_K}, got {cols}")
+        dev = weights_3d.device
+        n_rows_tot = batch * rows
+        x_cat = weights_3d.transpose(0, 1).contiguous().reshape(rows, batch * QK_K)
+        h_cat = H_diag_2d.reshape(-1).contiguous()
+        q0, l0, neg0, d0 = self._imatrix_iq1m_v5(x_cat, h_cat, iters=4)
+        del x_cat, h_cat
+        qidx = q0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1, 32)
+        ls16 = l0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1, 16)
+        neg32 = neg0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1, 32)
+        d = d0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1).to(torch.float16).float().contiguous()
+        del q0, l0, neg0, d0
+        H_sb_3d = H_sb_3d.contiguous()
+        rhs_3d = rhs_3d.contiguous()
+        with f3._ieee_fp32_matmul(dev):
+            cur = self.unpack("IQ1_M", pack_iq1_m(qidx, ls16, neg32, d)).reshape(batch, rows, QK_K)
+            grad = torch.bmm(cur, H_sb_3d).sub_(rhs_3d)
+            del cur
+            change = torch.empty((batch, rows, QK_K), device=dev, dtype=torch.float32)
+            grid_blocks = (rows + 7) // 8
+            for sw in range(sweeps):
+                prev_state = (qidx.clone(), ls16.clone(), neg32.clone(), d.clone()) if sw < sweeps - 1 else None
+                self._launch_v5(
+                    "iq1m_superblock_cd_v5",
+                    (grid_blocks, batch, 1), (256, 1, 1),
+                    [
+                        ctypes.c_void_p(H_sb_3d.data_ptr()),
+                        ctypes.c_void_p(grad.data_ptr()),
+                        ctypes.c_void_p(qidx.data_ptr()),
+                        ctypes.c_void_p(ls16.data_ptr()),
+                        ctypes.c_void_p(neg32.data_ptr()),
+                        ctypes.c_void_p(d.data_ptr()),
+                        ctypes.c_void_p(change.data_ptr()),
+                        ctypes.c_void_p(self.d_grid1s_u64.data_ptr()),
+                        ctypes.c_int(rows),
+                        ctypes.c_int(QK_K),
+                        ctypes.c_int(0),
+                        ctypes.c_int(1),
+                    ],
+                )
+                if prev_state is not None:
+                    ch_u8 = self._row_changed_u8((qidx, ls16, neg32, d), prev_state, n_rows_tot)
+                    if not bool(ch_u8.any().item()):
+                        break
+                    grad.baddbmm_(change, H_sb_3d)
+            del grad, change
+        packed = pack_iq1_m(qidx, ls16, neg32, d)
+        return packed.reshape(batch, rows, 1, -1), self.unpack("IQ1_M", packed).reshape(batch, rows, QK_K)
 
     @torch.no_grad()
     def quantize_cd_vp_single_sb(

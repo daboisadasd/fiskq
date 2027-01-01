@@ -1915,23 +1915,27 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1s_superblock_cd_v3(
     float ga = warp_sum(ga_p);
     __syncwarp();
 
-    float haa = 0.0f;
+    float hu_c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int tile = 0; tile < 16; ++tile) {
         const int r0 = tile * 16;
         #pragma unroll
         for (int i = 0; i < 16; ++i) s_H16[i][tid] = H_sb[(r0 + i) * 256 + tid];
         __syncthreads();
-        for (int i = 0; i < 16; ++i) {
-            float du_p = 0.0f;
-            if (valid_r) {
+        if (valid_r) {
+            for (int i = 0; i < 16; ++i) {
+                float ui = s_u[warp_id][r0 + i];
                 #pragma unroll
-                for (int c = 0; c < 8; ++c) du_p = fmaf(s_H16[i][col_base + c], u_sb[c], du_p);
+                for (int c = 0; c < 8; ++c) hu_c[c] = fmaf(s_H16[i][col_base + c], ui, hu_c[c]);
             }
-            float du = warp_sum(du_p);
-            if (valid_r && lane == 0) haa = fmaf(s_u[warp_id][r0 + i], du, haa);
         }
         __syncthreads();
     }
+    float haa_p = 0.0f;
+    if (valid_r) {
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) haa_p = fmaf(u_sb[c], hu_c[c], haa_p);
+    }
+    float haa = warp_sum(haa_p);
 
     float dd = 0.0f;
     if (valid_r && lane == 0 && haa > 1e-12f) {
@@ -2223,12 +2227,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq2xxs_superblock_cd_v3(
             s_H32[row32 * 32 + lane] = H_sb[(c0 + row32) * 256 + (c0 + lane)];
         }
         __syncthreads();
-        float haa = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            float term = valid_r ? (s_H32[i * 32 + lane] * s_u[warp_id][lane]) : 0.0f;
-            float hu = warp_sum(term);
-            if (valid_r && lane == 0) haa = fmaf(s_u[warp_id][i], hu, haa);
+        float hu_lane = 0.0f;
+        if (valid_r) {
+            #pragma unroll 8
+            for (int i = 0; i < 32; ++i) hu_lane = fmaf(s_H32[i * 32 + lane], s_u[warp_id][i], hu_lane);
         }
+        float haa = warp_sum(valid_r ? (s_u[warp_id][lane] * hu_lane) : 0.0f);
         __syncthreads();
 
         const int ls_old = __shfl_sync(0xffffffff, ls_lane, l_start);
@@ -2284,23 +2288,27 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq2xxs_superblock_cd_v3(
     float ga = warp_sum(ga_p);
     __syncwarp();
 
-    float haa = 0.0f;
+    float hu_c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int tile = 0; tile < 16; ++tile) {
         const int r0 = tile * 16;
         #pragma unroll
         for (int i = 0; i < 16; ++i) s_H16[i][tid] = H_sb[(r0 + i) * 256 + tid];
         __syncthreads();
-        for (int i = 0; i < 16; ++i) {
-            float du_p = 0.0f;
-            if (valid_r) {
+        if (valid_r) {
+            for (int i = 0; i < 16; ++i) {
+                float ui = s_u[warp_id][r0 + i];
                 #pragma unroll
-                for (int c = 0; c < 8; ++c) du_p = fmaf(s_H16[i][col_base + c], u_sb[c], du_p);
+                for (int c = 0; c < 8; ++c) hu_c[c] = fmaf(s_H16[i][col_base + c], ui, hu_c[c]);
             }
-            float du = warp_sum(du_p);
-            if (valid_r && lane == 0) haa = fmaf(s_u[warp_id][r0 + i], du, haa);
         }
         __syncthreads();
     }
+    float haa_p = 0.0f;
+    if (valid_r) {
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) haa_p = fmaf(u_sb[c], hu_c[c], haa_p);
+    }
+    float haa = warp_sum(haa_p);
 
     float dd = 0.0f;
     if (valid_r && lane == 0 && haa > 1e-12f) {
@@ -2642,23 +2650,27 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq2xs_superblock_cd_v3(
     float ga = warp_sum(ga_p);
     __syncwarp();
 
-    float haa = 0.0f;
+    float hu_c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int tile = 0; tile < 16; ++tile) {
         const int r0 = tile * 16;
         #pragma unroll
         for (int i = 0; i < 16; ++i) s_H16[i][tid] = H_sb[(r0 + i) * 256 + tid];
         __syncthreads();
-        for (int i = 0; i < 16; ++i) {
-            float du_p = 0.0f;
-            if (valid_r) {
+        if (valid_r) {
+            for (int i = 0; i < 16; ++i) {
+                float ui = s_u[warp_id][r0 + i];
                 #pragma unroll
-                for (int c = 0; c < 8; ++c) du_p = fmaf(s_H16[i][col_base + c], u_sb[c], du_p);
+                for (int c = 0; c < 8; ++c) hu_c[c] = fmaf(s_H16[i][col_base + c], ui, hu_c[c]);
             }
-            float du = warp_sum(du_p);
-            if (valid_r && lane == 0) haa = fmaf(s_u[warp_id][r0 + i], du, haa);
         }
         __syncthreads();
     }
+    float haa_p = 0.0f;
+    if (valid_r) {
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) haa_p = fmaf(u_sb[c], hu_c[c], haa_p);
+    }
+    float haa = warp_sum(haa_p);
 
     float dd = 0.0f;
     if (valid_r && lane == 0 && haa > 1e-12f) {
@@ -2976,23 +2988,27 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq2s_superblock_cd_v3(
     float ga = warp_sum(ga_p);
     __syncwarp();
 
-    float haa = 0.0f;
+    float hu_c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int tile = 0; tile < 16; ++tile) {
         const int r0 = tile * 16;
         #pragma unroll
         for (int i = 0; i < 16; ++i) s_H16[i][tid] = H_sb[(r0 + i) * 256 + tid];
         __syncthreads();
-        for (int i = 0; i < 16; ++i) {
-            float du_p = 0.0f;
-            if (valid_r) {
+        if (valid_r) {
+            for (int i = 0; i < 16; ++i) {
+                float ui = s_u[warp_id][r0 + i];
                 #pragma unroll
-                for (int c = 0; c < 8; ++c) du_p = fmaf(s_H16[i][col_base + c], u_sb[c], du_p);
+                for (int c = 0; c < 8; ++c) hu_c[c] = fmaf(s_H16[i][col_base + c], ui, hu_c[c]);
             }
-            float du = warp_sum(du_p);
-            if (valid_r && lane == 0) haa = fmaf(s_u[warp_id][r0 + i], du, haa);
         }
         __syncthreads();
     }
+    float haa_p = 0.0f;
+    if (valid_r) {
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) haa_p = fmaf(u_sb[c], hu_c[c], haa_p);
+    }
+    float haa = warp_sum(haa_p);
 
     float dd = 0.0f;
     if (valid_r && lane == 0 && haa > 1e-12f) {
@@ -3184,7 +3200,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq3xxs_superblock_cd_v3(
                 if (spass == 1) break;
 
                 int any_q_changed = 0;
-                for (int qhalf = 0; qhalf < 2; ++qhalf) {
+                #pragma unroll
+            for (int qhalf = 0; qhalf < 2; ++qhalf) {
                     const int qoff = qhalf * 4;
                     const int old_q = __shfl_sync(0xffffffff, qhalf == 0 ? q0 : q1, owner);
                     if (valid_r && lane == owner) {
@@ -3307,12 +3324,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq3xxs_superblock_cd_v3(
             s_H32[row32 * 32 + lane] = H_sb[(c0 + row32) * 256 + (c0 + lane)];
         }
         __syncthreads();
-        float haa = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            float term = valid_r ? (s_H32[i * 32 + lane] * s_u[warp_id][lane]) : 0.0f;
-            float hu = warp_sum(term);
-            if (valid_r && lane == 0) haa = fmaf(s_u[warp_id][i], hu, haa);
+        float hu_lane = 0.0f;
+        if (valid_r) {
+            #pragma unroll 8
+            for (int i = 0; i < 32; ++i) hu_lane = fmaf(s_H32[i * 32 + lane], s_u[warp_id][i], hu_lane);
         }
+        float haa = warp_sum(valid_r ? (s_u[warp_id][lane] * hu_lane) : 0.0f);
         __syncthreads();
 
         int ls_old = __shfl_sync(0xffffffff, ls_lane, l_start);
@@ -3368,23 +3385,27 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq3xxs_superblock_cd_v3(
     float ga = warp_sum(ga_p);
     __syncwarp();
 
-    float haa = 0.0f;
+    float hu_c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int tile = 0; tile < 16; ++tile) {
         const int r0 = tile * 16;
         #pragma unroll
         for (int i = 0; i < 16; ++i) s_H16[i][tid] = H_sb[(r0 + i) * 256 + tid];
         __syncthreads();
-        for (int i = 0; i < 16; ++i) {
-            float du_p = 0.0f;
-            if (valid_r) {
+        if (valid_r) {
+            for (int i = 0; i < 16; ++i) {
+                float ui = s_u[warp_id][r0 + i];
                 #pragma unroll
-                for (int c = 0; c < 8; ++c) du_p = fmaf(s_H16[i][col_base + c], u_sb[c], du_p);
+                for (int c = 0; c < 8; ++c) hu_c[c] = fmaf(s_H16[i][col_base + c], ui, hu_c[c]);
             }
-            float du = warp_sum(du_p);
-            if (valid_r && lane == 0) haa = fmaf(s_u[warp_id][r0 + i], du, haa);
         }
         __syncthreads();
     }
+    float haa_p = 0.0f;
+    if (valid_r) {
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) haa_p = fmaf(u_sb[c], hu_c[c], haa_p);
+    }
+    float haa = warp_sum(haa_p);
 
     float dd = 0.0f;
     if (valid_r && lane == 0 && haa > 1e-12f) {
@@ -3537,6 +3558,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq3s_superblock_cd_v3(
             }
             __syncwarp();
 
+            #pragma unroll
             for (int qhalf = 0; qhalf < 2; ++qhalf) {
                 const int qoff = qhalf * 4;
                 const int old_q = __shfl_sync(0xffffffff, qhalf == 0 ? q0 : q1, owner);
@@ -3668,12 +3690,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq3s_superblock_cd_v3(
             s_H32[row32 * 32 + lane] = H_sb[(c0 + row32) * 256 + (c0 + lane)];
         }
         __syncthreads();
-        float haa = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            float term = valid_r ? (s_H32[i * 32 + lane] * s_u[warp_id][lane]) : 0.0f;
-            float hu = warp_sum(term);
-            if (valid_r && lane == 0) haa = fmaf(s_u[warp_id][i], hu, haa);
+        float hu_lane = 0.0f;
+        if (valid_r) {
+            #pragma unroll 8
+            for (int i = 0; i < 32; ++i) hu_lane = fmaf(s_H32[i * 32 + lane], s_u[warp_id][i], hu_lane);
         }
+        float haa = warp_sum(valid_r ? (s_u[warp_id][lane] * hu_lane) : 0.0f);
         __syncthreads();
 
         int ls_old = __shfl_sync(0xffffffff, ls_lane, l_start);
@@ -3729,23 +3751,27 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq3s_superblock_cd_v3(
     float ga = warp_sum(ga_p);
     __syncwarp();
 
-    float haa = 0.0f;
+    float hu_c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int tile = 0; tile < 16; ++tile) {
         const int r0 = tile * 16;
         #pragma unroll
         for (int i = 0; i < 16; ++i) s_H16[i][tid] = H_sb[(r0 + i) * 256 + tid];
         __syncthreads();
-        for (int i = 0; i < 16; ++i) {
-            float du_p = 0.0f;
-            if (valid_r) {
+        if (valid_r) {
+            for (int i = 0; i < 16; ++i) {
+                float ui = s_u[warp_id][r0 + i];
                 #pragma unroll
-                for (int c = 0; c < 8; ++c) du_p = fmaf(s_H16[i][col_base + c], u_sb[c], du_p);
+                for (int c = 0; c < 8; ++c) hu_c[c] = fmaf(s_H16[i][col_base + c], ui, hu_c[c]);
             }
-            float du = warp_sum(du_p);
-            if (valid_r && lane == 0) haa = fmaf(s_u[warp_id][r0 + i], du, haa);
         }
         __syncthreads();
     }
+    float haa_p = 0.0f;
+    if (valid_r) {
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) haa_p = fmaf(u_sb[c], hu_c[c], haa_p);
+    }
+    float haa = warp_sum(haa_p);
 
     float dd = 0.0f;
     if (valid_r && lane == 0 && haa > 1e-12f) {
@@ -3775,7 +3801,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq3s_superblock_cd_v3(
 // =========================================================================
 // PART B6: IQ4_XS v3.2 CD Kernel (Signed-d [-65504, +65504] + strict descent + skip)
 // =========================================================================
-extern "C" __global__ __launch_bounds__(256, 3) void iq4xs_superblock_cd_v3(
+extern "C" __global__ __launch_bounds__(256, 2) void iq4xs_superblock_cd_v3(
     const float* __restrict__ H_sb,
     const float* __restrict__ G_all,
     unsigned char* __restrict__ qidx_all,
@@ -3789,6 +3815,7 @@ extern "C" __global__ __launch_bounds__(256, 3) void iq4xs_superblock_cd_v3(
     __shared__ float s_H16[16][260];
     __shared__ float s_u[WARPS][256];
     __shared__ float s_kv[16];
+    __shared__ float s_mid[15];
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -3809,6 +3836,8 @@ extern "C" __global__ __launch_bounds__(256, 3) void iq4xs_superblock_cd_v3(
     const long long col_off = (long long)sb_idx * 256;
 
     if (tid < 16) s_kv[tid] = d_kv4[tid];
+    __syncthreads();
+    if (tid < 15) s_mid[tid] = 0.5f * (s_kv[tid] + s_kv[tid + 1]);
     __syncthreads();
 
     const int sb32 = lane >> 2;
@@ -3839,39 +3868,41 @@ extern "C" __global__ __launch_bounds__(256, 3) void iq4xs_superblock_cd_v3(
         for (int i = 0; i < 16; ++i) s_H16[i][tid] = H_sb[(r0 + i) * 256 + tid];
         __syncthreads();
 
-        for (int i = 0; i < 16; ++i) {
-            const int k = r0 + i;
-            const int owner = k >> 3;
-            const int off = k & 7;
-            float delta = 0.0f;
+        for (int g_loc = 0; g_loc < 2; ++g_loc) {
+            const int owner = tile * 2 + g_loc;
+            #pragma unroll
+            for (int off = 0; off < 8; ++off) {
+                const int i = g_loc * 8 + off;
+                const int k = r0 + i;
+                float delta = 0.0f;
 
-            if (valid_r && lane == owner && fabsf(dl_lane) > 1e-12f) {
-                float h_kk = s_H16[i][k];
-                if (h_kk > 1e-12f) {
-                    float w_opt = w[off] - g[off] / h_kk;
-                    int best_q = qi[off];
-                    float best_err = fabsf(w[off] - w_opt);
-                    #pragma unroll
-                    for (int cand = 0; cand < 16; ++cand) {
-                        float err = fabsf(dl_lane * s_kv[cand] - w_opt);
-                        if (err < best_err) { best_err = err; best_q = cand; }
-                    }
-                    if (best_q != qi[off]) {
-                        float w_new = dl_lane * s_kv[best_q];
-                        float cand_d = w_new - w[off];
-                        if (cand_d * (2.0f * g[off] + cand_d * h_kk) < 0.0f) {
-                            delta = cand_d;
-                            qi[off] = best_q;
-                            w[off]  = w_new;
-                            dw[off] += delta;
+                if (valid_r && lane == owner && fabsf(dl_lane) > 1e-12f) {
+                    float h_kk = s_H16[i][k];
+                    if (h_kk > 1e-12f) {
+                        float w_opt = w[off] - g[off] / h_kk;
+                        float t = w_opt / dl_lane;
+                        int best_q = 0;
+                        if (t > s_mid[7])          best_q += 8;
+                        if (t > s_mid[best_q + 3]) best_q += 4;
+                        if (t > s_mid[best_q + 1]) best_q += 2;
+                        if (t > s_mid[best_q])     best_q += 1;
+                        if (best_q != qi[off]) {
+                            float w_new = dl_lane * s_kv[best_q];
+                            float cand_d = w_new - w[off];
+                            if (cand_d * (2.0f * g[off] + cand_d * h_kk) < 0.0f) {
+                                delta = cand_d;
+                                qi[off] = best_q;
+                                w[off]  = w_new;
+                                dw[off] += delta;
+                            }
                         }
                     }
                 }
-            }
-            delta = __shfl_sync(0xffffffff, delta, owner);
-            if (valid_r && delta != 0.0f) {
-                #pragma unroll
-                for (int c = 0; c < 8; ++c) g[c] = fmaf(s_H16[i][col_base + c], delta, g[c]);
+                delta = __shfl_sync(0xffffffff, delta, owner);
+                if (valid_r && delta != 0.0f) {
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) g[c] = fmaf(s_H16[i][col_base + c], delta, g[c]);
+                }
             }
         }
         __syncthreads();
@@ -3901,12 +3932,12 @@ extern "C" __global__ __launch_bounds__(256, 3) void iq4xs_superblock_cd_v3(
             s_H32[row32 * 32 + lane] = H_sb[(c0 + row32) * 256 + (c0 + lane)];
         }
         __syncthreads();
-        float haa = 0.0f;
-        for (int i = 0; i < 32; ++i) {
-            float term = valid_r ? (s_H32[i * 32 + lane] * s_u[warp_id][lane]) : 0.0f;
-            float hu = warp_sum(term);
-            if (valid_r && lane == 0) haa = fmaf(s_u[warp_id][i], hu, haa);
+        float hu_lane = 0.0f;
+        if (valid_r) {
+            #pragma unroll 8
+            for (int i = 0; i < 32; ++i) hu_lane = fmaf(s_H32[i * 32 + lane], s_u[warp_id][i], hu_lane);
         }
+        float haa = warp_sum(valid_r ? (s_u[warp_id][lane] * hu_lane) : 0.0f);
         __syncthreads();
 
         int ls_old = __shfl_sync(0xffffffff, ls_lane, l_start);
@@ -3962,23 +3993,27 @@ extern "C" __global__ __launch_bounds__(256, 3) void iq4xs_superblock_cd_v3(
     float ga = warp_sum(ga_p);
     __syncwarp();
 
-    float haa = 0.0f;
+    float hu_c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int tile = 0; tile < 16; ++tile) {
         const int r0 = tile * 16;
         #pragma unroll
         for (int i = 0; i < 16; ++i) s_H16[i][tid] = H_sb[(r0 + i) * 256 + tid];
         __syncthreads();
-        for (int i = 0; i < 16; ++i) {
-            float du_p = 0.0f;
-            if (valid_r) {
+        if (valid_r) {
+            for (int i = 0; i < 16; ++i) {
+                float ui = s_u[warp_id][r0 + i];
                 #pragma unroll
-                for (int c = 0; c < 8; ++c) du_p = fmaf(s_H16[i][col_base + c], u_sb[c], du_p);
+                for (int c = 0; c < 8; ++c) hu_c[c] = fmaf(s_H16[i][col_base + c], ui, hu_c[c]);
             }
-            float du = warp_sum(du_p);
-            if (valid_r && lane == 0) haa = fmaf(s_u[warp_id][r0 + i], du, haa);
         }
         __syncthreads();
     }
+    float haa_p = 0.0f;
+    if (valid_r) {
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) haa_p = fmaf(u_sb[c], hu_c[c], haa_p);
+    }
+    float haa = warp_sum(haa_p);
 
     // Signed FP16 d update in [-65504, +65504] (matches ISTA / llama.cpp IQ4_XS full [-32, +31] range)
     float dd = 0.0f;
@@ -4070,29 +4105,32 @@ extern "C" __global__ __launch_bounds__(256, 2) void q4k_superblock_cd_v3(
         for (int i = 0; i < 16; ++i) s_H16[i][tid] = H_sb[(r0 + i) * 256 + tid];
         __syncthreads();
 
-        for (int i = 0; i < 16; ++i) {
-            const int k = r0 + i;
-            const int owner = k >> 3;
-            const int off = k & 7;
-            float delta = 0.0f;
-            if (valid_r && lane == owner && dl_lane > 1e-12f) {
-                float hkk = s_H16[i][k];
-                if (hkk > 1e-12f) {
-                    float w_opt = w[off] - g[off] / hkk;
-                    int q_new = (int)fminf(15.0f, fmaxf(0.0f, rintf((w_opt + ml_lane) / dl_lane)));
-                    if (q_new != qi[off]) {
-                        float w_new = dl_lane * (float)q_new - ml_lane;
-                        float cand_d = w_new - w[off];
-                        if (cand_d * (2.0f * g[off] + cand_d * hkk) < 0.0f) {
-                            delta = cand_d; qi[off] = q_new; w[off] = w_new; dw[off] += delta;
+        for (int g_loc = 0; g_loc < 2; ++g_loc) {
+            const int owner = tile * 2 + g_loc;
+            #pragma unroll
+            for (int off = 0; off < 8; ++off) {
+                const int i = g_loc * 8 + off;
+                const int k = r0 + i;
+                float delta = 0.0f;
+                if (valid_r && lane == owner && dl_lane > 1e-12f) {
+                    float hkk = s_H16[i][k];
+                    if (hkk > 1e-12f) {
+                        float w_opt = w[off] - g[off] / hkk;
+                        int q_new = (int)fminf(15.0f, fmaxf(0.0f, rintf((w_opt + ml_lane) / dl_lane)));
+                        if (q_new != qi[off]) {
+                            float w_new = dl_lane * (float)q_new - ml_lane;
+                            float cand_d = w_new - w[off];
+                            if (cand_d * (2.0f * g[off] + cand_d * hkk) < 0.0f) {
+                                delta = cand_d; qi[off] = q_new; w[off] = w_new; dw[off] += delta;
+                            }
                         }
                     }
                 }
-            }
-            delta = __shfl_sync(0xffffffff, delta, owner);
-            if (valid_r && delta != 0.0f) {
-                #pragma unroll
-                for (int c = 0; c < 8; ++c) g[c] = fmaf(s_H16[i][col_base + c], delta, g[c]);
+                delta = __shfl_sync(0xffffffff, delta, owner);
+                if (valid_r && delta != 0.0f) {
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) g[c] = fmaf(s_H16[i][col_base + c], delta, g[c]);
+                }
             }
         }
         __syncthreads();
@@ -4118,25 +4156,27 @@ extern "C" __global__ __launch_bounds__(256, 2) void q4k_superblock_cd_v3(
         float gb = warp_sum(gb_p);
         __syncwarp();
 
-        float haa = 0.0f, hab = 0.0f, hbb = 0.0f;
-        for (int half = 0; half < 2; ++half) {
-            const int r0 = c0 + half * 16;
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) s_H16[i][tid] = H_sb[(r0 + i) * 256 + tid];
-            __syncthreads();
-            for (int i = 0; i < 16; ++i) {
-                float h_entry = valid_r ? s_H16[i][c0 + lane] : 0.0f;
-                float hu = warp_sum(h_entry * (valid_r ? s_u[warp_id][lane] : 0.0f));
-                float h1 = warp_sum(h_entry);
-                if (valid_r && lane == 0) {
-                    float ur = s_u[warp_id][half * 16 + i];
-                    haa = fmaf(ur, hu, haa);
-                    hab = fmaf(-dm_r * ur, h1, hab);
-                    hbb = fmaf(dm_r * dm_r, h1, hbb);
-                }
-            }
-            __syncthreads();
+        float* s_H32 = &s_H16[0][0];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int row32 = k * 8 + warp_id;
+            s_H32[row32 * 32 + lane] = H_sb[(c0 + row32) * 256 + (c0 + lane)];
         }
+        __syncthreads();
+        float hu_lane = 0.0f, h1_lane = 0.0f;
+        if (valid_r) {
+            #pragma unroll 8
+            for (int i = 0; i < 32; ++i) {
+                float h_entry = s_H32[i * 32 + lane];
+                hu_lane = fmaf(h_entry, s_u[warp_id][i], hu_lane);
+                h1_lane += h_entry;
+            }
+        }
+        float u_lane = valid_r ? s_u[warp_id][lane] : 0.0f;
+        float haa = warp_sum(u_lane * hu_lane);
+        float hab = warp_sum((-dm_r * u_lane) * h1_lane);
+        float hbb = warp_sum(valid_r ? (dm_r * dm_r * h1_lane) : 0.0f);
+        __syncthreads();
 
         const int sc_old = __shfl_sync(0xffffffff, sc_lane, l_start);
         const int m_old  = __shfl_sync(0xffffffff, m_lane,  l_start);
@@ -4230,34 +4270,39 @@ extern "C" __global__ __launch_bounds__(256, 2) void q4k_superblock_cd_v3(
     float gb = warp_sum(gb_p);
     __syncwarp();
 
-    float haa = 0.0f, hbb = 0.0f, hab = 0.0f;
+    float hu_c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float hv_c[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int tile = 0; tile < 16; ++tile) {
         const int r0 = tile * 16;
         #pragma unroll
         for (int i = 0; i < 16; ++i) s_H16[i][tid] = H_sb[(r0 + i) * 256 + tid];
         __syncthreads();
-        for (int i = 0; i < 16; ++i) {
-            float du_p = 0.0f, dv_p = 0.0f;
-            if (valid_r) {
+        if (valid_r) {
+            for (int i = 0; i < 16; ++i) {
+                float ur = s_u[warp_id][r0 + i];
+                float vr = s_v[warp_id][r0 + i];
                 #pragma unroll
                 for (int c = 0; c < 8; ++c) {
                     float h = s_H16[i][col_base + c];
-                    du_p = fmaf(h, u_sb[c], du_p);
-                    dv_p = fmaf(h, v_sb, dv_p);
+                    hu_c[c] = fmaf(h, ur, hu_c[c]);
+                    hv_c[c] = fmaf(h, vr, hv_c[c]);
                 }
-            }
-            float du = warp_sum(du_p);
-            float dv = warp_sum(dv_p);
-            if (valid_r && lane == 0) {
-                float ur = s_u[warp_id][r0 + i];
-                float vr = s_v[warp_id][r0 + i];
-                haa = fmaf(ur, du, haa);
-                hbb = fmaf(vr, dv, hbb);
-                hab = fmaf(-ur, dv, hab);
             }
         }
         __syncthreads();
     }
+    float haa_p = 0.0f, hbb_p = 0.0f, hab_p = 0.0f;
+    if (valid_r) {
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            haa_p = fmaf(u_sb[c], hu_c[c], haa_p);
+            hbb_p = fmaf(v_sb, hv_c[c], hbb_p);
+            hab_p = fmaf(-u_sb[c], hv_c[c], hab_p);
+        }
+    }
+    float haa = warp_sum(haa_p);
+    float hbb = warp_sum(hbb_p);
+    float hab = warp_sum(hab_p);
 
     float dd = 0.0f, ddm = 0.0f;
     if (valid_r && lane == 0) {
@@ -5336,10 +5381,130 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
         H_diag_2d: torch.Tensor, rhs_3d: torch.Tensor, sweeps: int = 4,
         active_rows: torch.Tensor = None,
     ):
-        """Part 1 #4 + Part 2 #9: Dedicated 1-superblock batched CD-VP path (zero cache/perm/baddbmm)."""
+        """Part 1 #4 + Part 2 #9 + V22.6: Dedicated 1-superblock batched CD-VP path (zero cache/perm/baddbmm)."""
         batch, rows, cols = weights_3d.shape
         if cols != QK_K:
             raise ValueError(f"Expected single-superblock cols=={QK_K}, got {cols}")
+        dev = weights_3d.device
+
+        # V22.6: Native 2D-batched single-SB paths for IQ4_XS, Q4_K, and IQ1_S (4.5x-6x faster H24 refinement!)
+        if batch > 1 and fmt in ("IQ4_XS", "Q4_K", "IQ1_S"):
+            H_sb_3d = H_sb_3d.contiguous()
+            rhs_3d = rhs_3d.contiguous()
+            x_cat = weights_3d.transpose(0, 1).contiguous().reshape(rows, batch * QK_K)
+            h_cat = H_diag_2d.reshape(-1).contiguous()
+            n_rows_tot = batch * rows
+            ord_active = active_rows.contiguous().view(-1).to(torch.uint8).clone() if active_rows is not None else None
+            cuda = self.base_kernels.cuda
+            stream = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+
+            with _ieee_fp32_matmul(dev):
+                change = torch.empty((batch, rows, QK_K), device=dev, dtype=torch.float32)
+                if fmt == "IQ4_XS":
+                    q0, l0, d0 = self._imatrix_iq4xs_v3(x_cat, h_cat, iters=4)
+                    q = q0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1, 256)
+                    l = l0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1, 8)
+                    d = d0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1).to(torch.float16).float().contiguous()
+                    del q0, l0, d0
+                    cur = self.unpack("IQ4_XS", base5.pack_iq4_xs(q, l, d)).reshape(batch, rows, QK_K)
+                    grad = torch.bmm(cur, H_sb_3d).sub_(rhs_3d)
+                    del cur
+                    for sweep in range(sweeps):
+                        if ord_active is not None and not bool(ord_active.any().item()):
+                            break
+                        prev_state = (q.clone(), l.clone(), d.clone()) if sweep < sweeps - 1 else None
+                        args = [
+                            ctypes.c_uint64(H_sb_3d.data_ptr()), ctypes.c_uint64(grad.data_ptr()),
+                            ctypes.c_uint64(q.data_ptr()), ctypes.c_uint64(l.data_ptr()),
+                            ctypes.c_uint64(d.data_ptr()), ctypes.c_uint64(change.data_ptr()),
+                            ctypes.c_uint64(self.kv4_f32.data_ptr()),
+                            ctypes.c_int(rows), ctypes.c_int(QK_K), ctypes.c_int(0), ctypes.c_int(1),
+                            ctypes.c_uint64(ord_active.data_ptr() if ord_active is not None else 0),
+                        ]
+                        argv = (ctypes.c_void_p * len(args))(*(ctypes.addressof(p) for p in args))
+                        with torch.cuda.device(self.device):
+                            rc = cuda.cuLaunchKernel(self.fn_iq4xs_v3, (rows + 7) // 8, batch, 1, 256, 1, 1, 0, stream, argv, None)
+                        if rc:
+                            raise RuntimeError(f"IQ4_XS single-sb batched CUDA launch failed: {rc}")
+                        if prev_state is not None:
+                            ch_u8 = self._row_changed_u8((q, l, d), prev_state, n_rows_tot)
+                            ord_active = ch_u8 if ord_active is None else (ord_active & ch_u8)
+                            if bool(ch_u8.any().item()):
+                                grad.baddbmm_(change, H_sb_3d)
+                    packed = base5.pack_iq4_xs(q, l, d)
+                    return packed.reshape(batch, rows, 1, -1), self.unpack("IQ4_XS", packed).reshape(batch, rows, QK_K)
+
+                if fmt == "Q4_K":
+                    q0, sc0, m0, d0, dm0 = self._imatrix_q4k_v3(x_cat, h_cat, iters=4)
+                    q = q0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1, 256)
+                    sc = sc0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1, 8)
+                    m = m0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1, 8)
+                    d = d0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1).to(torch.float16).float().contiguous()
+                    dm = dm0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1).to(torch.float16).float().contiguous()
+                    del q0, sc0, m0, d0, dm0
+                    cur = self.unpack("Q4_K", f2.pack_q4_k(q, sc, m, d, dm)).reshape(batch, rows, QK_K)
+                    grad = torch.bmm(cur, H_sb_3d).sub_(rhs_3d)
+                    del cur
+                    for sweep in range(sweeps):
+                        if ord_active is not None and not bool(ord_active.any().item()):
+                            break
+                        prev_state = (q.clone(), sc.clone(), m.clone(), d.clone(), dm.clone()) if sweep < sweeps - 1 else None
+                        args = [
+                            ctypes.c_uint64(H_sb_3d.data_ptr()), ctypes.c_uint64(grad.data_ptr()),
+                            ctypes.c_uint64(q.data_ptr()), ctypes.c_uint64(sc.data_ptr()),
+                            ctypes.c_uint64(m.data_ptr()), ctypes.c_uint64(d.data_ptr()),
+                            ctypes.c_uint64(dm.data_ptr()), ctypes.c_uint64(change.data_ptr()),
+                            ctypes.c_int(rows), ctypes.c_int(QK_K), ctypes.c_int(0), ctypes.c_int(1),
+                            ctypes.c_uint64(ord_active.data_ptr() if ord_active is not None else 0),
+                        ]
+                        argv = (ctypes.c_void_p * len(args))(*(ctypes.addressof(p) for p in args))
+                        with torch.cuda.device(self.device):
+                            rc = cuda.cuLaunchKernel(self.fn_q4k_v3, (rows + 7) // 8, batch, 1, 256, 1, 1, 0, stream, argv, None)
+                        if rc:
+                            raise RuntimeError(f"Q4_K single-sb batched CUDA launch failed: {rc}")
+                        if prev_state is not None:
+                            ch_u8 = self._row_changed_u8((q, sc, m, d, dm), prev_state, n_rows_tot)
+                            ord_active = ch_u8 if ord_active is None else (ord_active & ch_u8)
+                            if bool(ch_u8.any().item()):
+                                grad.baddbmm_(change, H_sb_3d)
+                    packed = f2.pack_q4_k(q, sc, m, d, dm)
+                    return packed.reshape(batch, rows, 1, -1), self.unpack("Q4_K", packed).reshape(batch, rows, QK_K)
+
+                # IQ1_S
+                q0, l0, neg0, d0 = self._imatrix_iq1s_v3(x_cat, h_cat, iters=3)
+                q = q0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1, 32)
+                l = l0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1, 8)
+                neg = neg0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1, 8)
+                d = d0.transpose(0, 1).contiguous().reshape(n_rows_tot, 1).to(torch.float16).float().contiguous()
+                del q0, l0, neg0, d0
+                cur = self.unpack("IQ1_S", pack_iq1_s(q, l, neg, d)).reshape(batch, rows, QK_K)
+                grad = torch.bmm(cur, H_sb_3d).sub_(rhs_3d)
+                del cur
+                for sweep in range(sweeps):
+                    if ord_active is not None and not bool(ord_active.any().item()):
+                        break
+                    prev_state = (q.clone(), l.clone(), neg.clone(), d.clone()) if sweep < sweeps - 1 else None
+                    args = [
+                        ctypes.c_uint64(H_sb_3d.data_ptr()), ctypes.c_uint64(grad.data_ptr()),
+                        ctypes.c_uint64(q.data_ptr()), ctypes.c_uint64(l.data_ptr()),
+                        ctypes.c_uint64(neg.data_ptr()), ctypes.c_uint64(d.data_ptr()),
+                        ctypes.c_uint64(change.data_ptr()), ctypes.c_uint64(self.d_grid1s_u64.data_ptr()),
+                        ctypes.c_int(rows), ctypes.c_int(QK_K), ctypes.c_int(0), ctypes.c_int(1),
+                        ctypes.c_uint64(ord_active.data_ptr() if ord_active is not None else 0),
+                    ]
+                    argv = (ctypes.c_void_p * len(args))(*(ctypes.addressof(p) for p in args))
+                    with torch.cuda.device(self.device):
+                        rc = cuda.cuLaunchKernel(self.fn_iq1s_v3, (rows + 7) // 8, batch, 1, 256, 1, 1, 0, stream, argv, None)
+                    if rc:
+                        raise RuntimeError(f"IQ1_S single-sb batched CUDA launch failed: {rc}")
+                    if prev_state is not None:
+                        ch_u8 = self._row_changed_u8((q, l, neg, d), prev_state, n_rows_tot)
+                        ord_active = ch_u8 if ord_active is None else (ord_active & ch_u8)
+                        if bool(ch_u8.any().item()):
+                            grad.baddbmm_(change, H_sb_3d)
+                packed = pack_iq1_s(q, l, neg, d)
+                return packed.reshape(batch, rows, 1, -1), self.unpack("IQ1_S", packed).reshape(batch, rows, QK_K)
+
         if batch == 1 or fmt not in self._stage1_formats:
             raws, decs = [], []
             for bi in range(batch):
@@ -5372,6 +5537,7 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
             change = torch.empty((batch, rows, QK_K), device=dev, dtype=torch.float32)
             cuda = self.base_kernels.cuda
             stream = ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+            grad = None
             for sweep in range(sweeps):
                 last = (sweep == sweeps - 1)
                 cur_active = base_active if (parity and last) else ord_active
@@ -5379,9 +5545,10 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                     if parity and not last:
                         continue
                     break
-                cur = self.unpack(fmt, pack(q, signs, ls, d)).reshape(batch, rows, QK_K)
-                grad = torch.bmm(cur, H_sb_3d).sub_(rhs_3d)
-                del cur
+                if grad is None:
+                    cur = self.unpack(fmt, pack(q, signs, ls, d)).reshape(batch, rows, QK_K)
+                    grad = torch.bmm(cur, H_sb_3d).sub_(rhs_3d)
+                    del cur
                 track_conv = (not last) if parity else (sweep < sweeps - 1)
                 prev_state = (q.clone(), signs.clone(), ls.clone(), d.clone()) if track_conv else None
                 pointers = [H_sb_3d, grad, q, signs, ls, d, change, grid]
@@ -5402,6 +5569,8 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                 if track_conv:
                     ch_u8 = self._row_changed_u8((q, signs, ls, d), prev_state, n_rows_tot)
                     ord_active = ch_u8 if ord_active is None else (ord_active & ch_u8)
+                    if bool(ch_u8.any().item()):
+                        grad.baddbmm_(change, H_sb_3d)
         packed = pack(q, signs, ls, d)
         return packed.reshape(batch, rows, 1, -1), self.unpack(fmt, packed).reshape(batch, rows, QK_K)
 
@@ -5621,14 +5790,17 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                         d = torch.cat([d0[e*rows:(e+1)*rows, c["sb_order"]] for e, c in enumerate(caches)], dim=0).to(torch.float16).float().contiguous()
                         dm = torch.cat([dm0[e*rows:(e+1)*rows, c["sb_order"]] for e, c in enumerate(caches)], dim=0).to(torch.float16).float().contiguous()
                     else:
-                        qs, scs, ms, ds, dms = [], [], [], [], []
-                        for w, diag, c in zip(weights, diagonals, caches):
-                            q0, sc0, m0, d0, dm0 = self._imatrix_q4k_v3(w, diag, iters=4)
-                            so = c["sb_order"]
-                            qs.append(q0[:, so, :]); scs.append(sc0[:, so, :]); ms.append(m0[:, so, :])
-                            ds.append(d0[:, so]); dms.append(dm0[:, so])
-                        q = torch.cat(qs, dim=0).contiguous(); sc = torch.cat(scs, dim=0).contiguous(); m = torch.cat(ms, dim=0).contiguous()
-                        d = torch.cat(ds, dim=0).to(torch.float16).float().contiguous(); dm = torch.cat(dms, dim=0).to(torch.float16).float().contiguous()
+                        ids, _ = self._batch_orders(caches, rows)
+                        x_cat = torch.stack(tuple(weights), dim=1).reshape(rows, batch * cols).contiguous()
+                        h_cat = torch.cat(tuple(diagonals), dim=0).contiguous()
+                        q0, sc0, m0, d0, dm0 = self._imatrix_q4k_v3(x_cat, h_cat, iters=4)
+                        del x_cat, h_cat
+                        q = self._gather_fields(q0, ids, n_sb).contiguous()
+                        sc = self._gather_fields(sc0, ids, n_sb).contiguous()
+                        m = self._gather_fields(m0, ids, n_sb).contiguous()
+                        d = self._gather_fields(d0, ids, n_sb).to(torch.float16).float().contiguous()
+                        dm = self._gather_fields(dm0, ids, n_sb).to(torch.float16).float().contiguous()
+                        del q0, sc0, m0, d0, dm0
                     start = self.unpack("Q4_K", f2.pack_q4_k(q, sc, m, d, dm)).reshape(batch, rows, cols)
                     grad = torch.bmm(start, hp).sub_(rhs_stack)
                     del start
@@ -5672,13 +5844,15 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                         l = torch.cat([l0[e*rows:(e+1)*rows, c["sb_order"], :] for e, c in enumerate(caches)], dim=0).contiguous()
                         d = torch.cat([d0[e*rows:(e+1)*rows, c["sb_order"]] for e, c in enumerate(caches)], dim=0).to(torch.float16).float().contiguous()
                     else:
-                        qs, ls, ds = [], [], []
-                        for w, diag, c in zip(weights, diagonals, caches):
-                            q0, l0, d0 = self._imatrix_iq4xs_v3(w, diag, iters=4)
-                            so = c["sb_order"]
-                            qs.append(q0[:, so, :]); ls.append(l0[:, so, :]); ds.append(d0[:, so])
-                        q = torch.cat(qs, dim=0).contiguous(); l = torch.cat(ls, dim=0).contiguous()
-                        d = torch.cat(ds, dim=0).to(torch.float16).float().contiguous()
+                        ids, _ = self._batch_orders(caches, rows)
+                        x_cat = torch.stack(tuple(weights), dim=1).reshape(rows, batch * cols).contiguous()
+                        h_cat = torch.cat(tuple(diagonals), dim=0).contiguous()
+                        q0, l0, d0 = self._imatrix_iq4xs_v3(x_cat, h_cat, iters=4)
+                        del x_cat, h_cat
+                        q = self._gather_fields(q0, ids, n_sb).contiguous()
+                        l = self._gather_fields(l0, ids, n_sb).contiguous()
+                        d = self._gather_fields(d0, ids, n_sb).to(torch.float16).float().contiguous()
+                        del q0, l0, d0
                     start = self.unpack("IQ4_XS", base5.pack_iq4_xs(q, l, d)).reshape(batch, rows, cols)
                     grad = torch.bmm(start, hp).sub_(rhs_stack)
                     del start
@@ -5723,13 +5897,16 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
                         neg = torch.cat([n0[e*rows:(e+1)*rows, c["sb_order"], :] for e, c in enumerate(caches)], dim=0).contiguous()
                         d = torch.cat([d0[e*rows:(e+1)*rows, c["sb_order"]] for e, c in enumerate(caches)], dim=0).to(torch.float16).float().contiguous()
                     else:
-                        qs, ls, ns, ds = [], [], [], []
-                        for w, diag, c in zip(weights, diagonals, caches):
-                            q0, l0, n0, d0 = self._imatrix_iq1s_v3(w, diag, iters=3)
-                            so = c["sb_order"]
-                            qs.append(q0[:, so, :]); ls.append(l0[:, so, :]); ns.append(n0[:, so, :]); ds.append(d0[:, so])
-                        q = torch.cat(qs, dim=0).contiguous(); l = torch.cat(ls, dim=0).contiguous()
-                        neg = torch.cat(ns, dim=0).contiguous(); d = torch.cat(ds, dim=0).to(torch.float16).float().contiguous()
+                        ids, _ = self._batch_orders(caches, rows)
+                        x_cat = torch.stack(tuple(weights), dim=1).reshape(rows, batch * cols).contiguous()
+                        h_cat = torch.cat(tuple(diagonals), dim=0).contiguous()
+                        q0, l0, n0, d0 = self._imatrix_iq1s_v3(x_cat, h_cat, iters=3)
+                        del x_cat, h_cat
+                        q = self._gather_fields(q0, ids, n_sb).contiguous()
+                        l = self._gather_fields(l0, ids, n_sb).contiguous()
+                        neg = self._gather_fields(n0, ids, n_sb).contiguous()
+                        d = self._gather_fields(d0, ids, n_sb).to(torch.float16).float().contiguous()
+                        del q0, l0, n0, d0
                     start = self.unpack("IQ1_S", pack_iq1_s(q, l, neg, d)).reshape(batch, rows, cols)
                     grad = torch.bmm(start, hp).sub_(rhs_stack)
                     del start
@@ -5870,6 +6047,33 @@ class SM120FastEightFormatEngine(f2.SM120EightFormatEngine):
             "sb_order": sb_order, "inv_sb_order": inv_sb_order,
             "col_perm": col_perm, "H_p": H_p, "H_sb_list": H_sb_list,
         }
+
+    @torch.no_grad()
+    def prepare_hessian_cache_batch(self, H_stack: torch.Tensor) -> tuple[list[dict], tuple[torch.Tensor, list[torch.Tensor]]]:
+        """V22.6 Batched Hessian cache + layout prep: 1 batched sort + 2 batched gathers for all B experts!"""
+        dev = H_stack.device
+        B, d_in, _ = H_stack.shape
+        n_sb = d_in // QK_K
+        sb_order = torch.argsort(
+            H_stack.diagonal(dim1=1, dim2=2).view(B, n_sb, QK_K).sum(dim=-1), dim=-1, descending=True,
+        )
+        inv_sb_order = torch.argsort(sb_order, dim=-1)
+        col_perm = (sb_order.unsqueeze(-1) * QK_K + torch.arange(QK_K, device=dev).view(1, 1, QK_K)).reshape(B, d_in)
+        H_p_r = torch.gather(H_stack, 1, col_perm.unsqueeze(2).expand(B, d_in, d_in))
+        H_p = torch.gather(H_p_r, 2, col_perm.unsqueeze(1).expand(B, d_in, d_in)).contiguous()
+        del H_p_r
+        slabs = [H_p[:, b * QK_K:(b + 1) * QK_K, b * QK_K:(b + 1) * QK_K].contiguous() for b in range(n_sb)]
+        caches = [
+            {
+                "sb_order": sb_order[e],
+                "inv_sb_order": inv_sb_order[e],
+                "col_perm": col_perm[e],
+                "H_p": H_p[e],
+                "H_sb_list": [slabs[b][e] for b in range(n_sb)],
+            }
+            for e in range(B)
+        ]
+        return caches, (H_p, slabs)
 
     @torch.no_grad()
     def quantize_cd_vp(self, fmt: str, W_fp32: torch.Tensor, H_reg: torch.Tensor, H_diag: torch.Tensor,

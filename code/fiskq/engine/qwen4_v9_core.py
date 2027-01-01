@@ -938,6 +938,107 @@ def refit_superblock_d_inplace(
     return _refit_single_d_inplace(fmt, raw_u8, Q_f, H_gram, C_gram, ridge=ridge, clamp_range=clamp_range)
 
 
+@torch.no_grad()
+def _refit_single_d_batch_inplace(
+    fmt: str,
+    raw_b: torch.Tensor,   # [B, R, n_sb, bb] uint8
+    Q_b: torch.Tensor,     # [B, R, D] fp32
+    H_b: torch.Tensor,     # [B, D, D] fp32
+    C_b: torch.Tensor,     # [B, R, D] fp32
+    ridge: float = 1e-2,
+    clamp_range: tuple[float, float] = (0.70, 1.40),
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """V22.6 Batched Closed-Form Exact FP16 Super-Block Scale `d` Refit across B experts."""
+    d_off = SINGLE_D_OFFSET.get(fmt, -1)
+    if d_off < 0:
+        return raw_b, Q_b, 0
+    QK_K = 256
+    B, R, D = Q_b.shape
+    n_sb = D // QK_K
+    dev = Q_b.device
+    Hf = H_b.to(device=dev, dtype=torch.float32)
+    Cf = C_b.to(device=dev, dtype=torch.float32)
+    Qf = Q_b.float()
+    Q_blk = Qf.view(B, R, n_sb, QK_K)
+    C_blk = Cf.view(B, R, n_sb, QK_K)
+
+    G = torch.empty((B, R, n_sb, n_sb), device=dev, dtype=torch.float32)
+    for b in range(n_sb):
+        c0, c1 = b * QK_K, (b + 1) * QK_K
+        QbH = torch.bmm(Q_blk[:, :, b, :], Hf[:, c0:c1, c0:]).view(B, R, n_sb - b, QK_K)
+        g_col = (Q_blk[:, :, b:, :] * QbH).sum(dim=-1)
+        G[:, :, b:, b] = g_col
+        if b < n_sb - 1:
+            G[:, :, b, b + 1:] = g_col[:, :, 1:]
+    rhs = (Q_blk * C_blk).sum(dim=-1)  # [B, R, n_sb]
+
+    G_flat = G.view(B * R, n_sb, n_sb)
+    rhs_flat = rhs.view(B * R, n_sb)
+    tr = G_flat.diagonal(dim1=1, dim2=2).mean(dim=-1).clamp_min(1e-8)
+    eye = torch.eye(n_sb, device=dev, dtype=torch.float32)
+    G_reg = G_flat + (ridge * tr)[:, None, None] * eye[None, :, :]
+    rhs_reg = rhs_flat + (ridge * tr)[:, None]
+
+    sol, info = torch.linalg.solve_ex(G_reg, rhs_reg.unsqueeze(-1))
+    alpha = sol.squeeze(-1).view(B, R, n_sb)
+    bad = (info.view(B, R) != 0) | (~torch.isfinite(alpha).all(dim=-1))
+    alpha = torch.where(bad.unsqueeze(-1), torch.ones_like(alpha), alpha.clamp(clamp_range[0], clamp_range[1]))
+
+    raw_dev = raw_b.to(device=dev)
+    d_old = raw_dev[..., d_off:d_off + 2].contiguous().view(torch.float16).squeeze(-1)  # [B, R, n_sb]
+    d_old_f = d_old.float()
+    nz = (d_old_f.abs() > 0.0) & torch.isfinite(d_old_f)
+    d_new = torch.where(nz, (d_old_f * alpha).clamp(-65504.0, 65504.0).to(torch.float16), d_old)
+    safe_old = torch.where(nz, d_old_f, torch.ones_like(d_old_f))
+    r_real = torch.where(nz, d_new.float() / safe_old, torch.ones_like(d_old_f))
+
+    r_flat = r_real.view(B * R, n_sb)
+    obj_old = G_flat.sum(dim=(1, 2)) - 2.0 * rhs_flat.sum(dim=-1)
+    Gr = torch.bmm(G_flat, r_flat.unsqueeze(-1)).squeeze(-1)
+    obj_new = (r_flat * Gr).sum(dim=-1) - 2.0 * (r_flat * rhs_flat).sum(dim=-1)
+    d_obj = (obj_new - obj_old).view(B, R)
+    accept = (d_obj < -1e-9) & torch.isfinite(d_obj) & torch.isfinite(d_new.float()).all(dim=-1) & (~bad)
+    n_acc = int(accept.sum().item())
+    if n_acc > 0:
+        raw_out = raw_dev.clone()
+        d_new_u8 = d_new.unsqueeze(-1).contiguous().view(torch.uint8)
+        raw_out[..., d_off:d_off + 2] = torch.where(accept[:, :, None, None], d_new_u8, raw_out[..., d_off:d_off + 2])
+        Q_cand = (Q_blk * r_real.unsqueeze(-1)).view(B, R, D)
+        Q_out = torch.where(accept[:, :, None], Q_cand, Qf)
+        if raw_b.device != dev:
+            raw_out = raw_out.to(raw_b.device)
+        return raw_out, Q_out, n_acc
+    return raw_b, Qf, 0
+
+
+@torch.no_grad()
+def refit_superblock_d_batch_inplace(
+    fmt: str,
+    raw_b: torch.Tensor,
+    Q_b: torch.Tensor,
+    H_b: torch.Tensor,
+    C_b: torch.Tensor,
+    ridge: float = 1e-2,
+    clamp_range: tuple[float, float] = (0.70, 1.40),
+    enable_v15: bool = True,
+    scale_passes: int = 2,
+    code_passes: int = 2,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """V22.6 Batched V15 Full-Hessian Joint Scale+Code Polish over B experts simultaneously."""
+    if enable_v15:
+        import v15_scale_cd as v15
+        if fmt in v15.SINGLE_LS_SPEC or fmt in v15.TWO_SCALE_SPEC:
+            return v15.refine_v15_batch_inplace(
+                fmt, raw_b, Q_b, H_b, C_b,
+                scale_passes=scale_passes,
+                code_passes=code_passes,
+                ridge=ridge,
+                clamp_range=clamp_range,
+                single_d_refit_batch_fn=_refit_single_d_batch_inplace,
+            )
+    return _refit_single_d_batch_inplace(fmt, raw_b, Q_b, H_b, C_b, ridge=ridge, clamp_range=clamp_range)
+
+
 # ===========================================================================
 # 4. Phase 3a: Fused Tiled 248k Hybrid Forward+Reverse KL (Zero Extra VRAM!)
 # ===========================================================================
