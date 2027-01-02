@@ -306,6 +306,32 @@ def _ple_forward(
     return res_hc + gated + conv_out
 
 
+def _gdn_vhead_perm(nk: int, nv: int, device: torch.device | None = None) -> torch.Tensor:
+    """HF grouped (head // rep) -> stock llama.cpp / Strata tiled (head % nk) value-head permutation."""
+    rep = nv // nk
+    return torch.tensor([(h % nk) * rep + (h // nk) for h in range(nv)], dtype=torch.long, device=device)
+
+
+def _gdn_vhead_inv_perm(nk: int, nv: int, device: torch.device | None = None) -> torch.Tensor:
+    """Stock llama.cpp / Strata tiled (head % nk) -> HF grouped (head // rep) inverse permutation."""
+    rep = nv // nk
+    return torch.tensor([(h % rep) * nk + (h // rep) for h in range(nv)], dtype=torch.long, device=device)
+
+
+def _gdn_permute_v_rows(t: torch.Tensor, kdim: int, nv: int, dv: int, perm: torch.Tensor) -> torch.Tensor:
+    """Permute the V (and optional Z) head-blocks along dim 0 of a QKV / QKVZ / conv1d tensor."""
+    vdim = nv * dv
+    n_rows = t.shape[0]
+    rest = t.shape[1:]
+    parts = [t[: 2 * kdim]]
+    v_part = t[2 * kdim : 2 * kdim + vdim].view(nv, dv, *rest).index_select(0, perm).reshape(vdim, *rest)
+    parts.append(v_part)
+    if n_rows > 2 * kdim + vdim:
+        z_part = t[2 * kdim + vdim : 2 * kdim + 2 * vdim].view(nv, dv, *rest).index_select(0, perm).reshape(vdim, *rest)
+        parts.append(z_part)
+    return torch.cat(parts, dim=0)
+
+
 def _gdn_forward(
     x: torch.Tensor,          # [B, T, D]
     w: dict[str, torch.Tensor],
@@ -1548,25 +1574,44 @@ def quantize_stage1_streaming(
         attn_w_q = dict(attn_w)
         if is_lin:
             # Offline 100%-invariant SSM-norm smoothing before Q8_0 out_proj
-            act_v_head = hd_attn_out.view(cfg.linear_num_value_heads, cfg.linear_value_head_dim).mean(dim=0)
-            s_ssm, _, _ = v9.select_smooth_scale(act_v_head, attn_w["out_proj"].view(D, cfg.linear_num_value_heads, cfg.linear_value_head_dim).reshape(-1, cfg.linear_value_head_dim))
-            attn_w_q["norm"] = attn_w["norm"] / s_ssm
-            out_sm = (attn_w["out_proj"].float() * s_ssm.repeat(cfg.linear_num_value_heads)[None, :]).to(torch.bfloat16)
-            hd_out_sm = hd_attn_out / s_ssm.repeat(cfg.linear_num_value_heads).square().clamp_min(1e-12)
+            nk, nv = cfg.linear_num_key_heads, cfg.linear_num_value_heads
+            dk, dv = cfg.linear_key_head_dim, cfg.linear_value_head_dim
+            kdim, vdim = nk * dk, nv * dv
+            perm = _gdn_vhead_perm(nk, nv, dev)
+            inv_perm = _gdn_vhead_inv_perm(nk, nv, dev)
 
-            qkv_z_q = _quant_dense_q8(
-                f"blk.{il}.attn_qkv_gate.weight",
-                torch.cat([attn_w["in_proj_qkv"], attn_w["in_proj_z"]], dim=0),
-                hd_attn_in,
+            act_v_head = hd_attn_out.view(nv, dv).mean(dim=0)
+            s_ssm, _, _ = v9.select_smooth_scale(act_v_head, attn_w["out_proj"].view(D, nv, dv).reshape(-1, dv))
+            attn_w_q["norm"] = attn_w["norm"] / s_ssm
+            out_sm = (attn_w["out_proj"].float() * s_ssm.repeat(nv)[None, :]).to(torch.bfloat16)
+            hd_out_sm = hd_attn_out / s_ssm.repeat(nv).square().clamp_min(1e-12)
+
+            # Write GDN value heads in stock llama.cpp / Strata TILED order (q_head = head % nk)!
+            # Keep attn_w_q in HF grouped order for Python _gdn_forward residual propagation.
+            qkv_z_tiled = _gdn_permute_v_rows(
+                torch.cat([attn_w["in_proj_qkv"], attn_w["in_proj_z"]], dim=0), kdim, nv, dv, perm,
             )
+            qkv_z_tiled_q = _quant_dense_q8(f"blk.{il}.attn_qkv_gate.weight", qkv_z_tiled, hd_attn_in)
+            qkv_z_q = _gdn_permute_v_rows(qkv_z_tiled_q, kdim, nv, dv, inv_perm)
             conv_dim = attn_w["in_proj_qkv"].shape[0]
             attn_w_q["in_proj_qkv"], attn_w_q["in_proj_z"] = qkv_z_q[:conv_dim], qkv_z_q[conv_dim:]
-            attn_w_q["out_proj"] = _quant_dense_q8(f"blk.{il}.ssm_out.weight", out_sm, hd_out_sm)
-            # Note GGUF order: ssm_beta_alpha = [in_proj_b ; in_proj_a]
-            writer.write_unquantized(f"blk.{il}.ssm_beta_alpha.weight", torch.cat([attn_w["in_proj_b"], attn_w["in_proj_a"]], dim=0))
-            writer.write_unquantized(f"blk.{il}.ssm_conv1d.weight", attn_w["conv1d"].squeeze(1))
-            writer.write_unquantized(f"blk.{il}.ssm_dt.bias", attn_w["dt_bias"])
-            writer.write_unquantized(f"blk.{il}.ssm_a", -attn_w["A_log"].float().exp())
+
+            out_sm_tiled = out_sm.view(D, nv, dv).index_select(1, perm).reshape(D, vdim).contiguous()
+            hd_out_sm_tiled = hd_out_sm.view(nv, dv).index_select(0, perm).reshape(vdim).contiguous()
+            out_tiled_q = _quant_dense_q8(f"blk.{il}.ssm_out.weight", out_sm_tiled, hd_out_sm_tiled)
+            attn_w_q["out_proj"] = out_tiled_q.view(D, nv, dv).index_select(1, inv_perm).reshape(D, vdim).contiguous()
+
+            # Note GGUF order: ssm_beta_alpha = [in_proj_b[perm] ; in_proj_a[perm]]
+            writer.write_unquantized(
+                f"blk.{il}.ssm_beta_alpha.weight",
+                torch.cat([attn_w["in_proj_b"].index_select(0, perm), attn_w["in_proj_a"].index_select(0, perm)], dim=0),
+            )
+            writer.write_unquantized(
+                f"blk.{il}.ssm_conv1d.weight",
+                _gdn_permute_v_rows(attn_w["conv1d"].squeeze(1), kdim, nv, dv, perm),
+            )
+            writer.write_unquantized(f"blk.{il}.ssm_dt.bias", attn_w["dt_bias"].index_select(0, perm))
+            writer.write_unquantized(f"blk.{il}.ssm_a", (-attn_w["A_log"].float().exp()).index_select(0, perm))
             writer.write_unquantized(f"blk.{il}.ssm_norm.weight", attn_w_q["norm"])
         else:
             attn_w_q["q_proj"] = _quant_dense_q8(f"blk.{il}.attn_q.weight", attn_w["q_proj"], hd_attn_in)
@@ -2393,8 +2438,10 @@ def evaluate_gguf_blind_kl(
     res_q = x0_q.unsqueeze(2).expand(N_tot, T, hc, D).reshape(N_tot, T, hc * D).contiguous()
     del W_emb_all, x0_q, uniq_toks, inv_toks
 
-    nk, nv, dk = cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_key_head_dim
-    conv_dim = 2 * nk * dk + nv * dk
+    nk, nv, dk, dv = cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim
+    kdim, vdim = nk * dk, nv * dv
+    conv_dim = 2 * kdim + vdim
+    gdn_inv_perm = _gdn_vhead_inv_perm(nk, nv, dev)
     for il in range(cfg.num_hidden_layers):
         is_lin = cfg.is_linear(il)
         if il == cfg.ple_layer_0idx:
@@ -2416,21 +2463,31 @@ def evaluate_gguf_blind_kl(
         hc_ad, hc_ai = hc_adi[:cfg.hc_lowrank], hc_adi[cfg.hc_lowrank:]
         hc_au = rdr.read_tensor(f"blk.{il}.hc_attn_up.weight", dev, eng, eng_q32, torch.bfloat16)
         if is_lin:
-            qkvz = rdr.read_tensor(f"blk.{il}.attn_qkv_gate.weight", dev, eng, eng_q32, torch.bfloat16)
+            # GGUF stores GDN value heads in stock llama.cpp tiled order -> un-permute to HF grouped order for _gdn_forward
+            qkvz = _gdn_permute_v_rows(
+                rdr.read_tensor(f"blk.{il}.attn_qkv_gate.weight", dev, eng, eng_q32, torch.bfloat16),
+                kdim, nv, dv, gdn_inv_perm,
+            )
             ba = rdr.read_tensor(f"blk.{il}.ssm_beta_alpha.weight", dev, eng, eng_q32, torch.bfloat16)
-            ssm_a = rdr.read_tensor(f"blk.{il}.ssm_a", dev, eng, eng_q32, torch.float32)
+            ssm_a = rdr.read_tensor(f"blk.{il}.ssm_a", dev, eng, eng_q32, torch.float32).index_select(0, gdn_inv_perm)
+            conv_w = _gdn_permute_v_rows(
+                rdr.read_tensor(f"blk.{il}.ssm_conv1d.weight", dev, eng, eng_q32, torch.float32),
+                kdim, nv, dv, gdn_inv_perm,
+            ).unsqueeze(1)
+            out_w = rdr.read_tensor(f"blk.{il}.ssm_out.weight", dev, eng, eng_q32, torch.bfloat16)
+            out_w = out_w.view(D, nv, dv).index_select(1, gdn_inv_perm).reshape(D, vdim).contiguous()
             aw = {
                 "in_proj_qkv": qkvz[:conv_dim],
                 "in_proj_z": qkvz[conv_dim:],
-                "in_proj_b": ba[:nv],
-                "in_proj_a": ba[nv:],
-                "conv1d": rdr.read_tensor(f"blk.{il}.ssm_conv1d.weight", dev, eng, eng_q32, torch.float32).unsqueeze(1),
-                "dt_bias": rdr.read_tensor(f"blk.{il}.ssm_dt.bias", dev, eng, eng_q32, torch.float32),
+                "in_proj_b": ba[:nv].index_select(0, gdn_inv_perm),
+                "in_proj_a": ba[nv:].index_select(0, gdn_inv_perm),
+                "conv1d": conv_w,
+                "dt_bias": rdr.read_tensor(f"blk.{il}.ssm_dt.bias", dev, eng, eng_q32, torch.float32).index_select(0, gdn_inv_perm),
                 "A_log": torch.log((-ssm_a).clamp_min(1e-30)),
                 "norm": rdr.read_tensor(f"blk.{il}.ssm_norm.weight", dev, eng, eng_q32, torch.float32),
-                "out_proj": rdr.read_tensor(f"blk.{il}.ssm_out.weight", dev, eng, eng_q32, torch.bfloat16),
+                "out_proj": out_w,
             }
-            del qkvz, ba, ssm_a
+            del qkvz, ba, ssm_a, conv_w, out_w
         else:
             aw = {
                 "q_proj": rdr.read_tensor(f"blk.{il}.attn_q.weight", dev, eng, eng_q32, torch.bfloat16),
@@ -3083,8 +3140,10 @@ def stage2_kl_recovery(
         p.grad = None
 
     cos_rope, sin_rope = _yarn_rope_cos_sin(T, cfg, dev)
-    nk, nv, dk = cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_key_head_dim
-    conv_dim = 2 * nk * dk + nv * dk
+    nk, nv, dk, dv = cfg.linear_num_key_heads, cfg.linear_num_value_heads, cfg.linear_key_head_dim, cfg.linear_value_head_dim
+    kdim, vdim = nk * dk, nv * dv
+    conv_dim = 2 * kdim + vdim
+    gdn_inv_perm = _gdn_vhead_inv_perm(nk, nv, dev)
 
     def _run_layer(il: int, x_in: torch.Tensor, ple_b: torch.Tensor | None, use_params: bool) -> torch.Tensor:
         is_lin = cfg.is_linear(il)
@@ -3120,25 +3179,37 @@ def stage2_kl_recovery(
         s_au = _sc(f"blk.{il}.hc_attn_up.weight")
 
         if is_lin:
-            qkvz = _unpack_from_raw(f"blk.{il}.attn_qkv_gate.weight", _get_raw(f"blk.{il}.attn_qkv_gate.weight"))
-            s_qkvz = _sc(f"blk.{il}.attn_qkv_gate.weight")
+            # GGUF tensors & trainable row scales/dt_bias live in stock llama.cpp tiled order;
+            # un-permute into HF grouped order (autograd maps gradients back to tiled params cleanly!).
+            qkvz = _gdn_permute_v_rows(
+                _unpack_from_raw(f"blk.{il}.attn_qkv_gate.weight", _get_raw(f"blk.{il}.attn_qkv_gate.weight")),
+                kdim, nv, dv, gdn_inv_perm,
+            )
+            s_qkvz_raw = _sc(f"blk.{il}.attn_qkv_gate.weight")
+            s_qkvz = _gdn_permute_v_rows(s_qkvz_raw, kdim, nv, dv, gdn_inv_perm) if s_qkvz_raw is not None else None
             ba = _unpack_from_raw(f"blk.{il}.ssm_beta_alpha.weight", _get_raw(f"blk.{il}.ssm_beta_alpha.weight"))
-            ssm_a = _unpack_from_raw(f"blk.{il}.ssm_a", _get_raw(f"blk.{il}.ssm_a"), torch.float32)
+            ssm_a = _unpack_from_raw(f"blk.{il}.ssm_a", _get_raw(f"blk.{il}.ssm_a"), torch.float32).index_select(0, gdn_inv_perm)
+            conv_w = _gdn_permute_v_rows(
+                _unpack_from_raw(f"blk.{il}.ssm_conv1d.weight", _get_raw(f"blk.{il}.ssm_conv1d.weight"), torch.float32),
+                kdim, nv, dv, gdn_inv_perm,
+            ).unsqueeze(1)
+            out_w = _unpack_from_raw(f"blk.{il}.ssm_out.weight", _get_raw(f"blk.{il}.ssm_out.weight"))
+            out_w = out_w.view(D, nv, dv).index_select(1, gdn_inv_perm).reshape(D, vdim).contiguous()
             aw = {
                 "in_proj_qkv": qkvz[:conv_dim],
                 "in_proj_z": qkvz[conv_dim:],
                 "s_qkv": s_qkvz[:conv_dim] if s_qkvz is not None else None,
                 "s_z": s_qkvz[conv_dim:] if s_qkvz is not None else None,
-                "in_proj_b": ba[:nv],
-                "in_proj_a": ba[nv:],
-                "conv1d": _unpack_from_raw(f"blk.{il}.ssm_conv1d.weight", _get_raw(f"blk.{il}.ssm_conv1d.weight"), torch.float32).unsqueeze(1),
-                "dt_bias": _nm(f"blk.{il}.ssm_dt.bias"),
+                "in_proj_b": ba[:nv].index_select(0, gdn_inv_perm),
+                "in_proj_a": ba[nv:].index_select(0, gdn_inv_perm),
+                "conv1d": conv_w,
+                "dt_bias": _nm(f"blk.{il}.ssm_dt.bias").index_select(0, gdn_inv_perm),
                 "A_log": torch.log((-ssm_a).clamp_min(1e-30)),
                 "norm": _nm(f"blk.{il}.ssm_norm.weight"),
-                "out_proj": _unpack_from_raw(f"blk.{il}.ssm_out.weight", _get_raw(f"blk.{il}.ssm_out.weight")),
+                "out_proj": out_w,
                 "s_out": _sc(f"blk.{il}.ssm_out.weight"),
             }
-            del qkvz, ba, ssm_a
+            del qkvz, ba, ssm_a, conv_w, out_w
         else:
             aw = {
                 "q_proj": _unpack_from_raw(f"blk.{il}.attn_q.weight", _get_raw(f"blk.{il}.attn_q.weight")),
@@ -3489,6 +3560,143 @@ def stage2_kl_recovery(
 
 
 # ===========================================================================
+# 5b. Lossless In-Place GDN Value-Head Permutation (Grouped -> Stock Tiled)
+# ===========================================================================
+def fix_gguf_gdn_to_tiled(gguf_path: Path, force: bool = False) -> tuple[int, int, int]:
+    """Losslessly permute GDN value heads in an existing (split or single) Agnes-3.1 GGUF
+    from HF grouped order (q_head = head // rep) to stock llama.cpp / Strata tiled order
+    (q_head = head % nk). Byte-exact, zero re-quantization, idempotent via sidecar marker.
+    """
+    import numpy as np
+
+    paths = _resolve_split_gguf_paths(gguf_path)
+    marker = Path(str(paths[0]) + ".gdn_tiled_done")
+    if marker.exists() and not force:
+        print(f"[FixGDN] Already tiled (marker exists): {marker.name}", flush=True)
+        return (0, 0, 0)
+
+    def _parse_gguf_hdr(p: Path) -> tuple[dict[str, Any], dict[str, tuple[int, tuple[int, ...], int]]]:
+        kvs: dict[str, Any] = {}
+        tensors: dict[str, tuple[int, tuple[int, ...], int]] = {}
+        with open(p, "rb") as f:
+            if f.read(4) != b"GGUF":
+                raise ValueError(f"Not a GGUF file: {p}")
+            _ver, nt, nkv = struct.unpack("<IQQ", f.read(20))
+
+            def _rstr() -> str:
+                n = struct.unpack("<Q", f.read(8))[0]
+                return f.read(n).decode("utf-8", errors="replace")
+
+            def _rval(vt: int) -> Any:
+                fixed = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
+                if vt in fixed:
+                    return struct.unpack(fixed[vt], f.read(struct.calcsize(fixed[vt])))[0]
+                if vt == 8:
+                    return _rstr()
+                if vt == 9:
+                    et, cnt = struct.unpack("<IQ", f.read(12))
+                    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+                    if et in sizes:
+                        f.seek(cnt * sizes[et], 1)
+                    else:
+                        for _ in range(cnt):
+                            _rval(et)
+                    return None
+                raise ValueError(f"Unsupported GGUF KV type {vt}")
+
+            for _ in range(nkv):
+                k = _rstr()
+                vt = struct.unpack("<I", f.read(4))[0]
+                v = _rval(vt)
+                if v is not None:
+                    kvs[k] = v
+            entries = []
+            for _ in range(nt):
+                name = _rstr()
+                nd = struct.unpack("<I", f.read(4))[0]
+                dims = struct.unpack(f"<{nd}Q", f.read(8 * nd))
+                tt, off = struct.unpack("<IQ", f.read(12))
+                entries.append((name, dims, tt, off))
+            data_start = (f.tell() + 31) & ~31
+            for name, dims, tt, off in entries:
+                tensors[name] = (data_start + off, dims, tt)
+        return kvs, tensors
+
+    kvs0, _ = _parse_gguf_hdr(paths[0])
+    nk = int(kvs0["qwen4exp.ssm.group_count"])
+    nv = int(kvs0["qwen4exp.ssm.time_step_rank"])
+    dk = int(kvs0["qwen4exp.ssm.state_size"])
+    dv = int(kvs0["qwen4exp.ssm.inner_size"]) // nv
+    rep = nv // nk
+    perm = np.array([(h % nk) * rep + (h // nk) for h in range(nv)], dtype=np.int64)
+    kdim = nk * dk
+    vdim = nv * dv
+
+    t0 = time.perf_counter()
+    n_touched = 0
+    for p in paths:
+        _, ts = _parse_gguf_hdr(p)
+        with open(p, "r+b") as f:
+            for name, (abs_off, dims, tt) in ts.items():
+                if not name.startswith("blk."):
+                    continue
+                if name.endswith(".attn_qkv_gate.weight"):
+                    d_in, out_rows = dims
+                    qk, bpb = GGML_SPEC[tt]
+                    row_b = (d_in // qk) * bpb
+                    f.seek(abs_off)
+                    buf = np.frombuffer(f.read(out_rows * row_b), dtype=np.uint8).copy().reshape(out_rows, row_b)
+                    buf[2 * kdim : 2 * kdim + vdim] = buf[2 * kdim : 2 * kdim + vdim].reshape(nv, dv, row_b)[perm].reshape(vdim, row_b)
+                    buf[2 * kdim + vdim : 2 * kdim + 2 * vdim] = buf[2 * kdim + vdim : 2 * kdim + 2 * vdim].reshape(nv, dv, row_b)[perm].reshape(vdim, row_b)
+                    f.seek(abs_off)
+                    f.write(buf.tobytes())
+                    n_touched += 1
+                elif name.endswith(".ssm_conv1d.weight"):
+                    kw, cdim = dims
+                    qk, bpb = GGML_SPEC[tt]
+                    row_b = (kw // qk) * bpb
+                    f.seek(abs_off)
+                    buf = np.frombuffer(f.read(cdim * row_b), dtype=np.uint8).copy().reshape(cdim, row_b)
+                    buf[2 * kdim : 2 * kdim + vdim] = buf[2 * kdim : 2 * kdim + vdim].reshape(nv, dv, row_b)[perm].reshape(vdim, row_b)
+                    f.seek(abs_off)
+                    f.write(buf.tobytes())
+                    n_touched += 1
+                elif name.endswith(".ssm_beta_alpha.weight"):
+                    d_in, rows = dims
+                    qk, bpb = GGML_SPEC[tt]
+                    row_b = (d_in // qk) * bpb
+                    f.seek(abs_off)
+                    buf = np.frombuffer(f.read(rows * row_b), dtype=np.uint8).copy().reshape(rows, row_b)
+                    buf[:nv] = buf[:nv][perm]
+                    buf[nv : 2 * nv] = buf[nv : 2 * nv][perm]
+                    f.seek(abs_off)
+                    f.write(buf.tobytes())
+                    n_touched += 1
+                elif name.endswith(".ssm_dt.bias") or name.endswith(".ssm_a"):
+                    qk, bpb = GGML_SPEC[tt]
+                    elem_b = bpb // qk
+                    f.seek(abs_off)
+                    buf = np.frombuffer(f.read(nv * elem_b), dtype=np.uint8).copy().reshape(nv, elem_b)[perm]
+                    f.seek(abs_off)
+                    f.write(buf.tobytes())
+                    n_touched += 1
+                elif name.endswith(".ssm_out.weight"):
+                    in_dim, d_out = dims
+                    qk, bpb = GGML_SPEC[tt]
+                    assert in_dim == vdim and dv % qk == 0, f"Cannot byte-permute {name}: in_dim={in_dim}, dv={dv}, qk={qk}"
+                    head_b = (dv // qk) * bpb
+                    row_b = nv * head_b
+                    f.seek(abs_off)
+                    buf = np.frombuffer(f.read(d_out * row_b), dtype=np.uint8).copy().reshape(d_out, nv, head_b)[:, perm, :].copy()
+                    f.seek(abs_off)
+                    f.write(buf.tobytes())
+                    n_touched += 1
+    marker.write_text(f"tiled nk={nk} nv={nv} tensors={n_touched}\n", encoding="utf-8")
+    print(f"[FixGDN] Losslessly permuted {paths[0].name} ({len(paths)} shard(s), nk={nk}, nv={nv}, {n_touched} tensors) in {time.perf_counter() - t0:.2f}s!", flush=True)
+    return (nk, nv, n_touched)
+
+
+# ===========================================================================
 # 6. Synthetic End-to-End Self-Test (Verifies Math, Kernels & Split GGUF!)
 # ===========================================================================
 @torch.no_grad()
@@ -3566,6 +3774,21 @@ def run_self_test() -> None:
     gdn_out = _gdn_forward(mixed, gdn_w, cfg)
     assert gdn_out.shape == (B, T, D) and gdn_out.isfinite().all()
 
+    # 1b. Verify GDN grouped -> stock llama.cpp tiled -> grouped round-trip (tensors + Stage 2 row scales!)
+    kdim_t, vdim_t = nk * dk, nv * dk
+    perm_t = _gdn_vhead_perm(nk, nv, dev)
+    inv_perm_t = _gdn_vhead_inv_perm(nk, nv, dev)
+    assert torch.equal(perm_t.index_select(0, inv_perm_t), torch.arange(nv, device=dev))
+    assert not torch.equal(perm_t, torch.arange(nv, device=dev))
+    qkvz_grp = torch.cat([gdn_w["in_proj_qkv"], gdn_w["in_proj_z"]], dim=0)
+    qkvz_rt = _gdn_permute_v_rows(_gdn_permute_v_rows(qkvz_grp, kdim_t, nv, dk, perm_t), kdim_t, nv, dk, inv_perm_t)
+    assert torch.equal(qkvz_rt, qkvz_grp), "GDN QKVZ tiled round-trip mismatch!"
+    s_qkvz_grp = torch.linspace(0.9, 1.1, conv_dim + vdim_t, device=dev)
+    s_qkvz_rt = _gdn_permute_v_rows(_gdn_permute_v_rows(s_qkvz_grp, kdim_t, nv, dk, perm_t), kdim_t, nv, dk, inv_perm_t)
+    assert torch.equal(s_qkvz_rt, s_qkvz_grp), "GDN Stage 2 scale tiled round-trip mismatch!"
+    out_rt = gdn_w["out_proj"].view(D, nv, dk).index_select(1, perm_t).index_select(1, inv_perm_t).reshape(D, vdim_t)
+    assert torch.equal(out_rt, gdn_w["out_proj"]), "GDN ssm_out tiled round-trip mismatch!"
+
     cos, sin = _yarn_rope_cos_sin(T, cfg, dev)
     nh, nkv, hd = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
     qsa_w = {
@@ -3612,6 +3835,38 @@ def run_self_test() -> None:
         t_d = rdr.read_tensor("blk.0.ffn_down_exps.weight", dev, eng, eng_q32, torch.bfloat16)
         assert t_d.shape == (cfg.num_experts, cfg.hidden_size, cfg.moe_intermediate_size)
         rdr.close()
+
+        # Verify byte-exact lossless fix_gguf_gdn_to_tiled() against PyTorch tiled permutation on real Q8_0 GDN tensors!
+        hd_in_t = torch.ones((D,), device=dev, dtype=torch.float32)
+        hd_out_t = torch.ones((vdim_t,), device=dev, dtype=torch.float32)
+        raw_qkvz, wq_qkvz_grp = eng_q32.quantize_imatrix("Q8_0", qkvz_grp.float(), hd_in_t, n_iter=1)
+        raw_out, wq_out_grp = eng_q32.quantize_imatrix("Q8_0", gdn_w["out_proj"].float(), hd_out_t, n_iter=1)
+        ba_grp = torch.cat([gdn_w["in_proj_b"], gdn_w["in_proj_a"]], dim=0)
+        conv_grp = gdn_w["conv1d"].squeeze(1).contiguous()
+        dt_grp = torch.linspace(-0.5, 0.5, nv, device=dev)
+        ssma_grp = -torch.linspace(0.1, 0.6, nv, device=dev)
+        wr_fix = ResumableSplitGGUFWriter(out_p, plan, kvs, split_count=2, resume=True)
+        wr_fix.write_bytes("blk.0.attn_qkv_gate.weight", raw_qkvz.cpu().numpy().tobytes())
+        wr_fix.write_bytes("blk.0.ssm_out.weight", raw_out.cpu().numpy().tobytes())
+        wr_fix.write_unquantized("blk.0.ssm_beta_alpha.weight", ba_grp)
+        wr_fix.write_unquantized("blk.0.ssm_conv1d.weight", conv_grp)
+        wr_fix.write_unquantized("blk.0.ssm_dt.bias", dt_grp)
+        wr_fix.write_unquantized("blk.0.ssm_a", ssma_grp)
+        wr_fix.close()
+        fix_gguf_gdn_to_tiled(out_p, force=True)
+        rdr_fix = SplitGGUFReader(out_p)
+        qkvz_fixed = _gdn_permute_v_rows(rdr_fix.read_tensor("blk.0.attn_qkv_gate.weight", dev, eng, eng_q32, torch.float32), kdim_t, nv, dk, inv_perm_t)
+        out_fixed = rdr_fix.read_tensor("blk.0.ssm_out.weight", dev, eng, eng_q32, torch.float32).view(D, nv, dk).index_select(1, inv_perm_t).reshape(D, vdim_t)
+        ba_fixed = rdr_fix.read_tensor("blk.0.ssm_beta_alpha.weight", dev, eng, eng_q32, torch.bfloat16)
+        conv_fixed = _gdn_permute_v_rows(rdr_fix.read_tensor("blk.0.ssm_conv1d.weight", dev, eng, eng_q32, torch.float32), kdim_t, nv, dk, inv_perm_t)
+        dt_fixed = rdr_fix.read_tensor("blk.0.ssm_dt.bias", dev, eng, eng_q32, torch.float32).index_select(0, inv_perm_t)
+        ssma_fixed = rdr_fix.read_tensor("blk.0.ssm_a", dev, eng, eng_q32, torch.float32).index_select(0, inv_perm_t)
+        rdr_fix.close()
+        assert torch.allclose(qkvz_fixed, wq_qkvz_grp.float(), atol=1e-6), "fix_gguf_gdn_to_tiled QKVZ mismatch!"
+        assert torch.allclose(out_fixed, wq_out_grp.float(), atol=1e-6), "fix_gguf_gdn_to_tiled ssm_out mismatch!"
+        assert torch.equal(torch.cat([ba_fixed[:nv].index_select(0, inv_perm_t), ba_fixed[nv:].index_select(0, inv_perm_t)], dim=0), ba_grp)
+        assert torch.equal(conv_fixed, conv_grp)
+        assert torch.equal(dt_fixed, dt_grp) and torch.equal(ssma_fixed, ssma_grp)
 
     # 3. Verify bit-exact FP16 scale fold-back across Q8_0, IQ4_NL, Q5_0, IQ4_XS, Q4_K, Q5_K, Q6_K!
     W_t = torch.randn((32, 256), device=dev, dtype=torch.float32, generator=g) * 0.05
@@ -3660,6 +3915,8 @@ def main() -> None:
     ap.add_argument("--eval-seqs", type=int, default=8, help="Blind eval sequences per domain (FineWeb + WikiText-2)")
     ap.add_argument("--hf-upload-repo", default="", help="Optional private HF repo id (e.g. 0xref/Agnes-3.1-Pro-FiskQ-GGUF) to upload finished GGUF shards")
     ap.add_argument("--hf-public", action="store_true", help="Make auto-created HF repo public (default: private)")
+    ap.add_argument("--fix-gdn-tiled", action="store_true", help="Losslessly permute an existing Agnes-3.1 GGUF (--out-gguf) from HF grouped to stock llama.cpp tiled GDN order and exit")
+    ap.add_argument("--force-fix-gdn", action="store_true", help="Ignore .gdn_tiled_done marker when running --fix-gdn-tiled")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
@@ -3668,6 +3925,9 @@ def main() -> None:
         return
 
     out_p = Path(args.out_gguf)
+    if args.fix_gdn_tiled:
+        fix_gguf_gdn_to_tiled(out_p, force=args.force_fix_gdn)
+        return
     work_p = Path(args.work_dir)
     cache_p = Path(args.shared_cache_dir) if args.shared_cache_dir else work_p
     local_dir = Path(args.local_model_dir) if args.local_model_dir else None
