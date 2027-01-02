@@ -349,7 +349,11 @@ extern "C" __global__ void quant_q8_0_imatrix(
     float q = fminf(fmaxf(rintf(wf / df), -127.0f), 127.0f);
     float num = warp_sum(hw * wf * q);
     float den = fmaxf(warp_sum(hw * q * q), 1e-12f);
-    d_bits = (amax > 0.0f) ? f32_to_f16(fminf(fmaxf(num / den, -65504.0f), 65504.0f)) : (uint16_t)0;
+    float d_opt = fminf(fmaxf(num / den, -65504.0f), 65504.0f);
+    // Anti-clipping guard: prevent extreme calibration H_diag skew from shrinking Q8_0 scale & clipping OOD weights!
+    float d_min_safe = 0.85f * (amax / 127.0f);
+    if (d_opt >= 0.0f && d_opt < d_min_safe) d_opt = d_min_safe;
+    d_bits = (amax > 0.0f) ? f32_to_f16(d_opt) : (uint16_t)0;
     df = f16_to_f32(d_bits);
     int qi = (fabsf(df) > 1e-12f) ? (int)fminf(fmaxf(rintf(wf / df), -127.0f), 127.0f) : 0;
     wq_out[(long long)r * C + col] = (float)qi * df;
@@ -950,17 +954,31 @@ class NVRTCQK32Engine:
                 lim = 0.15 * max(gptaq_beta, 0.25) * W_work.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
                 W_work.add_(delta.clamp(-lim, lim))
 
-        raw, Wq = self.quantize_imatrix_batch(fmt, W_work, h_diag, n_iter=3, return_fp32=True)
-        Wq = Wq.contiguous()
-        C_target = torch.bmm(W_work, H_f)
-        EH = torch.bmm(Wq, H_f).sub_(C_target)
-        dW_blk = torch.empty((B, R, QK32), device=W_b.device, dtype=torch.float32)
-
+        # Curvature-ordered QK=32 block permutation: diffuse quantization error from high-curvature to low-curvature blocks!
         nb = C // QK32
+        dev = W_b.device
+        blk_e = h_diag.view(B, nb, QK32).sum(dim=-1)
+        ord_b = torch.argsort(blk_e, dim=-1, descending=True)
+        inv_b = torch.argsort(ord_b, dim=-1)
+        col_p = (ord_b.unsqueeze(-1) * QK32 + torch.arange(QK32, device=dev).view(1, 1, QK32)).reshape(B, C)
+        inv_c = (inv_b.unsqueeze(-1) * QK32 + torch.arange(QK32, device=dev).view(1, 1, QK32)).reshape(B, C)
+        W_work_p = torch.gather(W_work, 2, col_p.unsqueeze(1).expand(B, R, C)).contiguous()
+        H_p = torch.gather(
+            torch.gather(H_f, 1, col_p.unsqueeze(2).expand(B, C, C)),
+            2, col_p.unsqueeze(1).expand(B, C, C),
+        ).contiguous()
+        h_diag_p = H_p.diagonal(dim1=1, dim2=2).clamp(min=1e-12).contiguous()
+
+        raw, Wq = self.quantize_imatrix_batch(fmt, W_work_p, h_diag_p, n_iter=3, return_fp32=True)
+        Wq = Wq.contiguous()
+        C_target = torch.bmm(W_work_p, H_p)
+        EH = torch.bmm(Wq, H_p).sub_(C_target)
+        dW_blk = torch.empty((B, R, QK32), device=dev, dtype=torch.float32)
+
         n_sw = sweeps if sweeps is not None else (4 if fmt in ("MXFP4", "IQ4_NL") else 2)
         fcode = _FMT_CODE[fmt]
         grid_x = (R + 7) // 8
-        stream = torch.cuda.current_stream(W_b.device).cuda_stream
+        stream = torch.cuda.current_stream(dev).cuda_stream
 
         pWq = ctypes.c_uint64(Wq.data_ptr())
         pEH = ctypes.c_uint64(EH.data_ptr())
@@ -968,8 +986,9 @@ class NVRTCQK32Engine:
         pDw = ctypes.c_uint64(dW_blk.data_ptr())
         cR, cC, cFc, cIt = ctypes.c_int(R), ctypes.c_int(C), ctypes.c_int(fcode), ctypes.c_int(2)
 
-        # Pre-slice contiguous [B, 32, 32] exact diagonal blocks of H once!
-        H_blks = [H_f[:, b * QK32 : (b + 1) * QK32, b * QK32 : (b + 1) * QK32].contiguous() for b in range(nb)]
+        # Pre-slice contiguous [B, 32, 32] diagonal blocks & [B, 32, C] row slabs of permuted H once!
+        H_blks = [H_p[:, b * QK32 : (b + 1) * QK32, b * QK32 : (b + 1) * QK32].contiguous() for b in range(nb)]
+        H_rows = [H_p[:, b * QK32 : (b + 1) * QK32, :].contiguous() for b in range(nb)]
 
         for _ in range(n_sw):
             for b in range(nb):
@@ -979,10 +998,31 @@ class NVRTCQK32Engine:
                     [pWq, pEH, pHbb, pRaw, pDw, cR, cC, ctypes.c_int(b), cFc, cIt],
                     stream, grid_y=B,
                 )
-                c0 = b * QK32
-                EH.baddbmm_(dW_blk, H_f[:, c0 : c0 + QK32, :])
+                EH.baddbmm_(dW_blk, H_rows[b])
 
         if refit_multi_block_d and QK32_META[fmt]["has_fp16_d"] and nb > 1 and nb <= 64:
-            raw, Wq, _ = self._refit_qk32_d_batch_inplace(fmt, raw, Wq, H_f, C_target)
+            raw, Wq, n_acc1 = self._refit_qk32_d_batch_inplace(fmt, raw, Wq, H_p, C_target)
+            if n_acc1 > 0:
+                # Post-d-refit exact-H code polish sweep + final exact multi-block d refit!
+                Wq = Wq.contiguous()
+                raw = raw.contiguous()
+                EH = torch.bmm(Wq, H_p).sub_(C_target)
+                pWq = ctypes.c_uint64(Wq.data_ptr())
+                pEH = ctypes.c_uint64(EH.data_ptr())
+                pRaw = ctypes.c_uint64(raw.data_ptr())
+                for b in range(nb):
+                    pHbb = ctypes.c_uint64(H_blks[b].data_ptr())
+                    self._launch(
+                        "cdvp_block_step_qk32", grid_x, 256,
+                        [pWq, pEH, pHbb, pRaw, pDw, cR, cC, ctypes.c_int(b), cFc, cIt],
+                        stream, grid_y=B,
+                    )
+                    EH.baddbmm_(dW_blk, H_rows[b])
+                raw, Wq, _ = self._refit_qk32_d_batch_inplace(fmt, raw, Wq, H_p, C_target)
+
+        # Un-permute packed QK=32 blocks & decoded weights back to original column order (bit-exact!)
+        bpb = QK32_META[fmt]["bytes"]
+        raw = torch.gather(raw, 2, inv_b[:, None, :, None].expand(B, R, nb, bpb)).contiguous()
+        Wq = torch.gather(Wq, 2, inv_c.unsqueeze(1).expand(B, R, C)).contiguous()
 
         return raw, (Wq if return_fp32 else Wq.to(torch.bfloat16))

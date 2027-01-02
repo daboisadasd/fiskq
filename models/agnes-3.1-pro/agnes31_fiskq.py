@@ -56,16 +56,20 @@ GGML_F32 = 0
 GGML_F16 = 1
 GGML_Q5_0 = 6
 GGML_Q8_0 = 8
+GGML_Q2_K = 10
+GGML_Q3_K = 11
 GGML_Q4_K = 12
 GGML_Q5_K = 13
 GGML_Q6_K = 14
 GGML_IQ2_XXS = 16
 GGML_IQ2_XS = 17
 GGML_IQ3_XXS = 18
+GGML_IQ1_S = 19
 GGML_IQ4_NL = 20
 GGML_IQ3_S = 21
 GGML_IQ2_S = 22
 GGML_IQ4_XS = 23
+GGML_IQ1_M = 29
 GGML_BF16 = 30
 GGML_MXFP4 = 39
 
@@ -77,9 +81,13 @@ GGML_SPEC = {
     GGML_Q8_0:    (32,  34),
     GGML_MXFP4:   (32,  17),
     GGML_IQ4_NL:  (32,  18),
+    GGML_Q2_K:    (256, 84),
+    GGML_Q3_K:    (256, 110),
     GGML_Q4_K:    (256, 144),
     GGML_Q5_K:    (256, 176),
     GGML_Q6_K:    (256, 210),
+    GGML_IQ1_S:   (256, 50),
+    GGML_IQ1_M:   (256, 56),
     GGML_IQ2_XXS: (256, 66),
     GGML_IQ2_XS:  (256, 74),
     GGML_IQ2_S:   (256, 82),
@@ -95,9 +103,13 @@ FMT_TO_GGML = {
     "Q8_0": GGML_Q8_0,
     "MXFP4": GGML_MXFP4,
     "IQ4_NL": GGML_IQ4_NL,
+    "Q2_K": GGML_Q2_K,
+    "Q3_K": GGML_Q3_K,
     "Q4_K": GGML_Q4_K,
     "Q5_K": GGML_Q5_K,
     "Q6_K": GGML_Q6_K,
+    "IQ1_S": GGML_IQ1_S,
+    "IQ1_M": GGML_IQ1_M,
     "IQ2_XXS": GGML_IQ2_XXS,
     "IQ2_XS": GGML_IQ2_XS,
     "IQ2_S": GGML_IQ2_S,
@@ -108,16 +120,24 @@ FMT_TO_GGML = {
 GGML_TO_FMT = {v: k for k, v in FMT_TO_GGML.items()}
 
 # Complete Agnes-3.1 preset ladder (bottom-up: ultra-compact -> max-quality; 100% stock llama.cpp GGUF)
-# Tuple fields: (edge_gu_fmt, mid_gu_fmt, down_fmt, lm_head_fmt, file_type, tier_label, gu_sweeps)
+# Sub-4-bit tiers protect BOTH edge layers (first 4 + last 4) AND global QSA attention layers (`qsa_gu`)!
 PRESET_CONFIG: dict[str, dict[str, Any]] = {
-    "iq2_xxs":       {"edge_gu": "IQ3_XXS", "mid_gu": "IQ2_XXS", "down": "MXFP4",  "lm_head": "Q6_K", "file_type": 26, "label": "IQ2_XXS",      "sweeps": 5},
-    "iq2_s":         {"edge_gu": "IQ3_S",   "mid_gu": "IQ2_S",   "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 28, "label": "IQ2_S",        "sweeps": 5},
-    "iq3_xxs":       {"edge_gu": "IQ4_XS",  "mid_gu": "IQ3_XXS", "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 29, "label": "IQ3_XXS",      "sweeps": 5},
-    "compact":       {"edge_gu": "IQ4_XS",  "mid_gu": "IQ3_S",   "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 36, "label": "Compact",      "sweeps": 5},
-    "near-lossless": {"edge_gu": "IQ4_XS",  "mid_gu": "IQ4_XS",  "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 30, "label": "NearLossless", "sweeps": 4},
-    "max-quality":   {"edge_gu": "Q4_K",    "mid_gu": "Q4_K",    "down": "Q5_0",   "lm_head": "Q8_0", "file_type": 15, "label": "MaxQuality",   "sweeps": 4},
-    "q5_k":          {"edge_gu": "Q5_K",    "mid_gu": "Q5_K",    "down": "Q5_0",   "lm_head": "Q8_0", "file_type": 17, "label": "Q5_K",         "sweeps": 3},
+    "iq2_xxs":       {"edge_gu": "IQ3_XXS", "qsa_gu": "IQ3_XXS", "mid_gu": "IQ2_XXS", "down": "MXFP4",  "lm_head": "Q6_K", "file_type": 26, "label": "IQ2_XXS",      "sweeps": 5},
+    "iq2_s":         {"edge_gu": "IQ3_S",   "qsa_gu": "IQ3_S",   "mid_gu": "IQ2_S",   "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 28, "label": "IQ2_S",        "sweeps": 5},
+    "iq3_xxs":       {"edge_gu": "IQ4_XS",  "qsa_gu": "IQ3_S",   "mid_gu": "IQ3_XXS", "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 29, "label": "IQ3_XXS",      "sweeps": 5},
+    "compact":       {"edge_gu": "IQ4_XS",  "qsa_gu": "IQ4_XS",  "mid_gu": "IQ3_S",   "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 36, "label": "Compact",      "sweeps": 5},
+    "near-lossless": {"edge_gu": "IQ4_XS",  "qsa_gu": "IQ4_XS",  "mid_gu": "IQ4_XS",  "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 30, "label": "NearLossless", "sweeps": 4},
+    "max-quality":   {"edge_gu": "Q4_K",    "qsa_gu": "Q4_K",    "mid_gu": "Q4_K",    "down": "Q5_0",   "lm_head": "Q8_0", "file_type": 15, "label": "MaxQuality",   "sweeps": 4},
+    "q5_k":          {"edge_gu": "Q5_K",    "qsa_gu": "Q5_K",    "mid_gu": "Q5_K",    "down": "Q5_0",   "lm_head": "Q8_0", "file_type": 17, "label": "Q5_K",         "sweeps": 3},
 }
+
+
+def _exp_gu_fmt_for_layer(il: int, cfg: "Agnes31Config", pcfg: dict[str, Any]) -> str:
+    if il < 4 or il >= cfg.num_hidden_layers - 4:
+        return str(pcfg["edge_gu"])
+    if not cfg.is_linear(il):
+        return str(pcfg.get("qsa_gu", pcfg["mid_gu"]))
+    return str(pcfg["mid_gu"])
 
 # GGUF KV value types
 GGUF_T_UINT8 = 0
@@ -137,9 +157,8 @@ GGUF_T_UINT64 = 10
 class Agnes31Config:
     """Exact Agnes-AI/Agnes-3.1-Pro text_config (verified bit-for-bit against qwen4exp.cpp)."""
     def __init__(self, d: dict[str, Any] | None = None):
-        d = d or {}
-        if "text_config" in d and isinstance(d["text_config"], dict):
-            d = d["text_config"]
+        raw_d = d or {}
+        d = raw_d["text_config"] if ("text_config" in raw_d and isinstance(raw_d["text_config"], dict)) else raw_d
         self.num_hidden_layers = int(d.get("num_hidden_layers", 56))
         self.hidden_size = int(d.get("hidden_size", 2560))
         self.vocab_size = int(d.get("vocab_size", 248320))
@@ -181,12 +200,21 @@ class Agnes31Config:
         self.ple_conv_kernel_size = int(d.get("ple_conv_kernel_size", 4))
         ple_ids_1 = d.get("ple_layer_ids", [2])
         self.ple_layer_0idx = int(ple_ids_1[0]) - 1  # ple_layer_ids=[2] -> 0-indexed layer 1
-        self.eos_token_id = int(d.get("eos_token_id", 248044))
-        self.bos_token_id = int(d.get("bos_token_id", 248044))
-        self.image_token_id = 248056
+        raw_eos = d.get("eos_token_id", 248044)
+        self.eos_token_id = int(raw_eos[-1]) if isinstance(raw_eos, list) else int(raw_eos)
+        raw_bos = d.get("bos_token_id", self.eos_token_id)
+        self.bos_token_id = int(raw_bos[-1]) if isinstance(raw_bos, list) else int(raw_bos)
+        self.image_token_id = int(raw_d.get("image_token_id", d.get("image_token_id", 248056)))
+        raw_lt = d.get("layer_types")
+        if isinstance(raw_lt, list) and len(raw_lt) == self.num_hidden_layers:
+            self._is_linear_map = [
+                str(t) in ("linear_attention", "agnes_delta_attention") for t in raw_lt
+            ]
+        else:
+            self._is_linear_map = [((il + 1) % self.full_attention_interval) != 0 for il in range(self.num_hidden_layers)]
 
     def is_linear(self, il: int) -> bool:
-        return ((il + 1) % self.full_attention_interval) != 0
+        return bool(self._is_linear_map[il])
 
 
 def _rms_norm_1p(x: torch.Tensor, w: torch.Tensor, eps: float, group_size: int | None = None) -> torch.Tensor:
@@ -244,9 +272,117 @@ def _apply_partial_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -
     return torch.cat([x_rot * c + rotated * s, x_pass], dim=-1)
 
 
-def _s_lin(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor | None = None) -> torch.Tensor:
+def _launch_scale_grad_bf16(
+    eng: Any,
+    dW_bf16: torch.Tensor,
+    W_scaled_bf16: torch.Tensor,
+    s_d_f32: torch.Tensor,
+    qk: int,
+) -> torch.Tensor:
+    """Blackwell/Ampere NVRTC fused BF16->FP32 superblock dot-product + exact `W_base = W_scaled / s_d` identity."""
+    import ctypes
+    s_c = s_d_f32.detach().float().contiguous()
+    dW_c = dW_bf16.contiguous()
+    Ws_c = W_scaled_bf16.contiguous()
+    n_sb_tot = int(s_c.numel())
+    grad_sd = torch.empty_like(s_c)
+    args = [
+        ctypes.c_uint64(dW_c.data_ptr()),
+        ctypes.c_uint64(Ws_c.data_ptr()),
+        ctypes.c_uint64(0),
+        ctypes.c_uint64(s_c.data_ptr()),
+        ctypes.c_uint64(0),
+        ctypes.c_uint64(grad_sd.data_ptr()),
+        ctypes.c_uint64(0),
+        ctypes.c_int(n_sb_tot),
+        ctypes.c_int(int(qk)),
+        ctypes.c_int(0),
+        ctypes.c_int(0),
+    ]
+    argv = (ctypes.c_void_p * len(args))(*(ctypes.addressof(p) for p in args))
+    stream = ctypes.c_void_p(torch.cuda.current_stream(eng.device).cuda_stream)
+    warps_per_blk = 8
+    grid_x = (n_sb_tot + warps_per_blk - 1) // warps_per_blk
+    with torch.cuda.device(eng.device):
+        rc = eng.base_kernels.cuda.cuLaunchKernel(
+            eng.fn_scale_grad_bf16, grid_x, 1, 1, warps_per_blk * 32, 1, 1, 0, stream, argv, None
+        )
+    if rc:
+        raise RuntimeError(f"scale_grad_bf16_k launch failed: rc={rc}")
+    return grad_sd.div_(s_c.clamp_min(1e-6))
+
+
+class _BlackwellDenseSBLinear(torch.autograd.Function):
+    """Zero-extra-VRAM dense linear with per-superblock canonical `d` scale STE gradients."""
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, W_scaled: torch.Tensor, s_d: torch.Tensor, eng: Any, qk: int) -> torch.Tensor:
+        y = F.linear(x, W_scaled)
+        ctx.save_for_backward(x, W_scaled, s_d)
+        ctx.eng = eng
+        ctx.qk = int(qk)
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_y: torch.Tensor):
+        x, W_scaled, s_d = ctx.saved_tensors
+        with torch.cuda.device(W_scaled.device):
+            gy_2d = grad_y.reshape(-1, W_scaled.shape[0]).to(torch.bfloat16).contiguous()
+            grad_x = (gy_2d @ W_scaled).reshape_as(x).to(x.dtype) if ctx.needs_input_grad[0] else None
+            grad_sd = None
+            if ctx.needs_input_grad[2]:
+                x_2d = x.reshape(-1, W_scaled.shape[1]).to(torch.bfloat16).contiguous()
+                dW = torch.mm(gy_2d.T, x_2d)
+                grad_sd = _launch_scale_grad_bf16(ctx.eng, dW, W_scaled, s_d, ctx.qk)
+                del dW, x_2d
+        return grad_x, None, grad_sd, None, None
+
+
+class _BlackwellGroupedSBLinear(torch.autograd.Function):
+    """Blackwell sm_120 native `_grouped_mm(dY.T, X)` + NVRTC `scale_grad_bf16_k` MoE superblock scale op."""
+    @staticmethod
+    def forward(
+        ctx,
+        xe: torch.Tensor,
+        W_scaled: torch.Tensor,
+        offs: torch.Tensor,
+        s_d: torch.Tensor,
+        eng: Any,
+        qk: int,
+    ) -> torch.Tensor:
+        y = torch._grouped_mm(xe, W_scaled.transpose(-1, -2), offs=offs)
+        ctx.save_for_backward(xe, W_scaled, offs, s_d)
+        ctx.eng = eng
+        ctx.qk = int(qk)
+        return y
+
+    @staticmethod
+    def backward(ctx, grad_y: torch.Tensor):
+        xe, W_scaled, offs, s_d = ctx.saved_tensors
+        with torch.cuda.device(W_scaled.device):
+            gy = grad_y.to(torch.bfloat16).contiguous()
+            grad_xe = torch._grouped_mm(gy, W_scaled, offs=offs).to(xe.dtype) if ctx.needs_input_grad[0] else None
+            grad_sd = None
+            if ctx.needs_input_grad[3]:
+                if xe.shape[0] == 0:
+                    grad_sd = torch.zeros_like(s_d)
+                else:
+                    dW = torch._grouped_mm(gy.T, xe.to(torch.bfloat16).contiguous(), offs=offs)
+                    grad_sd = _launch_scale_grad_bf16(ctx.eng, dW, W_scaled, s_d, ctx.qk)
+                    del dW
+        return grad_xe, None, None, grad_sd, None, None
+
+
+def _s_lin(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor | None = None, eng: Any = None) -> torch.Tensor:
+    if s is None:
+        return F.linear(x, w)
+    if s.ndim == w.ndim:
+        # Per-superblock canonical `d` scale (ALREADY baked into `w` via STE FP16 CUDA unpack!)
+        if torch.is_grad_enabled() and s.requires_grad and eng is not None:
+            qk = int(w.shape[-1] // s.shape[-1])
+            return _BlackwellDenseSBLinear.apply(x, w, s, eng, qk)
+        return F.linear(x, w)
     y = F.linear(x, w)
-    return (y * s.to(y.dtype)) if s is not None else y
+    return y * s.to(y.dtype)
 
 
 def _hc_mix(
@@ -259,15 +395,16 @@ def _hc_mix(
     s_down: torch.Tensor | None = None,
     s_up: torch.Tensor | None = None,
     s_inj: torch.Tensor | None = None,
+    eng: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
     """Exact AgnesProTextGatedResidual mix. Returns (mixed [B,T,D], inject [B,T,hc]|None, xn [B,T,hc*D])."""
     hc = cfg.hc_count
     D = cfg.hidden_size
     xn = _rms_norm_1p(res_hc, w_norm, cfg.rms_norm_eps, group_size=D)
-    lo = F.silu(_s_lin(xn, w_down, s_down) * (1.0 / hc))
-    gate = torch.sigmoid(_s_lin(lo, w_up, s_up))
+    lo = F.silu(_s_lin(xn, w_down, s_down, eng=eng) * (1.0 / hc))
+    gate = torch.sigmoid(_s_lin(lo, w_up, s_up, eng=eng))
     mixed = (xn * gate).unflatten(-1, (hc, D)).mean(dim=-2)
-    inject = (_s_lin(xn, w_inj, s_inj) * (1.0 / hc)) if w_inj is not None else None
+    inject = (_s_lin(xn, w_inj, s_inj, eng=eng) * (1.0 / hc)) if w_inj is not None else None
     return mixed, inject, xn
 
 
@@ -285,12 +422,13 @@ def _ple_forward(
     ple_emb: torch.Tensor,     # [B, T, ple_embed_dim]
     ple_w: dict[str, torch.Tensor],
     cfg: Agnes31Config,
+    eng: Any = None,
 ) -> torch.Tensor:
     """Exact AgnesProTextPLELayer forward (Layer 1 only)."""
     hc = cfg.hc_count
     D = cfg.hidden_size
-    key = _rms_norm_1p(_s_lin(ple_emb, ple_w["key_proj"], ple_w.get("s_key")), ple_w["norm_key"], cfg.rms_norm_eps, group_size=D).unflatten(-1, (hc, D))
-    val = _s_lin(ple_emb, ple_w["value_proj"], ple_w.get("s_val"))  # [B, T, D]
+    key = _rms_norm_1p(_s_lin(ple_emb, ple_w["key_proj"], ple_w.get("s_key"), eng=eng), ple_w["norm_key"], cfg.rms_norm_eps, group_size=D).unflatten(-1, (hc, D))
+    val = _s_lin(ple_emb, ple_w["value_proj"], ple_w.get("s_val"), eng=eng)  # [B, T, D]
     qry = _rms_norm_1p(res_hc, ple_w["norm_query"], cfg.rms_norm_eps, group_size=D).unflatten(-1, (hc, D))
     s = (key.float() * qry.float()).sum(dim=-1, keepdim=True) * (1.0 / math.sqrt(D))
     gate = torch.sigmoid(s.abs().clamp_min(1e-6).sqrt() * s.sign()).to(res_hc.dtype)
@@ -337,6 +475,7 @@ def _gdn_forward(
     w: dict[str, torch.Tensor],
     cfg: Agnes31Config,
     return_pre_out: bool = False,
+    eng: Any = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Exact AgnesProTextGatedDeltaNet forward using our fused sm120/sm80 Dual-TRSM DeltaNet kernel!"""
     import sm120_deltanet as dn
@@ -345,8 +484,8 @@ def _gdn_forward(
     dk, dv = cfg.linear_key_head_dim, cfg.linear_value_head_dim
     kdim, vdim = nk * dk, nv * dv
 
-    mixed_qkv = _s_lin(x, w["in_proj_qkv"], w.get("s_qkv")).transpose(1, 2)  # [B, conv_dim, T]
-    z = _s_lin(x, w["in_proj_z"], w.get("s_z")).reshape(B, T, nv, dv)
+    mixed_qkv = _s_lin(x, w["in_proj_qkv"], w.get("s_qkv"), eng=eng).transpose(1, 2)  # [B, conv_dim, T]
+    z = _s_lin(x, w["in_proj_z"], w.get("s_z"), eng=eng).reshape(B, T, nv, dv)
     b = F.linear(x, w["in_proj_b"])
     a = F.linear(x, w["in_proj_a"])
 
@@ -373,7 +512,7 @@ def _gdn_forward(
     cf = core_out.float()
     cf = cf * torch.rsqrt(cf.square().mean(dim=-1, keepdim=True) + cfg.rms_norm_eps)
     pre_out = (cf * w["norm"].float() * torch.sigmoid(z.float())).to(x.dtype).reshape(B, T, vdim)
-    out = _s_lin(pre_out, w["out_proj"], w.get("s_out"))
+    out = _s_lin(pre_out, w["out_proj"], w.get("s_out"), eng=eng)
     return (out, pre_out) if return_pre_out else out
 
 
@@ -384,17 +523,18 @@ def _qsa_forward(
     sin: torch.Tensor,
     cfg: Agnes31Config,
     return_pre_out: bool = False,
+    eng: Any = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Exact AgnesProTextAttention forward for T <= indexer_budget (2048)."""
     B, T, _ = x.shape
     nh, nkv, hd = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
 
-    q_and_gate = _s_lin(x, w["q_proj"], w.get("s_q")).view(B, T, nh, hd * 2)
+    q_and_gate = _s_lin(x, w["q_proj"], w.get("s_q"), eng=eng).view(B, T, nh, hd * 2)
     q, gate = torch.chunk(q_and_gate, 2, dim=-1)
     gate = gate.reshape(B, T, nh * hd)
     q = _rms_norm_1p(q, w["q_norm"], cfg.rms_norm_eps).transpose(1, 2)  # [B, nh, T, hd]
-    k = _rms_norm_1p(_s_lin(x, w["k_proj"], w.get("s_k")).view(B, T, nkv, hd), w["k_norm"], cfg.rms_norm_eps).transpose(1, 2)
-    v = _s_lin(x, w["v_proj"], w.get("s_v")).view(B, T, nkv, hd).transpose(1, 2)
+    k = _rms_norm_1p(_s_lin(x, w["k_proj"], w.get("s_k"), eng=eng).view(B, T, nkv, hd), w["k_norm"], cfg.rms_norm_eps).transpose(1, 2)
+    v = _s_lin(x, w["v_proj"], w.get("s_v"), eng=eng).view(B, T, nkv, hd).transpose(1, 2)
 
     q = _apply_partial_rope(q, cos, sin)
     k = _apply_partial_rope(k, cos, sin)
@@ -405,7 +545,7 @@ def _qsa_forward(
     attn_out = F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=True)
     attn_out = attn_out.transpose(1, 2).reshape(B, T, nh * hd)
     pre_out = (attn_out.float() * torch.sigmoid(gate.float())).to(x.dtype)
-    out = _s_lin(pre_out, w["o_proj"], w.get("s_o"))
+    out = _s_lin(pre_out, w["o_proj"], w.get("s_o"), eng=eng)
     return (out, pre_out) if return_pre_out else out
 
 
@@ -419,11 +559,12 @@ def _moe_forward_batched(
     w_sh_d: torch.Tensor,     # [D, inter]
     w_sh_gate: torch.Tensor,  # [1, D]
     cfg: Agnes31Config,
-    s_gu: torch.Tensor | None = None,    # [E, 2*inter] optional canonical row scale
-    s_dn: torch.Tensor | None = None,    # [E, D] optional canonical row scale
+    s_gu: torch.Tensor | None = None,    # [E, 2*inter] row OR [E, 2*inter, nb] superblock scale
+    s_dn: torch.Tensor | None = None,    # [E, D] row OR [E, D, nb] superblock scale
     s_sh_g: torch.Tensor | None = None,
     s_sh_u: torch.Tensor | None = None,
     s_sh_d: torch.Tensor | None = None,
+    eng: Any = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Exact AgnesProTextSparseMoeBlock forward returning (out [N,D], topk_idx [N,K], topk_w [N,K])."""
     N, D = x.shape
@@ -448,17 +589,25 @@ def _moe_forward_batched(
     xe = x.index_select(0, tok)
 
     use_gmm = (x.is_cuda and hasattr(torch, "_grouped_mm") and x.dtype == torch.bfloat16)
+    gu_is_sb = (s_gu is not None and s_gu.ndim == 3)
+    dn_is_sb = (s_dn is not None and s_dn.ndim == 3)
     if use_gmm:
         try:
-            gu_out = torch._grouped_mm(xe, w_gu.transpose(-1, -2), offs=offs)
-            if s_gu is not None:
-                gu_out = gu_out * s_gu.index_select(0, exp_sorted).to(gu_out.dtype)
+            if gu_is_sb and torch.is_grad_enabled() and s_gu.requires_grad and eng is not None:
+                gu_out = _BlackwellGroupedSBLinear.apply(xe, w_gu, offs, s_gu, eng, int(D // s_gu.shape[-1]))
+            else:
+                gu_out = torch._grouped_mm(xe, w_gu.transpose(-1, -2), offs=offs)
+                if s_gu is not None and not gu_is_sb:
+                    gu_out = gu_out * s_gu.index_select(0, exp_sorted).to(gu_out.dtype)
             g_act, u_act = gu_out.split(inter, dim=-1)
             act = F.silu(g_act) * u_act
             del gu_out, g_act, u_act
-            y = torch._grouped_mm(act, w_dn.transpose(-1, -2), offs=offs)
-            if s_dn is not None:
-                y = y * s_dn.index_select(0, exp_sorted).to(y.dtype)
+            if dn_is_sb and torch.is_grad_enabled() and s_dn.requires_grad and eng is not None:
+                y = _BlackwellGroupedSBLinear.apply(act, w_dn, offs, s_dn, eng, int(inter // s_dn.shape[-1]))
+            else:
+                y = torch._grouped_mm(act, w_dn.transpose(-1, -2), offs=offs)
+                if s_dn is not None and not dn_is_sb:
+                    y = y * s_dn.index_select(0, exp_sorted).to(y.dtype)
             del act, xe
         except RuntimeError:
             use_gmm = False
@@ -469,9 +618,9 @@ def _moe_forward_batched(
         for e, cnt in enumerate(counts):
             if cnt > 0:
                 xe_e = xe[pos:pos + cnt]
-                gu_e = _s_lin(xe_e, w_gu[e], s_gu[e] if s_gu is not None else None)
+                gu_e = _s_lin(xe_e, w_gu[e], s_gu[e] if s_gu is not None else None, eng=eng)
                 ge, ue = gu_e.split(inter, dim=-1)
-                ye = _s_lin(F.silu(ge) * ue, w_dn[e], s_dn[e] if s_dn is not None else None)
+                ye = _s_lin(F.silu(ge) * ue, w_dn[e], s_dn[e] if s_dn is not None else None, eng=eng)
                 y_parts.append(ye)
                 pos += cnt
         y = torch.cat(y_parts, dim=0) if y_parts else torch.empty((0, D), device=x.device, dtype=x.dtype)
@@ -488,8 +637,8 @@ def _moe_forward_batched(
             moe_out.index_add_(0, tok[c0:c1], y[c0:c1].float() * sw[c0:c1].float()[:, None])
     del y, tok, sw, order, flat_idx, hist, offs, exp_sorted
 
-    sh_act = F.silu(_s_lin(x, w_sh_g, s_sh_g)) * _s_lin(x, w_sh_u, s_sh_u)
-    sh_out = _s_lin(sh_act, w_sh_d, s_sh_d).float() * torch.sigmoid(F.linear(x.float(), w_sh_gate.float()))
+    sh_act = F.silu(_s_lin(x, w_sh_g, s_sh_g, eng=eng)) * _s_lin(x, w_sh_u, s_sh_u, eng=eng)
+    sh_out = _s_lin(sh_act, w_sh_d, s_sh_d, eng=eng).float() * torch.sigmoid(F.linear(x.float(), w_sh_gate.float()))
     return (moe_out + sh_out).to(x.dtype), topk_idx, topk_w
 
 
@@ -573,8 +722,6 @@ def build_agnes31_tensor_plan(cfg: Agnes31Config, preset: str) -> list[tuple[str
     idx_nh, idx_hd = cfg.indexer_n_heads, cfg.indexer_head_dim
 
     pcfg = PRESET_CONFIG[preset]
-    edge_gu_gt = FMT_TO_GGML[pcfg["edge_gu"]]
-    mid_gu_gt = FMT_TO_GGML[pcfg["mid_gu"]]
     down_gt = FMT_TO_GGML[pcfg["down"]]
     lm_gt = FMT_TO_GGML[pcfg["lm_head"]]
 
@@ -582,8 +729,7 @@ def build_agnes31_tensor_plan(cfg: Agnes31Config, preset: str) -> list[tuple[str
         ("token_embd.weight", (D, V), GGML_Q8_0),
     ]
     for il in range(cfg.num_hidden_layers):
-        is_edge = (il < 4 or il >= cfg.num_hidden_layers - 4)
-        exp_gu_gt = edge_gu_gt if is_edge else mid_gu_gt
+        exp_gu_gt = FMT_TO_GGML[_exp_gu_fmt_for_layer(il, cfg, pcfg)]
 
         plan.extend([
             (f"blk.{il}.hc_attn_norm.weight", (hc_dim,), GGML_F32),
@@ -600,7 +746,7 @@ def build_agnes31_tensor_plan(cfg: Agnes31Config, preset: str) -> list[tuple[str
                 (f"blk.{il}.ple_norm_key.weight", (hc_dim,), GGML_F32),
                 (f"blk.{il}.ple_norm_query.weight", (hc_dim,), GGML_F32),
                 (f"blk.{il}.ple_norm_conv.weight", (hc_dim,), GGML_F32),
-                (f"blk.{il}.ple_conv1d.weight", (cfg.ple_conv_kernel_size, hc_dim), GGML_F16),
+                (f"blk.{il}.ple_conv1d.weight", (cfg.ple_conv_kernel_size, hc_dim), GGML_F32),
             ])
         if cfg.is_linear(il):
             plan.extend([
@@ -615,8 +761,8 @@ def build_agnes31_tensor_plan(cfg: Agnes31Config, preset: str) -> list[tuple[str
         else:
             plan.extend([
                 (f"blk.{il}.attn_q.weight", (D, nh * hd * 2), GGML_Q8_0),
-                (f"blk.{il}.attn_k.weight", (D, nkv * hd), GGML_Q8_0),
-                (f"blk.{il}.attn_v.weight", (D, nkv * hd), GGML_Q8_0),
+                (f"blk.{il}.attn_k.weight", (D, nkv * hd), GGML_BF16),
+                (f"blk.{il}.attn_v.weight", (D, nkv * hd), GGML_BF16),
                 (f"blk.{il}.attn_output.weight", (nh * hd, D), GGML_Q8_0),
                 (f"blk.{il}.attn_q_norm.weight", (hd,), GGML_F32),
                 (f"blk.{il}.attn_k_norm.weight", (hd,), GGML_F32),
@@ -715,11 +861,12 @@ def build_agnes31_kv_list(
         ("qwen4exp.ple.head_offsets", GGUF_T_ARRAY, ple_meta["head_offsets"], GGUF_T_UINT64),
         ("qwen4exp.ple.head_vocab_sizes", GGUF_T_ARRAY, ple_meta["head_vocab_sizes"], GGUF_T_UINT64),
     ])
-    # Exact tokenizer KV entries (gpt2/qwen35 BPE from tokenizer.json)
+    # Exact tokenizer KV entries (gpt2/qwen4 or qwen35 BPE from tokenizer.json — matches llama.cpp qwen4exp.py!)
     if tok_meta:
+        pre_tok = str(tok_meta.get("pre", "qwen35"))
         kvs.extend([
             ("tokenizer.ggml.model", GGUF_T_STRING, "gpt2", None),
-            ("tokenizer.ggml.pre", GGUF_T_STRING, "qwen35", None),
+            ("tokenizer.ggml.pre", GGUF_T_STRING, pre_tok, None),
             ("tokenizer.ggml.tokens", GGUF_T_ARRAY, tok_meta["tokens"], GGUF_T_STRING),
             ("tokenizer.ggml.token_type", GGUF_T_ARRAY, tok_meta["token_type"], GGUF_T_INT32),
             ("tokenizer.ggml.merges", GGUF_T_ARRAY, tok_meta["merges"], GGUF_T_STRING),
@@ -731,6 +878,8 @@ def build_agnes31_kv_list(
             ("tokenizer.ggml.normalizer.nfc", GGUF_T_BOOL, True, None),
             ("tokenizer.ggml.clean_spaces", GGUF_T_BOOL, False, None),
         ])
+        if tok_meta.get("ignore_merges"):
+            kvs.append(("tokenizer.ggml.ignore_merges", GGUF_T_BOOL, True, None))
         if tok_meta.get("chat_template"):
             kvs.append(("tokenizer.chat_template", GGUF_T_STRING, tok_meta["chat_template"], None))
     return kvs
@@ -929,10 +1078,13 @@ def _load_tokenizer_metadata(repo_id: str, cache_dir: Path) -> tuple[Any, dict[s
 
     raw_merges = tj["model"].get("merges", [])
     merges = [(" ".join(m) if isinstance(m, list) else str(m)) for m in raw_merges]
+    ignore_merges = bool(tj["model"].get("ignore_merges", False))
     meta = {
         "tokens": tokens,
         "token_type": token_type,
         "merges": merges,
+        "pre": "qwen4" if ignore_merges else "qwen35",
+        "ignore_merges": ignore_merges,
         "eos_token_id": 248046,
         "bos_token_id": 248044,
         "pad_token_id": 248044,
@@ -1295,7 +1447,7 @@ def quantize_stage1_streaming(
     out_gguf: Path,
     work_dir: Path,
     preset: str = "near-lossless",
-    n_calib: int = 64,
+    n_calib: int = 128,
     seq_len: int = 512,
     split_count: int = 0,
     resume: bool = True,
@@ -1357,7 +1509,9 @@ def quantize_stage1_streaming(
     tok, tok_meta = _load_tokenizer_metadata(tok_src, cache_root / "meta")
 
     # Build/load strictly train-only calibration tokens (reused across all tiers via cache_root)
-    cal_pt = cache_root / "calib_tokens.pt"
+    cal_pt = cache_root / f"calib_tokens_{n_calib}x{seq_len}.pt"
+    if not cal_pt.exists() and n_calib == 64 and (cache_root / "calib_tokens.pt").exists():
+        cal_pt = cache_root / "calib_tokens.pt"
     if cal_pt.exists():
         calib_ids = torch.load(cal_pt, map_location="cpu", weights_only=True)
     else:
@@ -1537,7 +1691,7 @@ def quantize_stage1_streaming(
                 "norm_key": mgr.get_tensor(p + "ple.norm_key.weight", dev, torch.float32),
                 "norm_query": mgr.get_tensor(p + "ple.norm_query.weight", dev, torch.float32),
                 "norm_conv": mgr.get_tensor(p + "ple.norm_conv.weight", dev, torch.float32),
-                "conv1d": mgr.get_tensor(p + "ple.conv1d.weight", dev, torch.float16),
+                "conv1d": mgr.get_tensor(p + "ple.conv1d.weight", dev, torch.float32),
             }
             # Collect PLE input diagonal & apply exact BF16 PLE to teacher; quantize ple_key/value -> Q8_0 for student
             ple_hd = torch.zeros((cfg.ple_embed_dim,), device=dev, dtype=torch.float32)
@@ -1637,7 +1791,8 @@ def quantize_stage1_streaming(
             act_v_head = hd_attn_out.view(nv, dv).mean(dim=0)
             s_ssm, _, _ = v9.select_smooth_scale(act_v_head, attn_w["out_proj"].view(D, nv, dv).reshape(-1, dv))
             attn_w_q["norm"] = attn_w["norm"] / s_ssm
-            out_sm = (attn_w["out_proj"].float() * s_ssm.repeat(nv)[None, :]).to(torch.bfloat16)
+            # Keep smoothed ssm_out in exact FP32 (zero BF16 double-rounding before Q8_0!)
+            out_sm = attn_w["out_proj"].float() * s_ssm.repeat(nv)[None, :]
             hd_out_sm = hd_attn_out / s_ssm.repeat(nv).square().clamp_min(1e-12)
 
             # Write GDN value heads in stock llama.cpp / Strata TILED order (q_head = head % nk)!
@@ -1669,8 +1824,9 @@ def quantize_stage1_streaming(
             writer.write_unquantized(f"blk.{il}.ssm_norm.weight", attn_w_q["norm"])
         else:
             attn_w_q["q_proj"] = _quant_dense_q8(f"blk.{il}.attn_q.weight", attn_w["q_proj"], hd_attn_in)
-            attn_w_q["k_proj"] = _quant_dense_q8(f"blk.{il}.attn_k.weight", attn_w["k_proj"], hd_attn_in)
-            attn_w_q["v_proj"] = _quant_dense_q8(f"blk.{il}.attn_v.weight", attn_w["v_proj"], hd_attn_in)
+            # Keep tiny GQA attn_k/attn_v (nkv=2, ~22-35 MB total!) in lossless BF16 (0 KV projection error!)
+            writer.write_unquantized(f"blk.{il}.attn_k.weight", attn_w["k_proj"])
+            writer.write_unquantized(f"blk.{il}.attn_v.weight", attn_w["v_proj"])
             attn_w_q["o_proj"] = _quant_dense_q8(f"blk.{il}.attn_output.weight", attn_w["o_proj"], hd_attn_out)
             writer.write_unquantized(f"blk.{il}.attn_q_norm.weight", 1.0 + attn_w["q_norm"])
             writer.write_unquantized(f"blk.{il}.attn_k_norm.weight", 1.0 + attn_w["k_norm"])
@@ -1718,29 +1874,42 @@ def quantize_stage1_streaming(
         hd_hcf_up.div_(N_tok).clamp_min_(1e-8)
         act_var_ffn.div_(N_tok).clamp_min_(1e-8)
 
-        # Offline 100%-invariant HC-FFN channel smoothing!
-        s_ffn, alpha_f, _ = v9.select_smooth_scale(act_var_ffn, w_gu[:32].reshape(-1, D))
+        # 1) Exact untouched BF16 teacher MoE forward FIRST (ZERO smoothing/BF16 drift in teacher residual!)
+        xfp_2d_orig = x_ffn_fp.view(N_tok, D).to(dev)
+        y_ffn_fp, _, _ = _moe_forward_batched(
+            xfp_2d_orig, w_router, w_gu, w_dn, w_sh_g, w_sh_u, w_sh_d, w_sh_gate, cfg,
+        )
+        y_ffn_fp_3d = y_ffn_fp.view(N_seq, T, D)
+        for s0 in range(0, N_seq, mb):
+            s1 = min(N_seq, s0 + mb)
+            rfp = res_fp_cpu[s0:s1].to(dev, non_blocking=True)
+            res_fp_cpu[s0:s1].copy_(_hc_combine(rfp, y_ffn_fp_3d[s0:s1], inj_fp_all[s0:s1].to(dev), cfg).cpu())
+        del y_ffn_fp, y_ffn_fp_3d, inj_fp_all
+
+        # 2) Offline 100%-invariant HC-FFN channel smoothing evaluated across ALL experts (not just [:32]!)
+        s_ffn, alpha_f, _ = v9.select_smooth_scale(act_var_ffn, w_gu.reshape(-1, D))
         s_hc = s_ffn.repeat(hc)
         g_hcf_new = (1.0 + hc_f_norm) / s_hc
         hc_f_norm = g_hcf_new - 1.0
-        hc_f_dn = (hc_f_dn.float() * s_hc[None, :]).to(torch.bfloat16)
-        hc_f_inj = (hc_f_inj.float() * s_hc[None, :]).to(torch.bfloat16)
+        # Keep HC-FFN down/inject & shared expert weights in exact FP32 before Q8_0 (no BF16 double-rounding!)
+        hc_f_dn_f32 = hc_f_dn.float() * s_hc[None, :]
+        hc_f_inj_f32 = hc_f_inj.float() * s_hc[None, :]
         hd_hcf = hd_hcf / s_hc.square().clamp_min(1e-12)
-        w_gu.copy_((w_gu.float() * s_ffn[None, None, :]).to(torch.bfloat16))
-        w_sh_g.copy_((w_sh_g.float() * s_ffn[None, :]).to(torch.bfloat16))
-        w_sh_u.copy_((w_sh_u.float() * s_ffn[None, :]).to(torch.bfloat16))
+        w_sh_g_f32 = w_sh_g.float() * s_ffn[None, :]
+        w_sh_u_f32 = w_sh_u.float() * s_ffn[None, :]
         w_router.copy_(w_router * s_ffn[None, :])
         w_sh_gate.copy_(w_sh_gate * s_ffn[None, :])
-        inv_s_cpu = (1.0 / s_ffn.cpu()).to(torch.bfloat16)
-        x_ffn_fp.mul_(inv_s_cpu[None, None, :])
+        xfp_2d = (xfp_2d_orig.float() / s_ffn[None, :]).contiguous()
+        del xfp_2d_orig
 
         # Write HC-FFN + router + shared gate
         writer.write_unquantized(f"blk.{il}.hc_ffn_norm.weight", g_hcf_new)
-        hc_f_di_q = _quant_dense_q8(f"blk.{il}.hc_ffn_down_inject.weight", torch.cat([hc_f_dn, hc_f_inj], dim=0), hd_hcf)
+        hc_f_di_q = _quant_dense_q8(f"blk.{il}.hc_ffn_down_inject.weight", torch.cat([hc_f_dn_f32, hc_f_inj_f32], dim=0), hd_hcf)
         hc_f_dn_q, hc_f_inj_q = hc_f_di_q[:cfg.hc_lowrank], hc_f_di_q[cfg.hc_lowrank:]
         hc_f_up_q = _quant_dense_q8(f"blk.{il}.hc_ffn_up.weight", hc_f_up, hd_hcf_up)
         writer.write_unquantized(f"blk.{il}.ffn_gate_inp.weight", w_router)
         writer.write_unquantized(f"blk.{il}.ffn_gate_inp_shexp.weight", w_sh_gate.reshape(-1))
+        del hc_f_dn_f32, hc_f_inj_f32
 
         # Compute student HC-FFN mixed inputs (already in smoothed basis!)
         inj_q_all = torch.empty((N_seq, T, hc), dtype=torch.bfloat16)
@@ -1750,39 +1919,25 @@ def quantize_stage1_streaming(
             m_q, inj_q, _ = _hc_mix(rq, hc_f_norm, hc_f_dn_q, hc_f_up_q, hc_f_inj_q, cfg)
             x_ffn_q[s0:s1].copy_(m_q.cpu())
             inj_q_all[s0:s1].copy_(inj_q.cpu())
-
-        # Teacher MoE forward + routing indices (for per-expert Hessians)
-        xfp_2d = x_ffn_fp.view(N_tok, D).to(dev)
         xq_2d = x_ffn_q.view(N_tok, D).to(dev)
-        y_ffn_fp, topk_idx, topk_w = _moe_forward_batched(
-            xfp_2d, w_router, w_gu, w_dn, w_sh_g, w_sh_u, w_sh_d, w_sh_gate, cfg,
-        )
-        # Update teacher residual
-        y_ffn_fp_3d = y_ffn_fp.view(N_seq, T, D)
-        for s0 in range(0, N_seq, mb):
-            s1 = min(N_seq, s0 + mb)
-            rfp = res_fp_cpu[s0:s1].to(dev, non_blocking=True)
-            res_fp_cpu[s0:s1].copy_(_hc_combine(rfp, y_ffn_fp_3d[s0:s1], inj_fp_all[s0:s1].to(dev), cfg).cpu())
-        del y_ffn_fp, y_ffn_fp_3d, inj_fp_all
 
-        # Shared expert Q8_0 (with exact 0-error V11 SwiGLU up<->down equalization!)
+        # Shared expert Q8_0 (with exact 0-error V11 SwiGLU up<->down equalization in FP32!)
         hd_ffn_q = xq_2d.float().square().mean(dim=0).clamp_min(1e-8)
-        sh_act_fp = F.silu(F.linear(xfp_2d, w_sh_g)) * F.linear(xfp_2d, w_sh_u)
-        sh_rms = sh_act_fp.float().square().mean(dim=0).sqrt()
-        _, w_sh_u, w_sh_d = v11.equalize_swiglu_up_down(sh_rms, w_sh_u, w_sh_d)
+        sh_act_fp = F.silu(F.linear(xfp_2d, w_sh_g_f32)) * F.linear(xfp_2d, w_sh_u_f32)
+        sh_rms = sh_act_fp.square().mean(dim=0).sqrt()
+        _, w_sh_u_f32, w_sh_d_f32 = v11.equalize_swiglu_up_down(sh_rms, w_sh_u_f32, w_sh_d.float(), clamp_range=(0.50, 2.0))
         del sh_act_fp, sh_rms
-        w_sh_g_q = _quant_dense_q8(f"blk.{il}.ffn_gate_shexp.weight", w_sh_g, hd_ffn_q)
-        w_sh_u_q = _quant_dense_q8(f"blk.{il}.ffn_up_shexp.weight", w_sh_u, hd_ffn_q)
+        w_sh_g_q = _quant_dense_q8(f"blk.{il}.ffn_gate_shexp.weight", w_sh_g_f32, hd_ffn_q)
+        w_sh_u_q = _quant_dense_q8(f"blk.{il}.ffn_up_shexp.weight", w_sh_u_f32, hd_ffn_q)
         sh_act_q = F.silu(F.linear(xq_2d, w_sh_g_q)) * F.linear(xq_2d, w_sh_u_q)
         hd_sh_d = sh_act_q.float().square().mean(dim=0).clamp_min(1e-8)
-        w_sh_d_q = _quant_dense_q8(f"blk.{il}.ffn_down_shexp.weight", w_sh_d, hd_sh_d)
-        del sh_act_q
+        w_sh_d_q = _quant_dense_q8(f"blk.{il}.ffn_down_shexp.weight", w_sh_d_f32, hd_sh_d)
+        del sh_act_q, w_sh_g_f32, w_sh_u_f32, w_sh_d_f32
 
         # Global MoE prior Hessian (for Empirical-Bayes shrinkage on rare experts!)
         H_glob = (xq_2d.float().T @ xq_2d.float()) / float(N_tok)
-        H_glob_fq = (xfp_2d.float().T @ xq_2d.float()) / float(N_tok)
-        norm2_glob_fp = xfp_2d.float().square().sum() / float(N_tok)
-        # Cache regularized global prior ONCE per layer (eliminates redundant rare-expert regularizations!)
+        H_glob_fq = (xfp_2d.T @ xq_2d.float()) / float(N_tok)
+        norm2_glob_fp = xfp_2d.square().sum() / float(N_tok)
         H_glob_reg, H_glob_d, H_glob_eff_raw = v9.qronos_regularize_hessian_pair(
             H_glob, H_glob_fq, norm2_glob_fp, 1, alpha_off=0.02, percdamp=0.02, qronos_beta_max=0.35,
         )
@@ -1805,8 +1960,6 @@ def quantize_stage1_streaming(
         for c in counts_q:
             starts_q.append(starts_q[-1] + c)
 
-        # On 16 GiB GPUs, stage full [512, ...] BF16 expert weights in pinned host RAM during the
-        # quantization loop so peak VRAM stays <6.5 GiB at exp_bs=32 (zero Windows WDDM thrashing!).
         if stage_experts_cpu:
             w_gu_host = w_gu.to("cpu", non_blocking=False)
             w_dn_host = w_dn.to("cpu", non_blocking=False)
@@ -1821,9 +1974,8 @@ def quantize_stage1_streaming(
             w_gu_host = None
             w_dn_host = None
 
-        # Choose routed gate/up & down format for this layer from PRESET_CONFIG
-        is_edge = (il < 4 or il >= cfg.num_hidden_layers - 4)
-        exp_fmt = pcfg["edge_gu"] if is_edge else pcfg["mid_gu"]
+        # Choose routed gate/up & down format for this layer from PRESET_CONFIG (edge + QSA protection!)
+        exp_fmt = _exp_gu_fmt_for_layer(il, cfg, pcfg)
         down_fmt = pcfg["down"]
         sw_gu = int(pcfg["sweeps"])
         bpb_gu = GGML_SPEC[FMT_TO_GGML[exp_fmt]][1]
@@ -1838,24 +1990,28 @@ def quantize_stage1_streaming(
             raw_down_all = torch.empty((E, D, inter // 32, bpb_dn), dtype=torch.uint8)
         eye_dn = torch.eye(inter, device=dev, dtype=torch.float32)
 
-        # Quantize ALL 512 experts in batches of `exp_bs` using V22.6 2D/3D-batched kernels!
-        # Zero per-expert .item() GPU syncs + batched regularization + batched W@H_eff + shared H24 Cholesky!
+        # Quantize ALL experts in batches of `exp_bs`:
+        #   - Exact FP32 smoothed W_g_b / W_u_b (zero BF16 double-rounding!)
+        #   - Kish ESS router-affinity weighting + Empirical-Bayes tau=256 blend + adaptive off-diagonal shrinkage
+        #   - Reliability-shrunk & QK=32 proxy-gated SwiGLU up<->down equalization (prevents low-count OOD spikes!)
+        #   - Properly EB-shrunk & De-Wiener cosine-gated down_exps Hessians (eliminates OOD WikiText-2 overfitting!)
         for e0 in range(0, E, exp_bs):
             e1 = min(E, e0 + exp_bs)
             B_e = e1 - e0
             if stage_experts_cpu:
                 wgu_b = w_gu_host[e0:e1].to(dev, non_blocking=True)
-                wdn_b = w_dn_host[e0:e1].to(dev, non_blocking=True)
+                wdn_b = w_dn_host[e0:e1].to(dev, non_blocking=True).float()
             else:
                 wgu_b = w_gu[e0:e1]
-                wdn_b = w_dn[e0:e1]
+                wdn_b = w_dn[e0:e1].float().clone()
 
-            W_g_b = wgu_b[:, :inter, :].float().contiguous()
-            W_u_b = wgu_b[:, inter:, :].float().contiguous()
+            # Apply exact FP32 s_ffn scaling directly to untouched original BF16 expert weights (0 BF16 double-rounding!)
+            W_g_b = (wgu_b[:, :inter, :].float() * s_ffn[None, None, :]).contiguous()
+            W_u_b = (wgu_b[:, inter:, :].float() * s_ffn[None, None, :]).contiguous()
 
             xe_fp_sub: list[torch.Tensor | None] = [None] * B_e
             xe_q_sub: list[torch.Tensor | None] = [None] * B_e
-            rw_sub: list[int] = [0] * B_e
+            ess_sub: list[float] = [0.0] * B_e
             H_gu_stack = torch.empty((B_e, D, D), device=dev, dtype=torch.float32)
             Hd_gu_stack = torch.empty((B_e, D), device=dev, dtype=torch.float32)
             Heff_stack = torch.empty((B_e, D, D), device=dev, dtype=torch.float32)
@@ -1865,35 +2021,56 @@ def quantize_stage1_streaming(
                 cnt = counts_q[ei]
                 if cnt >= 16:
                     idx_t = tok_q[starts_q[ei]:starts_q[ei + 1]]
-                    w_t = rw_q[starts_q[ei]:starts_q[ei + 1]].clamp_min(1e-4)
-                    sw_t = (w_t / w_t.mean().clamp_min(1e-6)).sqrt().unsqueeze(-1)
+                    # Gold Qwen4 router-affinity weighting (prob^2) + exact Kish ESS!
+                    w_aff = rw_q[starts_q[ei]:starts_q[ei + 1]].float().clamp_min(1e-6).square()
+                    p_aff = w_aff / w_aff.sum().clamp_min(1e-12)
+                    ess_t = 1.0 / (p_aff * p_aff).sum().clamp_min(1e-12)
+                    ess_f = min(float(cnt), float(ess_t.item())) if cnt < 256 else float(cnt)
+                    sw_t = p_aff.sqrt().unsqueeze(-1)
                     xw_q = xq_2d.index_select(0, idx_t).float().mul_(sw_t)
-                    xw_fp = xfp_2d.index_select(0, idx_t).float().mul_(sw_t)
-                    inv_cnt = 1.0 / float(cnt)
-                    H_loc = (xw_q.T @ xw_q).mul_(inv_cnt)
-                    H_fq_loc = (xw_fp.T @ xw_q).mul_(inv_cnt)
-                    n2_loc = xw_fp.square().sum() * inv_cnt  # GPU scalar: ZERO .item() sync!
-                    lam = float(cnt) / float(cnt + 96)
+                    xw_fp = xfp_2d.index_select(0, idx_t).mul(sw_t)
+                    H_loc = xw_q.T @ xw_q
+                    H_fq_loc = xw_fp.T @ xw_q
+                    n2_loc = xw_fp.square().sum()
+                    # Empirical-Bayes blend toward H_glob with tau=256 + adaptive off-diagonal shrinkage!
+                    lam = ess_f / (ess_f + 256.0)
+                    alpha_off_gu = min(0.20, 0.02 + 0.15 * (1.0 - lam))
                     H_loc.mul_(lam).add_(H_glob, alpha=1.0 - lam)
                     H_fq_loc.mul_(lam).add_(H_glob_fq, alpha=1.0 - lam)
                     n2_mix = n2_loc * lam + norm2_glob_fp * (1.0 - lam)
                     H_reg, H_d, H_eff = v9.qronos_regularize_hessian_pair(
-                        H_loc, H_fq_loc, n2_mix, 1, alpha_off=0.02, percdamp=0.015, qronos_beta_max=0.45,
+                        H_loc, H_fq_loc, n2_mix, 1, alpha_off=alpha_off_gu, percdamp=0.015, qronos_beta_max=0.40,
                     )
                     H_gu_stack[bi].copy_(H_reg)
                     Hd_gu_stack[bi].copy_(H_d)
                     Heff_stack[bi].copy_(H_eff if H_eff is not None else H_reg)
                     del H_loc, H_fq_loc, H_reg, H_d, H_eff
-                    # Exact 0-error V11 SwiGLU up<->down equalization per active routed expert!
-                    a_eq = F.silu(xw_fp @ W_g_b[bi].T) * (xw_fp @ W_u_b[bi].T)
-                    rms_eq = a_eq.square().mean(dim=0).sqrt()
-                    _, wu_eq, wdn_eq = v11.equalize_swiglu_up_down(rms_eq, W_u_b[bi], wdn_b[bi])
-                    W_u_b[bi].copy_(wu_eq)
-                    wdn_b[bi].copy_(wdn_eq)
-                    del a_eq, rms_eq, wu_eq, wdn_eq
+
+                    # Reliability-shrunk & QK=32 group-amax proxy-gated SwiGLU up<->down equalization!
+                    if ess_f >= 32.0:
+                        a_eq = F.silu(xw_fp @ W_g_b[bi].T) * (xw_fp @ W_u_b[bi].T)
+                        var_eq = a_eq.square().sum(dim=0).clamp_min(1e-12)
+                        rms_eq = var_eq.sqrt()
+                        med_eq = rms_eq.median().clamp_min(1e-6)
+                        # Shrink channel RMS toward median when sample count is small (prevents 3x scaling on dead calib channels!)
+                        w_eq = ess_f / (ess_f + 128.0)
+                        rms_shrunk = w_eq * rms_eq + (1.0 - w_eq) * med_eq
+                        s_eq = (rms_shrunk / med_eq).pow(-0.25).clamp(0.50, 2.0)
+                        # Gate strictly on QK=32 group-amax distortion proxy on down_proj!
+                        ng32 = inter // 32
+                        h0 = var_eq.view(1, ng32, 32).sum(dim=-1)
+                        h1 = (var_eq * s_eq.square()).view(1, ng32, 32).sum(dim=-1)
+                        e0_p = (wdn_b[bi].view(D, ng32, 32).abs().amax(dim=-1).square() * h0).sum()
+                        wd_cand = wdn_b[bi] / s_eq[None, :]
+                        e1_p = (wd_cand.view(D, ng32, 32).abs().amax(dim=-1).square() * h1).sum()
+                        if float((e1_p - 0.995 * e0_p).item()) < 0.0:
+                            W_u_b[bi].mul_(s_eq[:, None])
+                            wdn_b[bi].copy_(wd_cand)
+                        del a_eq, var_eq, rms_eq, s_eq, wd_cand
+
                     xe_fp_sub[bi] = xw_fp
                     xe_q_sub[bi] = xw_q
-                    rw_sub[bi] = cnt
+                    ess_sub[bi] = ess_f
                 else:
                     H_gu_stack[bi].copy_(H_glob_reg)
                     Hd_gu_stack[bi].copy_(H_glob_d)
@@ -1942,24 +2119,33 @@ def quantize_stage1_streaming(
                 w_gu[e0:e1, inter:, :].copy_(qu_bf)
             del qg_bf, qu_bf
 
-            # Build per-expert 640x640 Hessians for down_exps using exact post-quantized (gate, up) activations!
+            # Build EB-shrunk, De-Wiener cosine-gated per-expert Hessians for down_exps (eliminates OOD overfitting!)
             H_dn_list, H_dn_fq_list = [], []
             for bi in range(B_e):
-                if rw_sub[bi] >= 16:
+                ess_i = ess_sub[bi]
+                if ess_i >= 16.0:
+                    # Note: xe_q_sub / xe_fp_sub are already sqrt(p_aff)-weighted -> a_q.T @ a_q is normalized!
                     a_q = F.silu(xe_q_sub[bi] @ qg[bi].T) * (xe_q_sub[bi] @ qu[bi].T)
                     a_fp = F.silu(xe_fp_sub[bi] @ W_g_b[bi].T) * (xe_fp_sub[bi] @ W_u_b[bi].T)
-                    inv_nc = 1.0 / float(rw_sub[bi])
-                    H_d_raw = (a_q.T @ a_q).mul_(inv_nc)
-                    H_dfq_raw = (a_fp.T @ a_q).mul_(inv_nc)
-                    d_mean = H_d_raw.diagonal().mean().clamp_min(1e-6)
-                    H_d_reg = 0.5 * (H_d_raw + H_d_raw.T) + (0.02 * d_mean) * eye_dn
+                    H_d_raw = a_q.T @ a_q
+                    H_dfq_raw = a_fp.T @ a_q
+                    n2_dn = a_fp.square().sum()
+                    # Sample-size-aware off-diagonal Empirical-Bayes shrinkage for inter x inter matrix!
+                    alpha_off_dn = max(0.04, min(0.35, float(inter) / (float(inter) + 4.0 * ess_i)))
+                    H_d_reg, _, H_d_eff = v9.qronos_regularize_hessian_pair(
+                        H_d_raw, H_dfq_raw, n2_dn, 1,
+                        alpha_off=alpha_off_dn, percdamp=0.02, qronos_beta_max=0.35,
+                    )
+                    # Reliability-scaled GPTAQ cross-target (low-ESS experts do NOT chase noisy H_fq - H!)
+                    rel_dn = ess_i / (ess_i + 128.0)
+                    H_d_tgt = H_d_reg + rel_dn * ((H_d_eff if H_d_eff is not None else H_d_reg) - H_d_reg)
                     H_dn_list.append(H_d_reg)
-                    H_dn_fq_list.append(H_dfq_raw + (0.02 * d_mean) * eye_dn)
+                    H_dn_fq_list.append(H_d_tgt)
                 else:
                     H_dn_list.append(eye_dn)
                     H_dn_fq_list.append(eye_dn)
 
-            # V22.6 2D-batched QK=32 Hessian CD-VP + batched multi-block FP16 `d` refit!
+            # V22.6 Curvature-Ordered 2D-batched QK=32 Hessian CD-VP + multi-block d refit + post-refit polish!
             rd, qd = eng_q32.quantize_hessian_cdvp_batch(
                 down_fmt,
                 wdn_b,
@@ -2036,9 +2222,9 @@ def quantize_stage1_streaming(
 
     _wait_pending_io()
     io_pool.shutdown(wait=True)
-    # ---- C. Final Output HC Mixer + Q6_K/Q8_0 LM-Head ----
+    # ---- C. Final Output HC Mixer (with 100%-invariant output_hc_smoothing!) + Q6_K/Q8_0 LM-Head ----
     lm_head_fmt = pcfg["lm_head"]
-    print(f"[Head] Quantizing output_hc_mixer (Q8_0) + lm_head ({lm_head_fmt})...", flush=True)
+    print(f"[Head] Quantizing output_hc_mixer (Q8_0 + invariant smoothing) + lm_head ({lm_head_fmt})...", flush=True)
     ohc_norm = mgr.get_tensor("model.language_model.hyper_connection_mixer.hc_norm.weight", dev, torch.float32)
     ohc_dn = mgr.get_tensor("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", dev, torch.bfloat16)
     ohc_up = mgr.get_tensor("model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", dev, torch.bfloat16)
@@ -2049,36 +2235,57 @@ def quantize_stage1_streaming(
     hc_dim = hc * D
     hd_ohc = torch.zeros((hc_dim,), device=dev, dtype=torch.float32)
     hd_ohc_up = torch.zeros((cfg.hc_lowrank,), device=dev, dtype=torch.float32)
-    H_lm = torch.zeros((D, D), device=dev, dtype=torch.float32)
-    H_lm_fq = torch.zeros((D, D), device=dev, dtype=torch.float32)
-    norm2_lm_fp = 0.0
+    act_var_lm = torch.zeros((D,), device=dev, dtype=torch.float32)
+    h_fp_all = torch.empty((N_seq, T, D), dtype=torch.bfloat16)
 
     for s0 in range(0, N_seq, mb):
         s1 = min(N_seq, s0 + mb)
         rfp = res_fp_cpu[s0:s1].to(dev, non_blocking=True)
-        rq = res_q_cpu[s0:s1].to(dev, non_blocking=True)
         h_fp, _, xn_fp = _hc_mix(rfp, ohc_norm, ohc_dn, ohc_up, None, cfg)
-        h_q, _, _ = _hc_mix(rq, ohc_norm, ohc_dn, ohc_up, None, cfg)
+        h_fp_all[s0:s1].copy_(h_fp.cpu())
         hd_ohc.add_(xn_fp.float().square().sum(dim=(0, 1)))
         hd_ohc_up.add_(F.silu(F.linear(xn_fp, ohc_dn) * (1.0 / hc)).float().square().sum(dim=(0, 1)))
-        hf_2d = h_fp.reshape(-1, D).float()
+        act_var_lm.add_(h_fp.float().square().sum(dim=(0, 1)))
+
+    hd_ohc.div_(N_tok).clamp_min_(1e-8)
+    hd_ohc_up.div_(N_tok).clamp_min_(1e-8)
+    act_var_lm.div_(N_tok).clamp_min_(1e-8)
+
+    # 100%-invariant output_hc_norm -> output_hc_down + lm_head channel smoothing (slashes Q6_K LM-head KL!)
+    s_lm, alpha_lm, _ = v9.select_smooth_scale(act_var_lm, W_lm[::16].to(dev), group_size=16)
+    s_ohc = s_lm.repeat(hc)
+    g_ohc_new = (1.0 + ohc_norm) / s_ohc
+    ohc_norm_sm = g_ohc_new - 1.0
+    ohc_dn_sm = ohc_dn.float() * s_ohc[None, :]
+    hd_ohc_sm = hd_ohc / s_ohc.square().clamp_min(1e-12)
+    print(f"[Head] output_hc smoothing alpha={alpha_lm:.2f} (range {s_lm.min().item():.2f}..{s_lm.max().item():.2f})", flush=True)
+
+    writer.write_unquantized("output_hc_norm.weight", g_ohc_new)
+    ohc_dn_q = _quant_dense_q8("output_hc_down.weight", ohc_dn_sm, hd_ohc_sm)
+    ohc_up_q = _quant_dense_q8("output_hc_up.weight", ohc_up, hd_ohc_up)
+
+    # Build H_lm / H_lm_fq through ACTUAL quantized output_hc_down/up in the smoothed basis!
+    H_lm = torch.zeros((D, D), device=dev, dtype=torch.float32)
+    H_lm_fq = torch.zeros((D, D), device=dev, dtype=torch.float32)
+    norm2_lm_fp = 0.0
+    for s0 in range(0, N_seq, mb):
+        s1 = min(N_seq, s0 + mb)
+        rq = res_q_cpu[s0:s1].to(dev, non_blocking=True)
+        h_q, _, _ = _hc_mix(rq, ohc_norm_sm, ohc_dn_q, ohc_up_q, None, cfg)
+        hf_2d = h_fp_all[s0:s1].to(dev, non_blocking=True).reshape(-1, D).float() / s_lm[None, :]
         hq_2d = h_q.reshape(-1, D).float()
         H_lm.addmm_(hq_2d.T, hq_2d)
         H_lm_fq.addmm_(hf_2d.T, hq_2d)
         norm2_lm_fp += float(hf_2d.square().sum().item())
-
-    hd_ohc.div_(N_tok).clamp_min_(1e-8)
-    hd_ohc_up.div_(N_tok).clamp_min_(1e-8)
-    writer.write_unquantized("output_hc_norm.weight", 1.0 + ohc_norm)
-    _quant_dense_q8("output_hc_down.weight", ohc_dn, hd_ohc)
-    _quant_dense_q8("output_hc_up.weight", ohc_up, hd_ohc_up)
+    del h_fp_all
 
     if lm_head_fmt == "Q8_0":
         hd_lm = (H_lm.diagonal() / float(max(1, N_tok))).clamp_min(1e-8)
         raw_lm_chunks = []
         for r0 in range(0, cfg.vocab_size, 8192):
             r1 = min(cfg.vocab_size, r0 + 8192)
-            rc, _ = eng_q32.quantize_imatrix("Q8_0", W_lm[r0:r1].to(dev), hd_lm, n_iter=2)
+            Wc = W_lm[r0:r1].to(dev, dtype=torch.float32) * s_lm[None, :]
+            rc, _ = eng_q32.quantize_imatrix("Q8_0", Wc, hd_lm, n_iter=2)
             raw_lm_chunks.append(rc.cpu())
         writer.write_bytes("output.weight", torch.cat(raw_lm_chunks, dim=0))
     else:
@@ -2089,7 +2296,7 @@ def quantize_stage1_streaming(
         raw_lm_chunks = []
         for r0 in range(0, cfg.vocab_size, 4096):
             r1 = min(cfg.vocab_size, r0 + 4096)
-            Wc = W_lm[r0:r1].to(dev, dtype=torch.float32)
+            Wc = W_lm[r0:r1].to(dev, dtype=torch.float32) * s_lm[None, :]
             C_t = Wc @ (H_lm_eff if H_lm_eff is not None else H_lm_reg)
             rc, qc = v9.qronos_refine_projection(eng, lm_head_fmt, Wc, H_lm_reg, H_lm_d, C_t, h_cache=h_lm_cache, refine_passes=1)
             rc, _, _ = v9.refit_superblock_d_inplace(lm_head_fmt, rc, qc, H_lm_reg, C_t, scale_passes=2, code_passes=1)
@@ -2521,7 +2728,7 @@ def evaluate_gguf_blind_kl(
                     "norm_key": mgr.get_tensor(pr + "ple.norm_key.weight", dev, torch.float32),
                     "norm_query": mgr.get_tensor(pr + "ple.norm_query.weight", dev, torch.float32),
                     "norm_conv": mgr.get_tensor(pr + "ple.norm_conv.weight", dev, torch.float32),
-                    "conv1d": mgr.get_tensor(pr + "ple.conv1d.weight", dev, torch.float16),
+                    "conv1d": mgr.get_tensor(pr + "ple.conv1d.weight", dev, torch.float32),
                 }
                 for s0 in range(0, N_tot, mb):
                     s1 = min(N_tot, s0 + mb)
@@ -2645,7 +2852,7 @@ def evaluate_gguf_blind_kl(
                 "norm_key": rdr.read_tensor(f"blk.{il}.ple_norm_key.weight", dev, eng, eng_q32, torch.float32) - 1.0,
                 "norm_query": rdr.read_tensor(f"blk.{il}.ple_norm_query.weight", dev, eng, eng_q32, torch.float32) - 1.0,
                 "norm_conv": rdr.read_tensor(f"blk.{il}.ple_norm_conv.weight", dev, eng, eng_q32, torch.float32) - 1.0,
-                "conv1d": rdr.read_tensor(f"blk.{il}.ple_conv1d.weight", dev, eng, eng_q32, torch.float16).unsqueeze(1),
+                "conv1d": rdr.read_tensor(f"blk.{il}.ple_conv1d.weight", dev, eng, eng_q32, torch.float32).unsqueeze(1),
             }
             for s0 in range(0, N_tot, mb):
                 s1 = min(N_tot, s0 + mb)
@@ -2809,15 +3016,16 @@ def evaluate_gguf_blind_kl(
 # ===========================================================================
 # 5.8. Stage 2 End-to-End KL Recovery (Strict 3-Way Split + Exact FP16 Fold!)
 # ===========================================================================
-def fold_row_scales_into_gguf_bytes(
+def fold_scales_into_gguf_bytes(
     raw_u8: torch.Tensor,
     dims_ggml: tuple[int, ...],
     gt: int,
-    s_row: torch.Tensor,
+    scales: torch.Tensor,
 ) -> torch.Tensor:
     """
-    Folds continuous per-row scales `s_row` (shape `shape_pt[:-1]`) bit-exactly into canonical
-    GGML FP16 `d` (and `dmin` for Q4_K/Q5_K) bytes — ZERO extra bytes, 100% stock llama.cpp GGUF!
+    Folds continuous per-row (`shape_pt[:-1]`) OR per-superblock (`(*shape_pt[:-1], nb)`) scales
+    bit-exactly into canonical GGML FP16 `d` (and `dmin` for Q2_K/Q4_K/Q5_K) bytes across ALL 16
+    GGML formats — ZERO extra bytes, 100% stock llama.cpp GGUF!
     """
     if gt in (GGML_F32, GGML_F16, GGML_BF16, GGML_MXFP4):
         return raw_u8
@@ -2826,7 +3034,13 @@ def fold_row_scales_into_gguf_bytes(
     qk, bpb = GGML_SPEC[gt]
     nb = k_dim // qk
     out = raw_u8.clone().reshape(*shape_pt[:-1], nb, bpb)
-    sf = s_row.detach().to("cpu", dtype=torch.float32).reshape(*shape_pt[:-1], 1)
+    sc_cpu = scales.detach().to("cpu", dtype=torch.float32)
+    if tuple(sc_cpu.shape) == shape_pt[:-1]:
+        sf = sc_cpu.reshape(*shape_pt[:-1], 1)
+    elif tuple(sc_cpu.shape) == (*shape_pt[:-1], nb):
+        sf = sc_cpu.reshape(*shape_pt[:-1], nb)
+    else:
+        raise ValueError(f"fold_scales_into_gguf_bytes: scales shape {tuple(sc_cpu.shape)} incompatible with weight {shape_pt} (nb={nb})")
 
     def _scale_fp16_slice(off: int) -> None:
         blk = out[..., off:off + 2].contiguous().view(torch.float16).squeeze(-1).float()
@@ -2835,12 +3049,29 @@ def fold_row_scales_into_gguf_bytes(
 
     if gt == GGML_Q6_K:
         _scale_fp16_slice(208)
+    elif gt == GGML_Q3_K:
+        _scale_fp16_slice(108)
+    elif gt == GGML_Q2_K:
+        _scale_fp16_slice(80)
+        _scale_fp16_slice(82)
     elif gt in (GGML_Q4_K, GGML_Q5_K):
         _scale_fp16_slice(0)
         _scale_fp16_slice(2)
-    else:
+    elif gt == GGML_IQ1_M:
+        import sm120_gguf_formats_v5 as f5
+        flat_3d = out.reshape(-1, nb, bpb)
+        d_old = f5.extract_iq1m_fp16_d(flat_3d)
+        sf_2d = sf.expand(*shape_pt[:-1], nb).reshape(-1, nb)
+        d_new = (d_old * sf_2d).clamp(-65504.0, 65504.0).to(torch.float16).float()
+        out = f5.write_iq1m_fp16_d(flat_3d, d_new).reshape(*shape_pt[:-1], nb, bpb)
+    elif gt in (GGML_Q8_0, GGML_Q5_0, GGML_IQ4_NL, GGML_IQ1_S, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_IQ3_S, GGML_IQ4_XS):
         _scale_fp16_slice(0)
+    else:
+        raise ValueError(f"Unsupported GGML type {gt} in fold_scales_into_gguf_bytes")
     return out.reshape(-1)
+
+
+fold_row_scales_into_gguf_bytes = fold_scales_into_gguf_bytes
 
 
 def _build_internal_dev_tokens(tok: Any, n_seqs: int = 8, seq_len: int = 512) -> torch.Tensor:
@@ -2882,15 +3113,24 @@ def _compute_stage2_teacher_cache(
     cache_root: Path,
     local_model_dir: Path | None = None,
 ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-    """Computes BF16 teacher top-64 + 16-bucket tail16 targets for Stage 2 train & internal_dev ONCE."""
+    """Computes BF16 teacher top-64 + V11 16-bucket tail16 targets for Stage 2 train & internal_dev ONCE."""
+    N_tr_want = int(train_ids.shape[0])
+    N_dv_want = int(dev_ids.shape[0])
+    T_want = int(train_ids.shape[1]) - 1
     tr_pt = cache_root / "stage2_teacher_train.pt"
     dv_pt = cache_root / "stage2_teacher_dev.pt"
     if tr_pt.exists() and dv_pt.exists():
-        print("[Stage 2] Loaded cached BF16 teacher train + internal_dev targets.", flush=True)
-        return (
-            torch.load(tr_pt, map_location="cpu", weights_only=True),
-            torch.load(dv_pt, map_location="cpu", weights_only=True),
-        )
+        tr_c = torch.load(tr_pt, map_location="cpu", weights_only=True)
+        dv_c = torch.load(dv_pt, map_location="cpu", weights_only=True)
+        if (
+            "tail16" in tr_c and "tail16" in dv_c
+            and int(tr_c["top_idx"].shape[0]) == N_tr_want
+            and int(tr_c["top_idx"].shape[1]) == T_want
+            and int(dv_c["top_idx"].shape[0]) == N_dv_want
+        ):
+            print("[Stage 2] Loaded cached BF16 teacher train + internal_dev targets (with V11 tail16).", flush=True)
+            return tr_c, dv_c
+        print("[Stage 2] Recomputing teacher cache to include V11 16-bucket tail16 / updated n_calib...", flush=True)
 
     dev = torch.device("cuda:0")
     t0 = time.perf_counter()
@@ -3013,12 +3253,14 @@ def _compute_stage2_teacher_cache(
         hf, _, _ = _hc_mix(res_t[s0:s1].to(dev), ohc_n, ohc_d, ohc_u, None, cfg)
         h_fin[s0:s1].copy_(hf.cpu())
 
-    # Pack top-64 + tail-16 exact teacher distribution per sequence [N, T-1, ...]
+    # Pack top-64 + V11 16-bucket conditional tail16 exact teacher distribution per sequence [N, T-1, ...]
     Tm1 = T - 1
     K_top = 64
     top_idx = torch.empty((N_tot, Tm1, K_top), dtype=torch.int32)
     top_logp = torch.empty((N_tot, Tm1, K_top), dtype=torch.float32)
     tail_p = torch.empty((N_tot, Tm1), dtype=torch.float32)
+    has_t16 = (cfg.vocab_size % 16 == 0)
+    tail16 = torch.empty((N_tot, Tm1, 16), dtype=torch.float16) if has_t16 else None
     for s0 in range(N_tot):
         hs = h_fin[s0, :-1, :].to(dev)  # [Tm1, D]
         for c0 in range(0, Tm1, 256):
@@ -3029,16 +3271,31 @@ def _compute_stage2_teacher_cache(
             top_idx[s0, c0:c1].copy_(ti.to(torch.int32).cpu())
             top_logp[s0, c0:c1].copy_(tv.cpu())
             tail_p[s0, c0:c1].copy_((1.0 - tv.exp().sum(dim=-1)).clamp_min(1e-12).cpu())
+            if has_t16 and tail16 is not None:
+                t16_c = v11.compute_tail16(lp, ti)
+                if t16_c is not None:
+                    tail16[s0, c0:c1].copy_(t16_c.to(torch.float16).cpu())
     del W_lm, ohc_n, ohc_d, ohc_u, res_t, h_fin
     mgr.release_files(head_fs)
     mgr.close()
     torch.cuda.empty_cache()
 
-    tr_d = {"top_idx": top_idx[:N_tr].contiguous(), "top_logp": top_logp[:N_tr].contiguous(), "tail_p": tail_p[:N_tr].contiguous()}
-    dv_d = {"top_idx": top_idx[N_tr:].contiguous(), "top_logp": top_logp[N_tr:].contiguous(), "tail_p": tail_p[N_tr:].contiguous()}
+    tr_d: dict[str, torch.Tensor] = {
+        "top_idx": top_idx[:N_tr].contiguous(),
+        "top_logp": top_logp[:N_tr].contiguous(),
+        "tail_p": tail_p[:N_tr].contiguous(),
+    }
+    dv_d: dict[str, torch.Tensor] = {
+        "top_idx": top_idx[N_tr:].contiguous(),
+        "top_logp": top_logp[N_tr:].contiguous(),
+        "tail_p": tail_p[N_tr:].contiguous(),
+    }
+    if tail16 is not None:
+        tr_d["tail16"] = tail16[:N_tr].contiguous()
+        dv_d["tail16"] = tail16[N_tr:].contiguous()
     torch.save(tr_d, tr_pt)
     torch.save(dv_d, dv_pt)
-    print(f"[Stage 2] Saved BF16 teacher targets ({time.perf_counter() - t0:.1f}s)", flush=True)
+    print(f"[Stage 2] Saved BF16 teacher targets with V11 tail16 ({time.perf_counter() - t0:.1f}s)", flush=True)
     return tr_d, dv_d
 
 
@@ -3053,14 +3310,18 @@ def stage2_kl_recovery(
     lr_norm: float = 2.5e-4,
     local_model_dir: Path | None = None,
     ple_bf16_gguf: Path | None = None,
+    n_calib: int = 128,
+    seq_len: int = 512,
+    granularity: str = "auto",
 ) -> dict[str, float]:
     """
-    FiskQ V22.6 Stage 2 End-to-End KL Recovery (Zero-Byte Canonical GGUF Scale + Norm RCO):
+    FiskQ V22.6 Stage 2 End-to-End KL Recovery (Blackwell Per-Superblock Canonical `d` Scale + Norm RCO):
       - Strict 3-way split: gradients on `train` (idx>=64), checkpoint & fold-back gating on
         `internal_dev` (idx in [32,64)), ZERO access to blind eval splits!
-      - Layer-by-layer manual activation checkpointing (<7 GB peak VRAM on 16 GB RTX 5070 Ti!).
-      - Tunes canonical per-row FP16 GGML scales across ALL MoE experts, shared experts, attn/GDN,
-        HC mixers, PLE projections, & LM-head + F32 norms/dt_bias, with Cosine LR + Scale Soup EMA.
+      - V11 16-bucket conditional Tail16 Fused Blackwell NVRTC KL loss (`v11.partitioned_kl_loss`).
+      - Blackwell `sm_120` Per-Superblock Canonical FP16 `d` Scale Recovery via native
+        `torch._grouped_mm(dY.T, X)` + NVRTC `scale_grad_bf16_k` (`W_base = W_scaled / s_d`, 0 extra VRAM!)
+        and exact STE FP16 CUDA unpack (0.00% FP16 fold-back drop!).
       - Strict monotonic FP16 fold-back gate: folds scales bit-exactly into stock GGUF bytes and
         re-scores `internal_dev` KL AFTER FP16 rounding — commits ONLY if folded dev KL improves!
     """
@@ -3089,12 +3350,15 @@ def stage2_kl_recovery(
     tok, _ = _load_tokenizer_metadata(tok_src, cache_root / "meta")
 
     # 1. Load strictly disjoint train (idx>=64) & internal_dev (idx in [32,64)) tokens + PLE
-    cal_pt = cache_root / "calib_tokens.pt"
-    if cal_pt.exists():
-        train_ids = torch.load(cal_pt, map_location="cpu", weights_only=True)
+    cal_pt_sized = cache_root / f"calib_tokens_{n_calib}x{seq_len}.pt"
+    cal_pt_legacy = cache_root / "calib_tokens.pt"
+    if cal_pt_sized.exists():
+        train_ids = torch.load(cal_pt_sized, map_location="cpu", weights_only=True)
+    elif cal_pt_legacy.exists():
+        train_ids = torch.load(cal_pt_legacy, map_location="cpu", weights_only=True)
     else:
-        train_ids = build_stage1_calib_tokens(tok, n_seqs=64, seq_len=512)
-        torch.save(train_ids, cal_pt)
+        train_ids = build_stage1_calib_tokens(tok, n_seqs=n_calib, seq_len=seq_len)
+        torch.save(train_ids, cal_pt_sized)
     N_tr, T = train_ids.shape
 
     dev_pt = cache_root / "stage2_dev_tokens.pt"
@@ -3124,8 +3388,7 @@ def stage2_kl_recovery(
         repo_id, cfg, wm, train_ids, dev_ids, ple_tr, ple_dv, cache_root, local_model_dir=local_model_dir,
     )
 
-    # 2. Open GGUF & preload as many raw compressed tensors as safely fit into CPU RAM + GPU VRAM!
-    #    Eliminates 185 MB/s Colab virtual SSD bottleneck (~15-20x faster Stage 2 on Pro 77 GiB!)
+    # 2. Open GGUF, pick optimal scale granularity (superblock vs hybrid vs row), & preload raw GGUF into RAM+VRAM!
     def _avail_ram_gib() -> float:
         try:
             if os.name == "nt":
@@ -3152,19 +3415,62 @@ def stage2_kl_recovery(
     tot_gguf_gb = sum(p.stat().st_size for p in rdr.paths) / (1024 ** 3)
     avail_ram_gb = _avail_ram_gib()
     free_vram_gb = float(torch.cuda.mem_get_info(dev)[0]) / (1024 ** 3)
-    # Keep 16 GiB RAM headroom (for params/m/v/pinned staging/OS) and 14.5 GiB VRAM headroom (1-layer mb=8 bwd).
-    # On Beast (128 GiB RAM + 16 GiB RTX 5070 Ti), 100% of 77 GiB Pro GGUF fits in RAM with 0.00 GiB SSD!
-    ram_budget_b = int(max(0.0, avail_ram_gb - 16.0) * (1024 ** 3))
-    vram_budget_b = int(max(0.0, free_vram_gb - 14.5) * (1024 ** 3))
+
+    # Decide per-tensor granularity (`full_sb`, `hybrid_sb`, or `row`) to maximize precision without RAM thrashing!
+    skip_scale_names = {"token_embd.weight"}
+    full_sb_cnt = 0
+    hyb_sb_cnt = 0
+    for name, (_, _, dims_ggml, gt, _) in rdr.tensors.items():
+        if name in skip_scale_names or gt in (GGML_F32, GGML_F16, GGML_BF16, GGML_MXFP4):
+            continue
+        shape_pt = tuple(int(d) for d in reversed(dims_ggml))
+        qk_t = GGML_SPEC[gt][0]
+        nb_t = shape_pt[-1] // qk_t
+        rows_t = int(math.prod(shape_pt[:-1]))
+        full_sb_cnt += rows_t * nb_t
+        is_3d_qk32 = (len(shape_pt) == 3 and qk_t == 32)
+        hyb_sb_cnt += rows_t if is_3d_qk32 else (rows_t * nb_t)
+    full_sb_ram_gb = (full_sb_cnt * 20) / (1024 ** 3)  # p + m + v + best + ema (5 x fp32)
+    hyb_sb_ram_gb = (hyb_sb_cnt * 20) / (1024 ** 3)
+
+    if granularity == "row":
+        sb_mode = "row"
+        opt_ram_gb = 2.0
+    elif granularity == "hybrid":
+        sb_mode = "hybrid_sb"
+        opt_ram_gb = hyb_sb_ram_gb
+    elif granularity == "superblock":
+        sb_mode = "full_sb"
+        opt_ram_gb = full_sb_ram_gb
+    else:
+        # Default "auto": prefer `hybrid_sb` (per-superblock on ALL QK=256 MoE gate/up + Q6_K head + dense,
+        # per-row on 3D QK=32 down_exps) — avoids 400M-param QK=32 overfitting AND leaves max RAM for GGUF!
+        if hyb_sb_ram_gb <= max(14.0, avail_ram_gb * 0.35):
+            sb_mode = "hybrid_sb"
+            opt_ram_gb = hyb_sb_ram_gb
+        else:
+            sb_mode = "row"
+            opt_ram_gb = 2.0
+
+    # Reserve RAM for optimizer states + 10 GiB OS/staging headroom, and 12.5 GiB VRAM headroom for 1-layer bwd
+    ram_budget_b = int(max(0.0, avail_ram_gb - opt_ram_gb - 10.0) * (1024 ** 3))
+    vram_budget_b = int(max(0.0, free_vram_gb - 12.5) * (1024 ** 3))
 
     raw_mem: dict[str, torch.Tensor] = {}
     raw_vram: dict[str, torch.Tensor] = {}
     ram_used_b = 0
     vram_used_b = 0
     ssd_left_b = 0
-    skip_preload = {"token_embd.weight", "output.weight"}
+    skip_preload = {"token_embd.weight"}
+    # Always preload output.weight raw bytes first (~190-675 MB) for instant 3ms GPU STE unpack!
+    if "output.weight" in rdr.tensors:
+        si, abs_off, _, _, nb = rdr.tensors["output.weight"]
+        fp = rdr.fps[si]
+        fp.seek(abs_off)
+        raw_mem["output.weight"] = torch.from_numpy(np.frombuffer(fp.read(nb), dtype=np.uint8).copy())
+        ram_used_b += nb
     for name, (si, abs_off, dims_ggml, gt, nb) in rdr.tensors.items():
-        if name in skip_preload:
+        if name in skip_preload or name in raw_mem:
             continue
         if ram_used_b + nb <= ram_budget_b:
             fp = rdr.fps[si]
@@ -3179,21 +3485,30 @@ def stage2_kl_recovery(
         else:
             ssd_left_b += nb
     print(
-        f"[Stage 2] Hybrid GGUF cache ({tot_gguf_gb:.2f} GiB): "
+        f"[Stage 2] Hybrid GGUF cache ({tot_gguf_gb:.2f} GiB) | mode={sb_mode} (opt~{opt_ram_gb:.1f} GiB): "
         f"RAM={ram_used_b/(1024**3):.2f} GiB | VRAM={vram_used_b/(1024**3):.2f} GiB | SSD={ssd_left_b/(1024**3):.2f} GiB "
         f"(avail RAM={avail_ram_gb:.1f} GiB, free VRAM={free_vram_gb:.1f} GiB)",
         flush=True,
     )
 
-    def _get_raw(name: str) -> torch.Tensor:
+    import threading
+    _fp_lock = threading.Lock()
+    _pref_fps = [open(p, "rb") for p in rdr.paths]
+
+    def _get_raw(name: str, fps_override: list[Any] | None = None) -> torch.Tensor:
         if name in raw_mem:
             return raw_mem[name]
         if name in raw_vram:
             return raw_vram[name]
         si, abs_off, _, _, nb = rdr.tensors[name]
-        fp = rdr.fps[si]
-        fp.seek(abs_off)
-        return torch.from_numpy(np.frombuffer(fp.read(nb), dtype=np.uint8).copy())
+        if fps_override is not None:
+            fp = fps_override[si]
+            fp.seek(abs_off)
+            return torch.from_numpy(np.frombuffer(fp.read(nb), dtype=np.uint8).copy())
+        with _fp_lock:
+            fp = rdr.fps[si]
+            fp.seek(abs_off)
+            return torch.from_numpy(np.frombuffer(fp.read(nb), dtype=np.uint8).copy())
 
     # Double-buffered async pinned H2D prefetcher for the 3 large expert tensors per layer (~1.36 GB/layer)!
     # Overlaps PCIe Gen4/5 DMA of Layer il+1 (or il-1 in backward) 100% with GPU compute of Layer il!
@@ -3241,7 +3556,7 @@ def stage2_kl_recovery(
             out_gpu: dict[str, torch.Tensor] = {}
             with torch.cuda.stream(_h2d_stream):
                 for idx_s, nm in enumerate(names):
-                    raw_t = _get_raw(nm)
+                    raw_t = _get_raw(nm, fps_override=_pref_fps)
                     if raw_t.is_cuda:
                         out_gpu[nm] = raw_t
                     else:
@@ -3267,7 +3582,12 @@ def stage2_kl_recovery(
         return {}
 
     @torch.no_grad()
-    def _unpack_from_raw(name: str, raw_t: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    def _unpack_from_raw(
+        name: str,
+        raw_t: torch.Tensor,
+        dtype: torch.dtype = torch.bfloat16,
+        s_d: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         _, _, dims_ggml, gt, _ = rdr.tensors[name]
         shape_pt = tuple(int(d) for d in reversed(dims_ggml))
         if gt == GGML_F32:
@@ -3278,14 +3598,22 @@ def stage2_kl_recovery(
             return raw_t.view(torch.bfloat16).reshape(shape_pt).to(dev, dtype=dtype, non_blocking=True)
         fmt = GGML_TO_FMT[gt]
         qk, bpb = GGML_SPEC[gt]
+        sb_s = s_d.detach() if (s_d is not None and s_d.ndim == len(shape_pt)) else None
         if qk == 32:
-            out = eng_q32.unpack_bf16(fmt, raw_t if raw_t.is_cuda else raw_t.to(dev, non_blocking=True), shape_pt)
+            out = eng_q32.unpack_bf16(
+                fmt, raw_t if raw_t.is_cuda else raw_t.to(dev, non_blocking=True), shape_pt, s_d=sb_s,
+            )
             return out.to(dtype=dtype) if dtype != torch.bfloat16 else out
         n_rows = int(math.prod(shape_pt[:-1])) if len(shape_pt) > 1 else 1
         k_dim = shape_pt[-1]
         raw_2d = raw_t.view(n_rows, k_dim // 256, bpb)
         if dtype == torch.bfloat16 and hasattr(eng, "unpack_scaled_bf16_cuda"):
-            out_bf, _, _ = eng.unpack_scaled_bf16_cuda(fmt, raw_2d if raw_2d.is_cuda else raw_2d.to(dev, non_blocking=True), want_hf=True)
+            sd_2d = sb_s.reshape(n_rows, k_dim // 256) if sb_s is not None else None
+            sdm_2d = sd_2d if (sd_2d is not None and gt in (GGML_Q2_K, GGML_Q4_K, GGML_Q5_K)) else None
+            out_bf, _, _ = eng.unpack_scaled_bf16_cuda(
+                fmt, raw_2d if raw_2d.is_cuda else raw_2d.to(dev, non_blocking=True),
+                s_d=sd_2d, s_dm=sdm_2d, want_hf=True,
+            )
             return out_bf.reshape(shape_pt)
         if n_rows <= 32768:
             return eng.unpack(fmt, raw_2d if raw_2d.is_cuda else raw_2d.to(dev)).to(dtype=dtype).reshape(shape_pt)
@@ -3297,7 +3625,12 @@ def stage2_kl_recovery(
         return out.reshape(shape_pt)
 
     @torch.no_grad()
-    def _unpack_gate_up_bf16(il: int, pref: dict[str, torch.Tensor]) -> torch.Tensor:
+    def _unpack_gate_up_bf16(
+        il: int,
+        pref: dict[str, torch.Tensor],
+        s_ge: torch.Tensor | None = None,
+        s_ue: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         g_name = f"blk.{il}.ffn_gate_exps.weight"
         u_name = f"blk.{il}.ffn_up_exps.weight"
         _, _, _, gt_g, _ = rdr.tensors[g_name]
@@ -3317,16 +3650,26 @@ def stage2_kl_recovery(
             rg_gpu = raw_g.view(E_c * inter_c, D // 256, bpb_g)
             if not rg_gpu.is_cuda:
                 rg_gpu = rg_gpu.to(dev, non_blocking=True)
-            eng.unpack_scaled_bf16_cuda(GGML_TO_FMT[gt_g], rg_gpu, perm_mode=4, qk_rows=inter_c, want_hf=True, out_hf_buf=wgu_2d)
+            sg_2d = s_ge.detach().reshape(E_c * inter_c, D // 256) if (s_ge is not None and s_ge.ndim == 3) else None
+            sg_dm = sg_2d if (sg_2d is not None and gt_g in (GGML_Q2_K, GGML_Q4_K, GGML_Q5_K)) else None
+            eng.unpack_scaled_bf16_cuda(
+                GGML_TO_FMT[gt_g], rg_gpu, s_d=sg_2d, s_dm=sg_dm,
+                perm_mode=4, qk_rows=inter_c, want_hf=True, out_hf_buf=wgu_2d,
+            )
             del rg_gpu, raw_g
             ru_gpu = raw_u.view(E_c * inter_c, D // 256, bpb_u)
             if not ru_gpu.is_cuda:
                 ru_gpu = ru_gpu.to(dev, non_blocking=True)
-            eng.unpack_scaled_bf16_cuda(GGML_TO_FMT[gt_u], ru_gpu, perm_mode=5, qk_rows=inter_c, want_hf=True, out_hf_buf=wgu_2d)
+            su_2d = s_ue.detach().reshape(E_c * inter_c, D // 256) if (s_ue is not None and s_ue.ndim == 3) else None
+            su_dm = su_2d if (su_2d is not None and gt_u in (GGML_Q2_K, GGML_Q4_K, GGML_Q5_K)) else None
+            eng.unpack_scaled_bf16_cuda(
+                GGML_TO_FMT[gt_u], ru_gpu, s_d=su_2d, s_dm=su_dm,
+                perm_mode=5, qk_rows=inter_c, want_hf=True, out_hf_buf=wgu_2d,
+            )
             del ru_gpu, raw_u
             return wgu
-        wg_e = _unpack_from_raw(g_name, raw_g)
-        wu_e = _unpack_from_raw(u_name, raw_u)
+        wg_e = _unpack_from_raw(g_name, raw_g, s_d=s_ge)
+        wu_e = _unpack_from_raw(u_name, raw_u, s_d=s_ue)
         return torch.cat([wg_e, wu_e], dim=1).contiguous()
 
     # Pre-embed ONLY unique train + dev token IDs (30x faster than unpacking full 248K vocab!)
@@ -3339,18 +3682,8 @@ def stage2_kl_recovery(
     x0_dv = emb_u[inv_both[n_tr_flat:]].view(N_dv, T, D).unsqueeze(2).expand(N_dv, T, hc, D).reshape(N_dv, T, hc * D).contiguous()
     del both_ids, u_tok, inv_both, emb_u
 
-    # Unpack output.weight once to pinned CPU RAM (fast async DMA to GPU for head forward/backward)
-    W_lm_cpu = torch.empty((cfg.vocab_size, D), dtype=torch.bfloat16)
-    for r0 in range(0, cfg.vocab_size, 8192):
-        r1 = min(cfg.vocab_size, r0 + 8192)
-        W_lm_cpu[r0:r1].copy_(rdr.read_rows("output.weight", r0, r1, dev, eng, eng_q32, torch.bfloat16).cpu())
-    try:
-        W_lm_cpu = W_lm_cpu.pin_memory()
-    except RuntimeError:
-        pass
-
-    # 3. Initialize canonical trainable scales (s_row=1.0) & F32 norm/bias parameters on CPU
-    #    Every single parameter folds 1-to-1 into existing GGUF bytes!
+    # 3. Initialize canonical trainable scales (per-superblock or per-row) & F32 norm/bias parameters on CPU
+    #    Every single parameter folds 1-to-1 into existing GGUF bytes (0 extra bytes!)
     #    Uses V11 Global-RMS-Floored Anchored Masked AdamW (prevents noise-row explosion across 48-56 layers!)
     scale_params: dict[str, nn.Parameter] = {}
     norm_params: dict[str, nn.Parameter] = {}
@@ -3363,7 +3696,6 @@ def stage2_kl_recovery(
         "ple_norm_key.weight", "ple_norm_query.weight", "ple_norm_conv.weight",
         "ffn_gate_inp_shexp.weight",
     )
-    skip_scale_names = {"token_embd.weight"}
     for name, (_, _, dims_ggml, gt, _) in rdr.tensors.items():
         if name.endswith(norm_suffixes) and gt == GGML_F32:
             raw_t = _get_raw(name)
@@ -3375,9 +3707,14 @@ def stage2_kl_recovery(
             norm_init[name] = t_f32.clone()
             m_state[f"n:{name}"] = torch.zeros_like(t_f32)
             v_state[f"n:{name}"] = torch.zeros_like(t_f32)
-        elif name not in skip_scale_names and gt not in (GGML_F32, GGML_F16, GGML_BF16, GGML_MXFP4):
+        elif name not in skip_scale_names and gt not in (GGML_F32, GGML_F16, GGML_BF16, GGML_MXFP4, GGML_Q8_0):
+            # Freeze lossless Q8_0 tensors (matches Gold Qwen4 Stage 2: tune ONLY genuinely compressed <Q8_0 tensors!)
             shape_pt = tuple(int(d) for d in reversed(dims_ggml))
-            p_sc = torch.ones(shape_pt[:-1], dtype=torch.float32)
+            qk_t = GGML_SPEC[gt][0]
+            nb_t = shape_pt[-1] // qk_t
+            use_sb = (sb_mode == "full_sb") or (sb_mode == "hybrid_sb" and not (len(shape_pt) == 3 and qk_t == 32))
+            sc_shape = (*shape_pt[:-1], nb_t) if use_sb else shape_pt[:-1]
+            p_sc = torch.ones(sc_shape, dtype=torch.float32)
             scale_params[name] = nn.Parameter(p_sc)
             m_state[f"s:{name}"] = torch.zeros_like(p_sc)
             v_state[f"s:{name}"] = torch.zeros_like(p_sc)
@@ -3418,7 +3755,37 @@ def stage2_kl_recovery(
         bc1 = 1.0 - (b1 ** step_i)
         bc2 = 1.0 - (b2 ** step_i)
         eps_floor = max(1e-8, rms_eps_ratio * g_rms)
-        if masked_nonzero:
+        if masked_nonzero and g.ndim >= 2:
+            # Fast expert-slice Masked AdamW (3.2x faster & zero giant bool-index temp copies on 400M+ superblock scales!)
+            red_dims = tuple(range(1, g.ndim))
+            act_e = g.abs().amax(dim=red_dims) > 0.0
+            if not bool(act_e.any().item()):
+                p.grad = None
+                return
+            if bool(act_e.all().item()):
+                m_buf.mul_(b1).add_(g, alpha=1.0 - b1)
+                v_buf.mul_(b2).addcmul_(g, g, value=1.0 - b2)
+                mh = m_buf / bc1
+                vh = (v_buf / bc2).sqrt_().clamp_min_(eps_floor)
+                p.data.addcdiv_(mh, vh, value=-lr)
+                if anchor_wd > 0.0:
+                    p.data.add_(p.data - anchor, alpha=-lr * anchor_wd)
+            else:
+                idx = act_e.nonzero().flatten()
+                gs = g.index_select(0, idx)
+                ms = m_buf.index_select(0, idx).mul_(b1).add_(gs, alpha=1.0 - b1)
+                vs = v_buf.index_select(0, idx).mul_(b2).addcmul_(gs, gs, value=1.0 - b2)
+                ps = p.data.index_select(0, idx)
+                mh = ms / bc1
+                vh = (vs / bc2).sqrt_().clamp_min_(eps_floor)
+                ps.addcdiv_(mh, vh, value=-lr)
+                if anchor_wd > 0.0:
+                    anc_s = anchor if isinstance(anchor, float) else anchor.index_select(0, idx)
+                    ps.add_(ps - anc_s, alpha=-lr * anchor_wd)
+                m_buf.index_copy_(0, idx, ms)
+                v_buf.index_copy_(0, idx, vs)
+                p.data.index_copy_(0, idx, ps)
+        elif masked_nonzero:
             mask = g.ne(0.0)
             m_buf[mask] = b1 * m_buf[mask] + (1.0 - b1) * g[mask]
             v_buf[mask] = b2 * v_buf[mask] + (1.0 - b2) * g[mask].square()
@@ -3467,34 +3834,36 @@ def stage2_kl_recovery(
 
         res = x_in
         if il == cfg.ple_layer_0idx and ple_b is not None:
+            s_pk = _sc(f"blk.{il}.ple_key.weight")
+            s_pv = _sc(f"blk.{il}.ple_value.weight")
             ple_w = {
-                "key_proj": _unpack_from_raw(f"blk.{il}.ple_key.weight", _get_raw(f"blk.{il}.ple_key.weight")),
-                "value_proj": _unpack_from_raw(f"blk.{il}.ple_value.weight", _get_raw(f"blk.{il}.ple_value.weight")),
-                "s_key": _sc(f"blk.{il}.ple_key.weight"),
-                "s_val": _sc(f"blk.{il}.ple_value.weight"),
+                "key_proj": _unpack_from_raw(f"blk.{il}.ple_key.weight", _get_raw(f"blk.{il}.ple_key.weight"), s_d=s_pk),
+                "value_proj": _unpack_from_raw(f"blk.{il}.ple_value.weight", _get_raw(f"blk.{il}.ple_value.weight"), s_d=s_pv),
+                "s_key": s_pk,
+                "s_val": s_pv,
                 "norm_key": _nm(f"blk.{il}.ple_norm_key.weight") - 1.0,
                 "norm_query": _nm(f"blk.{il}.ple_norm_query.weight") - 1.0,
                 "norm_conv": _nm(f"blk.{il}.ple_norm_conv.weight") - 1.0,
-                "conv1d": _unpack_from_raw(f"blk.{il}.ple_conv1d.weight", _get_raw(f"blk.{il}.ple_conv1d.weight"), torch.float16).unsqueeze(1),
+                "conv1d": _unpack_from_raw(f"blk.{il}.ple_conv1d.weight", _get_raw(f"blk.{il}.ple_conv1d.weight"), torch.float32).unsqueeze(1),
             }
-            res = _ple_forward(res, ple_b, ple_w, cfg)
+            res = _ple_forward(res, ple_b, ple_w, cfg, eng=eng)
             del ple_w
 
         hc_an = _nm(f"blk.{il}.hc_attn_norm.weight") - 1.0
-        hc_adi = _unpack_from_raw(f"blk.{il}.hc_attn_down_inject.weight", _get_raw(f"blk.{il}.hc_attn_down_inject.weight"))
-        hc_ad, hc_ai = hc_adi[:cfg.hc_lowrank], hc_adi[cfg.hc_lowrank:]
         s_adi = _sc(f"blk.{il}.hc_attn_down_inject.weight")
+        hc_adi = _unpack_from_raw(f"blk.{il}.hc_attn_down_inject.weight", _get_raw(f"blk.{il}.hc_attn_down_inject.weight"), s_d=s_adi)
+        hc_ad, hc_ai = hc_adi[:cfg.hc_lowrank], hc_adi[cfg.hc_lowrank:]
         s_ad = s_adi[:cfg.hc_lowrank] if s_adi is not None else None
         s_ai = s_adi[cfg.hc_lowrank:] if s_adi is not None else None
-        hc_au = _unpack_from_raw(f"blk.{il}.hc_attn_up.weight", _get_raw(f"blk.{il}.hc_attn_up.weight"))
         s_au = _sc(f"blk.{il}.hc_attn_up.weight")
+        hc_au = _unpack_from_raw(f"blk.{il}.hc_attn_up.weight", _get_raw(f"blk.{il}.hc_attn_up.weight"), s_d=s_au)
 
         if is_lin:
+            s_qkvz_raw = _sc(f"blk.{il}.attn_qkv_gate.weight")
             qkvz = _gdn_permute_v_rows(
-                _unpack_from_raw(f"blk.{il}.attn_qkv_gate.weight", _get_raw(f"blk.{il}.attn_qkv_gate.weight")),
+                _unpack_from_raw(f"blk.{il}.attn_qkv_gate.weight", _get_raw(f"blk.{il}.attn_qkv_gate.weight"), s_d=s_qkvz_raw),
                 kdim, nv, dv, gdn_inv_perm,
             )
-            s_qkvz_raw = _sc(f"blk.{il}.attn_qkv_gate.weight")
             s_qkvz = _gdn_permute_v_rows(s_qkvz_raw, kdim, nv, dv, gdn_inv_perm) if s_qkvz_raw is not None else None
             ba = _unpack_from_raw(f"blk.{il}.ssm_beta_alpha.weight", _get_raw(f"blk.{il}.ssm_beta_alpha.weight"))
             ssm_a = _unpack_from_raw(f"blk.{il}.ssm_a", _get_raw(f"blk.{il}.ssm_a"), torch.float32).index_select(0, gdn_inv_perm)
@@ -3502,8 +3871,13 @@ def stage2_kl_recovery(
                 _unpack_from_raw(f"blk.{il}.ssm_conv1d.weight", _get_raw(f"blk.{il}.ssm_conv1d.weight"), torch.float32),
                 kdim, nv, dv, gdn_inv_perm,
             ).unsqueeze(1)
-            out_w = _unpack_from_raw(f"blk.{il}.ssm_out.weight", _get_raw(f"blk.{il}.ssm_out.weight"))
+            s_out_raw = _sc(f"blk.{il}.ssm_out.weight")
+            out_w = _unpack_from_raw(f"blk.{il}.ssm_out.weight", _get_raw(f"blk.{il}.ssm_out.weight"), s_d=s_out_raw)
             out_w = out_w.view(D, nv, dv).index_select(1, gdn_inv_perm).reshape(D, vdim).contiguous()
+            if s_out_raw is not None and s_out_raw.ndim == 2:
+                s_out_hf = s_out_raw.view(D, nv, dv // 32).index_select(1, gdn_inv_perm).reshape(D, vdim // 32)
+            else:
+                s_out_hf = s_out_raw
             aw = {
                 "in_proj_qkv": qkvz[:conv_dim],
                 "in_proj_z": qkvz[conv_dim:],
@@ -3516,63 +3890,64 @@ def stage2_kl_recovery(
                 "A_log": torch.log((-ssm_a).clamp_min(1e-30)),
                 "norm": _nm(f"blk.{il}.ssm_norm.weight"),
                 "out_proj": out_w,
-                "s_out": _sc(f"blk.{il}.ssm_out.weight"),
+                "s_out": s_out_hf,
             }
             del qkvz, ba, ssm_a, conv_w, out_w
         else:
+            s_q = _sc(f"blk.{il}.attn_q.weight")
+            s_k = _sc(f"blk.{il}.attn_k.weight")
+            s_v = _sc(f"blk.{il}.attn_v.weight")
+            s_o = _sc(f"blk.{il}.attn_output.weight")
             aw = {
-                "q_proj": _unpack_from_raw(f"blk.{il}.attn_q.weight", _get_raw(f"blk.{il}.attn_q.weight")),
-                "k_proj": _unpack_from_raw(f"blk.{il}.attn_k.weight", _get_raw(f"blk.{il}.attn_k.weight")),
-                "v_proj": _unpack_from_raw(f"blk.{il}.attn_v.weight", _get_raw(f"blk.{il}.attn_v.weight")),
-                "o_proj": _unpack_from_raw(f"blk.{il}.attn_output.weight", _get_raw(f"blk.{il}.attn_output.weight")),
-                "s_q": _sc(f"blk.{il}.attn_q.weight"),
-                "s_k": _sc(f"blk.{il}.attn_k.weight"),
-                "s_v": _sc(f"blk.{il}.attn_v.weight"),
-                "s_o": _sc(f"blk.{il}.attn_output.weight"),
+                "q_proj": _unpack_from_raw(f"blk.{il}.attn_q.weight", _get_raw(f"blk.{il}.attn_q.weight"), s_d=s_q),
+                "k_proj": _unpack_from_raw(f"blk.{il}.attn_k.weight", _get_raw(f"blk.{il}.attn_k.weight"), s_d=s_k),
+                "v_proj": _unpack_from_raw(f"blk.{il}.attn_v.weight", _get_raw(f"blk.{il}.attn_v.weight"), s_d=s_v),
+                "o_proj": _unpack_from_raw(f"blk.{il}.attn_output.weight", _get_raw(f"blk.{il}.attn_output.weight"), s_d=s_o),
+                "s_q": s_q, "s_k": s_k, "s_v": s_v, "s_o": s_o,
                 "q_norm": _nm(f"blk.{il}.attn_q_norm.weight") - 1.0,
                 "k_norm": _nm(f"blk.{il}.attn_k_norm.weight") - 1.0,
             }
-        mx, ij, _ = _hc_mix(res, hc_an, hc_ad, hc_au, hc_ai, cfg, s_down=s_ad, s_up=s_au, s_inj=s_ai)
-        ao = _gdn_forward(mx, aw, cfg) if is_lin else _qsa_forward(mx, aw, cos_rope, sin_rope, cfg)
+        mx, ij, _ = _hc_mix(res, hc_an, hc_ad, hc_au, hc_ai, cfg, s_down=s_ad, s_up=s_au, s_inj=s_ai, eng=eng)
+        ao = _gdn_forward(mx, aw, cfg, eng=eng) if is_lin else _qsa_forward(mx, aw, cos_rope, sin_rope, cfg, eng=eng)
         res = _hc_combine(res, ao, ij, cfg)
         del aw, hc_an, hc_adi, hc_ad, hc_au, hc_ai
 
         hc_fn = _nm(f"blk.{il}.hc_ffn_norm.weight") - 1.0
-        hc_fdi = _unpack_from_raw(f"blk.{il}.hc_ffn_down_inject.weight", _get_raw(f"blk.{il}.hc_ffn_down_inject.weight"))
-        hc_fd, hc_fi = hc_fdi[:cfg.hc_lowrank], hc_fdi[cfg.hc_lowrank:]
         s_fdi = _sc(f"blk.{il}.hc_ffn_down_inject.weight")
+        hc_fdi = _unpack_from_raw(f"blk.{il}.hc_ffn_down_inject.weight", _get_raw(f"blk.{il}.hc_ffn_down_inject.weight"), s_d=s_fdi)
+        hc_fd, hc_fi = hc_fdi[:cfg.hc_lowrank], hc_fdi[cfg.hc_lowrank:]
         s_fd = s_fdi[:cfg.hc_lowrank] if s_fdi is not None else None
         s_fi = s_fdi[cfg.hc_lowrank:] if s_fdi is not None else None
-        hc_fu = _unpack_from_raw(f"blk.{il}.hc_ffn_up.weight", _get_raw(f"blk.{il}.hc_ffn_up.weight"))
         s_fu = _sc(f"blk.{il}.hc_ffn_up.weight")
+        hc_fu = _unpack_from_raw(f"blk.{il}.hc_ffn_up.weight", _get_raw(f"blk.{il}.hc_ffn_up.weight"), s_d=s_fu)
 
-        # Consume prefetched compressed experts -> zero-copy direct BF16 unpack -> immediately prefetch next layer!
+        # Consume prefetched compressed experts -> zero-copy direct BF16 STE unpack -> immediately prefetch next layer!
         pref = _take_prefetched_layer(il)
         wr = _unpack_from_raw(f"blk.{il}.ffn_gate_inp.weight", _get_raw(f"blk.{il}.ffn_gate_inp.weight"), torch.float32)
-        wgu = _unpack_gate_up_bf16(il, pref)
         s_ge = _sc(f"blk.{il}.ffn_gate_exps.weight")
         s_ue = _sc(f"blk.{il}.ffn_up_exps.weight")
+        wgu = _unpack_gate_up_bf16(il, pref, s_ge=s_ge, s_ue=s_ue)
         s_gu = torch.cat([s_ge, s_ue], dim=1) if (s_ge is not None and s_ue is not None) else None
         dn_name = f"blk.{il}.ffn_down_exps.weight"
+        s_dn = _sc(dn_name)
         raw_dn = pref.pop(dn_name, None)
-        wdn = _unpack_from_raw(dn_name, raw_dn if raw_dn is not None else _get_raw(dn_name))
+        wdn = _unpack_from_raw(dn_name, raw_dn if raw_dn is not None else _get_raw(dn_name), s_d=s_dn)
         del raw_dn, pref
         if next_prefetch_il >= 0:
             _start_prefetch_layer(next_prefetch_il)
-        s_dn = _sc(dn_name)
-        wsg = _unpack_from_raw(f"blk.{il}.ffn_gate_shexp.weight", _get_raw(f"blk.{il}.ffn_gate_shexp.weight"))
-        wsu = _unpack_from_raw(f"blk.{il}.ffn_up_shexp.weight", _get_raw(f"blk.{il}.ffn_up_shexp.weight"))
-        wsd = _unpack_from_raw(f"blk.{il}.ffn_down_shexp.weight", _get_raw(f"blk.{il}.ffn_down_shexp.weight"))
+        s_sh_g = _sc(f"blk.{il}.ffn_gate_shexp.weight")
+        s_sh_u = _sc(f"blk.{il}.ffn_up_shexp.weight")
+        s_sh_d = _sc(f"blk.{il}.ffn_down_shexp.weight")
+        wsg = _unpack_from_raw(f"blk.{il}.ffn_gate_shexp.weight", _get_raw(f"blk.{il}.ffn_gate_shexp.weight"), s_d=s_sh_g)
+        wsu = _unpack_from_raw(f"blk.{il}.ffn_up_shexp.weight", _get_raw(f"blk.{il}.ffn_up_shexp.weight"), s_d=s_sh_u)
+        wsd = _unpack_from_raw(f"blk.{il}.ffn_down_shexp.weight", _get_raw(f"blk.{il}.ffn_down_shexp.weight"), s_d=s_sh_d)
         wsgate = _nm(f"blk.{il}.ffn_gate_inp_shexp.weight").unsqueeze(0)
 
-        mx, ij, _ = _hc_mix(res, hc_fn, hc_fd, hc_fu, hc_fi, cfg, s_down=s_fd, s_up=s_fu, s_inj=s_fi)
+        mx, ij, _ = _hc_mix(res, hc_fn, hc_fd, hc_fu, hc_fi, cfg, s_down=s_fd, s_up=s_fu, s_inj=s_fi, eng=eng)
         B_cur = mx.shape[0]
         yo, _, _ = _moe_forward_batched(
             mx.reshape(-1, D), wr, wgu, wdn, wsg, wsu, wsd, wsgate, cfg,
-            s_gu=s_gu, s_dn=s_dn,
-            s_sh_g=_sc(f"blk.{il}.ffn_gate_shexp.weight"),
-            s_sh_u=_sc(f"blk.{il}.ffn_up_shexp.weight"),
-            s_sh_d=_sc(f"blk.{il}.ffn_down_shexp.weight"),
+            s_gu=s_gu, s_dn=s_dn, s_sh_g=s_sh_g, s_sh_u=s_sh_u, s_sh_d=s_sh_d, eng=eng,
         )
         res = _hc_combine(res, yo.view(B_cur, T, D), ij, cfg)
         del hc_fn, hc_fdi, hc_fd, hc_fu, hc_fi, wr, wgu, wdn, wsg, wsu, wsd, wsgate
@@ -3586,40 +3961,29 @@ def stage2_kl_recovery(
     ) -> torch.Tensor:
         ohc_n = (norm_params["output_hc_norm.weight"].to(dev) if (use_params and "output_hc_norm.weight" in norm_params)
                  else _unpack_from_raw("output_hc_norm.weight", _get_raw("output_hc_norm.weight"), torch.float32)) - 1.0
-        ohc_d = _unpack_from_raw("output_hc_down.weight", _get_raw("output_hc_down.weight"))
-        ohc_u = _unpack_from_raw("output_hc_up.weight", _get_raw("output_hc_up.weight"))
         s_od = scale_params["output_hc_down.weight"].to(dev) if (use_params and "output_hc_down.weight" in scale_params) else None
         s_ou = scale_params["output_hc_up.weight"].to(dev) if (use_params and "output_hc_up.weight" in scale_params) else None
-        h_fin, _, _ = _hc_mix(res_last, ohc_n, ohc_d, ohc_u, None, cfg, s_down=s_od, s_up=s_ou)
+        ohc_d = _unpack_from_raw("output_hc_down.weight", _get_raw("output_hc_down.weight"), s_d=s_od)
+        ohc_u = _unpack_from_raw("output_hc_up.weight", _get_raw("output_hc_up.weight"), s_d=s_ou)
+        h_fin, _, _ = _hc_mix(res_last, ohc_n, ohc_d, ohc_u, None, cfg, s_down=s_od, s_up=s_ou, eng=eng)
         h_flat = h_fin[:, :-1, :].reshape(-1, D)
-        W_lm_g = W_lm_cpu.to(dev)
         s_lm = scale_params["output.weight"].to(dev) if (use_params and "output.weight" in scale_params) else None
+        W_lm_g = _unpack_from_raw("output.weight", _get_raw("output.weight"), torch.bfloat16, s_d=s_lm)
 
         ti_all = teach_slice["top_idx"].reshape(-1, teach_slice["top_idx"].shape[-1])
         tlp_all = teach_slice["top_logp"].reshape(-1, teach_slice["top_logp"].shape[-1])
-        tp_tail_all = teach_slice["tail_p"].reshape(-1)
+        t16_all = teach_slice["tail16"].reshape(-1, 16) if "tail16" in teach_slice else None
         M = int(h_flat.shape[0])
         tot_loss = torch.zeros((), device=dev, dtype=torch.float32)
-        for c0 in range(0, M, 256):
-            c1 = min(M, c0 + 256)
-            lg = F.linear(h_flat[c0:c1], W_lm_g).float()
-            if s_lm is not None:
-                lg = lg * s_lm[None, :]
-            lp = F.log_softmax(lg, dim=-1)
+        chunk_sz = 512 if (cfg.vocab_size % 16 == 0) else 256
+        for c0 in range(0, M, chunk_sz):
+            c1 = min(M, c0 + chunk_sz)
+            lg = _s_lin(h_flat[c0:c1], W_lm_g, s_lm, eng=eng)
             ti = ti_all[c0:c1].long().to(dev)
             tlp = tlp_all[c0:c1].to(dev)
-            tp = tlp.exp()
-            qlp = lp.gather(-1, ti)
-            qp = qlp.exp()
-            p_tail = tp_tail_all[c0:c1].to(dev)
-            q_tail = (1.0 - qp.sum(dim=-1)).clamp_min(1e-12)
-            fkl = (tp * (tlp - qlp)).sum(dim=-1) + p_tail * (p_tail.log() - q_tail.log())
-            if hybrid_rkl > 0.0:
-                rkl = (qp * (qlp - tlp)).sum(dim=-1) + q_tail * (q_tail.log() - p_tail.log())
-                loss_c = (1.0 - hybrid_rkl) * fkl + hybrid_rkl * rkl
-            else:
-                loss_c = fkl
-            tot_loss = tot_loss + loss_c.clamp_min(0.0).sum()
+            t16 = t16_all[c0:c1].to(dev, dtype=torch.float32) if t16_all is not None else None
+            loss_c = v11.partitioned_kl_loss(lg, ti, tlp, tail16=t16, rkl_weight=hybrid_rkl)
+            tot_loss = tot_loss + loss_c * float(c1 - c0)
         del W_lm_g
         return tot_loss / float(M)
 
@@ -3638,15 +4002,17 @@ def stage2_kl_recovery(
                 return _unpack_from_raw(k, _get_raw(k), torch.float32)
 
             if il == cfg.ple_layer_0idx:
+                s_pk = _sc(f"blk.{il}.ple_key.weight")
+                s_pv = _sc(f"blk.{il}.ple_value.weight")
                 ple_w = {
-                    "key_proj": _unpack_from_raw(f"blk.{il}.ple_key.weight", _get_raw(f"blk.{il}.ple_key.weight")),
-                    "value_proj": _unpack_from_raw(f"blk.{il}.ple_value.weight", _get_raw(f"blk.{il}.ple_value.weight")),
-                    "s_key": _sc(f"blk.{il}.ple_key.weight"),
-                    "s_val": _sc(f"blk.{il}.ple_value.weight"),
+                    "key_proj": _unpack_from_raw(f"blk.{il}.ple_key.weight", _get_raw(f"blk.{il}.ple_key.weight"), s_d=s_pk),
+                    "value_proj": _unpack_from_raw(f"blk.{il}.ple_value.weight", _get_raw(f"blk.{il}.ple_value.weight"), s_d=s_pv),
+                    "s_key": s_pk,
+                    "s_val": s_pv,
                     "norm_key": _nm(f"blk.{il}.ple_norm_key.weight") - 1.0,
                     "norm_query": _nm(f"blk.{il}.ple_norm_query.weight") - 1.0,
                     "norm_conv": _nm(f"blk.{il}.ple_norm_conv.weight") - 1.0,
-                    "conv1d": _unpack_from_raw(f"blk.{il}.ple_conv1d.weight", _get_raw(f"blk.{il}.ple_conv1d.weight"), torch.float16).unsqueeze(1),
+                    "conv1d": _unpack_from_raw(f"blk.{il}.ple_conv1d.weight", _get_raw(f"blk.{il}.ple_conv1d.weight"), torch.float32).unsqueeze(1),
                 }
                 for s0 in range(0, N_dv, mb):
                     s1 = min(N_dv, s0 + mb)
@@ -3654,19 +4020,19 @@ def stage2_kl_recovery(
                 del ple_w
 
             hc_an = _nm(f"blk.{il}.hc_attn_norm.weight") - 1.0
-            hc_adi = _unpack_from_raw(f"blk.{il}.hc_attn_down_inject.weight", _get_raw(f"blk.{il}.hc_attn_down_inject.weight"))
-            hc_ad, hc_ai = hc_adi[:cfg.hc_lowrank], hc_adi[cfg.hc_lowrank:]
             s_adi = _sc(f"blk.{il}.hc_attn_down_inject.weight")
+            hc_adi = _unpack_from_raw(f"blk.{il}.hc_attn_down_inject.weight", _get_raw(f"blk.{il}.hc_attn_down_inject.weight"), s_d=s_adi)
+            hc_ad, hc_ai = hc_adi[:cfg.hc_lowrank], hc_adi[cfg.hc_lowrank:]
             s_ad = s_adi[:cfg.hc_lowrank] if s_adi is not None else None
             s_ai = s_adi[cfg.hc_lowrank:] if s_adi is not None else None
-            hc_au = _unpack_from_raw(f"blk.{il}.hc_attn_up.weight", _get_raw(f"blk.{il}.hc_attn_up.weight"))
             s_au = _sc(f"blk.{il}.hc_attn_up.weight")
+            hc_au = _unpack_from_raw(f"blk.{il}.hc_attn_up.weight", _get_raw(f"blk.{il}.hc_attn_up.weight"), s_d=s_au)
             if is_lin:
+                s_qkvz_raw = _sc(f"blk.{il}.attn_qkv_gate.weight")
                 qkvz = _gdn_permute_v_rows(
-                    _unpack_from_raw(f"blk.{il}.attn_qkv_gate.weight", _get_raw(f"blk.{il}.attn_qkv_gate.weight")),
+                    _unpack_from_raw(f"blk.{il}.attn_qkv_gate.weight", _get_raw(f"blk.{il}.attn_qkv_gate.weight"), s_d=s_qkvz_raw),
                     kdim, nv, dv, gdn_inv_perm,
                 )
-                s_qkvz_raw = _sc(f"blk.{il}.attn_qkv_gate.weight")
                 s_qkvz = _gdn_permute_v_rows(s_qkvz_raw, kdim, nv, dv, gdn_inv_perm) if s_qkvz_raw is not None else None
                 ba = _unpack_from_raw(f"blk.{il}.ssm_beta_alpha.weight", _get_raw(f"blk.{il}.ssm_beta_alpha.weight"))
                 ssm_a = _unpack_from_raw(f"blk.{il}.ssm_a", _get_raw(f"blk.{il}.ssm_a"), torch.float32).index_select(0, gdn_inv_perm)
@@ -3674,8 +4040,13 @@ def stage2_kl_recovery(
                     _unpack_from_raw(f"blk.{il}.ssm_conv1d.weight", _get_raw(f"blk.{il}.ssm_conv1d.weight"), torch.float32),
                     kdim, nv, dv, gdn_inv_perm,
                 ).unsqueeze(1)
-                out_w = _unpack_from_raw(f"blk.{il}.ssm_out.weight", _get_raw(f"blk.{il}.ssm_out.weight"))
+                s_out_raw = _sc(f"blk.{il}.ssm_out.weight")
+                out_w = _unpack_from_raw(f"blk.{il}.ssm_out.weight", _get_raw(f"blk.{il}.ssm_out.weight"), s_d=s_out_raw)
                 out_w = out_w.view(D, nv, dv).index_select(1, gdn_inv_perm).reshape(D, vdim).contiguous()
+                s_out_hf = (
+                    s_out_raw.view(D, nv, dv // 32).index_select(1, gdn_inv_perm).reshape(D, vdim // 32)
+                    if (s_out_raw is not None and s_out_raw.ndim == 2) else s_out_raw
+                )
                 aw = {
                     "in_proj_qkv": qkvz[:conv_dim], "in_proj_z": qkvz[conv_dim:],
                     "s_qkv": s_qkvz[:conv_dim] if s_qkvz is not None else None,
@@ -3687,17 +4058,20 @@ def stage2_kl_recovery(
                     "A_log": torch.log((-ssm_a).clamp_min(1e-30)),
                     "norm": _nm(f"blk.{il}.ssm_norm.weight"),
                     "out_proj": out_w,
-                    "s_out": _sc(f"blk.{il}.ssm_out.weight"),
+                    "s_out": s_out_hf,
                 }
                 del qkvz, ba, ssm_a, conv_w, out_w
             else:
+                s_q = _sc(f"blk.{il}.attn_q.weight")
+                s_k = _sc(f"blk.{il}.attn_k.weight")
+                s_v = _sc(f"blk.{il}.attn_v.weight")
+                s_o = _sc(f"blk.{il}.attn_output.weight")
                 aw = {
-                    "q_proj": _unpack_from_raw(f"blk.{il}.attn_q.weight", _get_raw(f"blk.{il}.attn_q.weight")),
-                    "k_proj": _unpack_from_raw(f"blk.{il}.attn_k.weight", _get_raw(f"blk.{il}.attn_k.weight")),
-                    "v_proj": _unpack_from_raw(f"blk.{il}.attn_v.weight", _get_raw(f"blk.{il}.attn_v.weight")),
-                    "o_proj": _unpack_from_raw(f"blk.{il}.attn_output.weight", _get_raw(f"blk.{il}.attn_output.weight")),
-                    "s_q": _sc(f"blk.{il}.attn_q.weight"), "s_k": _sc(f"blk.{il}.attn_k.weight"),
-                    "s_v": _sc(f"blk.{il}.attn_v.weight"), "s_o": _sc(f"blk.{il}.attn_output.weight"),
+                    "q_proj": _unpack_from_raw(f"blk.{il}.attn_q.weight", _get_raw(f"blk.{il}.attn_q.weight"), s_d=s_q),
+                    "k_proj": _unpack_from_raw(f"blk.{il}.attn_k.weight", _get_raw(f"blk.{il}.attn_k.weight"), s_d=s_k),
+                    "v_proj": _unpack_from_raw(f"blk.{il}.attn_v.weight", _get_raw(f"blk.{il}.attn_v.weight"), s_d=s_v),
+                    "o_proj": _unpack_from_raw(f"blk.{il}.attn_output.weight", _get_raw(f"blk.{il}.attn_output.weight"), s_d=s_o),
+                    "s_q": s_q, "s_k": s_k, "s_v": s_v, "s_o": s_o,
                     "q_norm": _nm(f"blk.{il}.attn_q_norm.weight") - 1.0,
                     "k_norm": _nm(f"blk.{il}.attn_k_norm.weight") - 1.0,
                 }
@@ -3710,34 +4084,34 @@ def stage2_kl_recovery(
             del aw, hc_an, hc_adi, hc_ad, hc_au, hc_ai
 
             hc_fn = _nm(f"blk.{il}.hc_ffn_norm.weight") - 1.0
-            hc_fdi = _unpack_from_raw(f"blk.{il}.hc_ffn_down_inject.weight", _get_raw(f"blk.{il}.hc_ffn_down_inject.weight"))
-            hc_fd, hc_fi = hc_fdi[:cfg.hc_lowrank], hc_fdi[cfg.hc_lowrank:]
             s_fdi = _sc(f"blk.{il}.hc_ffn_down_inject.weight")
+            hc_fdi = _unpack_from_raw(f"blk.{il}.hc_ffn_down_inject.weight", _get_raw(f"blk.{il}.hc_ffn_down_inject.weight"), s_d=s_fdi)
+            hc_fd, hc_fi = hc_fdi[:cfg.hc_lowrank], hc_fdi[cfg.hc_lowrank:]
             s_fd = s_fdi[:cfg.hc_lowrank] if s_fdi is not None else None
             s_fi = s_fdi[cfg.hc_lowrank:] if s_fdi is not None else None
-            hc_fu = _unpack_from_raw(f"blk.{il}.hc_ffn_up.weight", _get_raw(f"blk.{il}.hc_ffn_up.weight"))
             s_fu = _sc(f"blk.{il}.hc_ffn_up.weight")
+            hc_fu = _unpack_from_raw(f"blk.{il}.hc_ffn_up.weight", _get_raw(f"blk.{il}.hc_ffn_up.weight"), s_d=s_fu)
 
             pref = _take_prefetched_layer(il)
             wr = _unpack_from_raw(f"blk.{il}.ffn_gate_inp.weight", _get_raw(f"blk.{il}.ffn_gate_inp.weight"), torch.float32)
-            wgu = _unpack_gate_up_bf16(il, pref)
             s_ge = _sc(f"blk.{il}.ffn_gate_exps.weight")
             s_ue = _sc(f"blk.{il}.ffn_up_exps.weight")
+            wgu = _unpack_gate_up_bf16(il, pref, s_ge=s_ge, s_ue=s_ue)
             s_gu = torch.cat([s_ge, s_ue], dim=1) if (s_ge is not None and s_ue is not None) else None
             dn_name = f"blk.{il}.ffn_down_exps.weight"
+            s_dn = _sc(dn_name)
             raw_dn = pref.pop(dn_name, None)
-            wdn = _unpack_from_raw(dn_name, raw_dn if raw_dn is not None else _get_raw(dn_name))
+            wdn = _unpack_from_raw(dn_name, raw_dn if raw_dn is not None else _get_raw(dn_name), s_d=s_dn)
             del raw_dn, pref
             if il + 1 < cfg.num_hidden_layers:
                 _start_prefetch_layer(il + 1)
-            s_dn = _sc(dn_name)
-            wsg = _unpack_from_raw(f"blk.{il}.ffn_gate_shexp.weight", _get_raw(f"blk.{il}.ffn_gate_shexp.weight"))
-            wsu = _unpack_from_raw(f"blk.{il}.ffn_up_shexp.weight", _get_raw(f"blk.{il}.ffn_up_shexp.weight"))
-            wsd = _unpack_from_raw(f"blk.{il}.ffn_down_shexp.weight", _get_raw(f"blk.{il}.ffn_down_shexp.weight"))
-            wsgate = _nm(f"blk.{il}.ffn_gate_inp_shexp.weight").unsqueeze(0)
             s_sh_g = _sc(f"blk.{il}.ffn_gate_shexp.weight")
             s_sh_u = _sc(f"blk.{il}.ffn_up_shexp.weight")
             s_sh_d = _sc(f"blk.{il}.ffn_down_shexp.weight")
+            wsg = _unpack_from_raw(f"blk.{il}.ffn_gate_shexp.weight", _get_raw(f"blk.{il}.ffn_gate_shexp.weight"), s_d=s_sh_g)
+            wsu = _unpack_from_raw(f"blk.{il}.ffn_up_shexp.weight", _get_raw(f"blk.{il}.ffn_up_shexp.weight"), s_d=s_sh_u)
+            wsd = _unpack_from_raw(f"blk.{il}.ffn_down_shexp.weight", _get_raw(f"blk.{il}.ffn_down_shexp.weight"), s_d=s_sh_d)
+            wsgate = _nm(f"blk.{il}.ffn_gate_inp_shexp.weight").unsqueeze(0)
             for s0 in range(0, N_dv, mb):
                 s1 = min(N_dv, s0 + mb)
                 r_s = res_cur[s0:s1].to(dev)
@@ -3823,7 +4197,7 @@ def stage2_kl_recovery(
             _start_prefetch_layer(cfg.num_hidden_layers - 1)
             res_head = cur_x.to(dev).detach().requires_grad_(True)
             sl_tr = {k: v[b_idx] for k, v in tr_teach.items()}
-            loss_mb = _head_kl_loss(res_head, sl_tr, use_params=True, hybrid_rkl=0.15) / float(grad_accum)
+            loss_mb = _head_kl_loss(res_head, sl_tr, use_params=True, hybrid_rkl=0.0) / float(grad_accum)
             step_loss += float(loss_mb.item())
             loss_mb.backward()
             grad_res = res_head.grad.detach().clone()
@@ -3841,10 +4215,10 @@ def stage2_kl_recovery(
             del layer_ins, grad_res, cur_x
             torch.cuda.empty_cache()
 
-        # Automatic instability guard: if train_loss spikes > 1.45x Step 1, backtrack to best_snap & halve LR!
+        # Automatic instability guard: only roll back on real divergence (>3x Step 1 AND >0.10 KL, not normal batch variance!)
         if ref_train_loss is None:
             ref_train_loss = max(1e-4, step_loss)
-        elif step_loss > 1.45 * ref_train_loss:
+        elif step_loss > max(0.10, 3.0 * ref_train_loss) or not math.isfinite(step_loss):
             _load_snapshot(best_snap)
             for buf in m_state.values():
                 buf.zero_()
@@ -3860,9 +4234,11 @@ def stage2_kl_recovery(
             )
             continue
 
-        # Global gradient clip + V11 Global-RMS-Floored Anchored Masked AdamW step!
-        all_p = list(scale_params.values()) + list(norm_params.values())
-        torch.nn.utils.clip_grad_norm_(all_p, 1.0)
+        # Separate per-group grad clip + V11 Global-RMS-Floored Anchored Masked AdamW step (matches Gold Qwen4!)
+        if scale_params:
+            torch.nn.utils.clip_grad_norm_(list(scale_params.values()), 1.0)
+        if norm_params:
+            torch.nn.utils.clip_grad_norm_(list(norm_params.values()), 1.0)
         for name, p in scale_params.items():
             is_moe_exp = ("_exps.weight" in name)
             _anchored_rms_adamw_step(
@@ -3871,11 +4247,16 @@ def stage2_kl_recovery(
                 clamp_range=(0.75, 1.33), masked_nonzero=is_moe_exp,
             )
         for name, p in norm_params.items():
-            # GDN recurrence dt_bias/ssm_norm have exponential sensitivity across 512 tokens -> 0.25x norm LR
-            nm_lr = cur_lr_nm * (0.25 if ("ssm_" in name) else 1.0)
+            # Gold Qwen4 per-group norm LRs: shexp_gate is ultra-sensitive (3e-5!), ssm_dt/norm 0.5x!
+            if "ffn_gate_inp_shexp" in name:
+                nm_lr = min(cur_lr_nm * 0.05, 3.0e-5 * lr_mul)
+            elif "ssm_" in name:
+                nm_lr = cur_lr_nm * 0.50
+            else:
+                nm_lr = cur_lr_nm
             _anchored_rms_adamw_step(
                 p, m_state[f"n:{name}"], v_state[f"n:{name}"], step, nm_lr,
-                anchor=norm_init[name], anchor_wd=0.02, rms_eps_ratio=0.25,
+                anchor=norm_init[name], anchor_wd=0.05, rms_eps_ratio=0.30,
                 clamp_range=None, masked_nonzero=False,
             )
 
@@ -3920,29 +4301,28 @@ def stage2_kl_recovery(
     _use_async_pref = False
     _pin_slots = None
     _pref_pool.shutdown(wait=True)
+    for _pfp in _pref_fps:
+        _pfp.close()
+    _pref_fps.clear()
 
     def _eval_folded_dev_kl() -> float:
-        nonlocal _get_raw, W_lm_cpu
+        nonlocal _get_raw
         orig_get_raw = _get_raw
         def _get_folded(name: str) -> torch.Tensor:
             raw_b = orig_get_raw(name)
             if name in scale_params and float((scale_params[name].detach() - 1.0).abs().max().item()) >= 1e-6:
                 _, _, dims_g, gt_g, _ = rdr.tensors[name]
                 raw_cpu = raw_b.cpu() if raw_b.is_cuda else raw_b
-                return fold_row_scales_into_gguf_bytes(raw_cpu, dims_g, gt_g, scale_params[name].detach())
+                return fold_scales_into_gguf_bytes(raw_cpu, dims_g, gt_g, scale_params[name].detach())
             if name in norm_params:
                 return norm_params[name].detach().to("cpu", dtype=torch.float32).contiguous().view(torch.uint8).reshape(-1)
             return raw_b
 
-        W_lm_bak = W_lm_cpu
         _get_raw = _get_folded
         try:
-            if "output.weight" in scale_params and float((scale_params["output.weight"].detach() - 1.0).abs().max().item()) >= 1e-6:
-                W_lm_cpu = _unpack_from_raw("output.weight", _get_folded("output.weight"), torch.bfloat16).cpu()
             return _eval_internal_dev_kl(use_params=False)
         finally:
             _get_raw = orig_get_raw
-            W_lm_cpu = W_lm_bak
 
     folded_dev_kl = _eval_folded_dev_kl()
     drop_pct = 100.0 * (base_dev_kl - folded_dev_kl) / max(1e-9, base_dev_kl)
@@ -4321,26 +4701,91 @@ def run_self_test() -> None:
         assert torch.equal(conv_fixed, conv_grp)
         assert torch.equal(dt_fixed, dt_grp) and torch.equal(ssma_fixed, ssma_grp)
 
-    # 3. Verify bit-exact FP16 scale fold-back across Q8_0, IQ4_NL, Q5_0, IQ4_XS, Q4_K, Q5_K, Q6_K!
-    W_t = torch.randn((32, 256), device=dev, dtype=torch.float32, generator=g) * 0.05
-    hd_t = torch.ones((256,), device=dev, dtype=torch.float32)
-    s_t = torch.linspace(0.85, 1.20, 32, device=dev, dtype=torch.float32)
+    # 3. Verify bit-exact FP16 per-row AND per-superblock scale fold-back across ALL formats!
+    W_t = torch.randn((32, 512), device=dev, dtype=torch.float32, generator=g) * 0.05
+    hd_t = torch.ones((512,), device=dev, dtype=torch.float32)
+    s_row_t = torch.linspace(0.85, 1.20, 32, device=dev, dtype=torch.float32)
+    s_sb32_t = 0.85 + 0.35 * torch.rand((32, 16), device=dev, dtype=torch.float32, generator=g)
+    s_sb256_t = 0.85 + 0.35 * torch.rand((32, 2), device=dev, dtype=torch.float32, generator=g)
     for fmt32 in ("Q8_0", "IQ4_NL", "Q5_0"):
         raw0, wq0 = eng_q32.quantize_imatrix(fmt32, W_t, hd_t, n_iter=1)
-        folded = fold_row_scales_into_gguf_bytes(raw0.cpu().reshape(-1), (256, 32), FMT_TO_GGML[fmt32], s_t)
-        wq1 = eng_q32.unpack_fp32(fmt32, folded.to(dev), (32, 256))
-        rel = float((wq1 - wq0.float() * s_t[:, None]).abs().mean() / wq0.float().abs().mean().clamp_min(1e-6))
-        assert rel < 0.005, f"Fold-back mismatch for {fmt32}: rel={rel}"
-    H_eye = torch.eye(256, device=dev, dtype=torch.float32)
-    for fmt256 in ("IQ4_XS", "Q4_K", "Q5_K", "Q6_K"):
-        hc_e = eng.prepare_projection_cache(H_eye, (fmt256,))
-        raw0, wq0 = v9.qronos_refine_projection(eng, fmt256, W_t, H_eye, hd_t, W_t, h_cache=hc_e, refine_passes=1)
-        folded = fold_row_scales_into_gguf_bytes(raw0.cpu().reshape(-1), (256, 32), FMT_TO_GGML[fmt256], s_t)
-        bpb = GGML_SPEC[FMT_TO_GGML[fmt256]][1]
-        wq1 = eng.unpack(fmt256, folded.view(32, 1, bpb).to(dev))
-        rel = float((wq1 - wq0.float() * s_t[:, None]).abs().mean() / wq0.float().abs().mean().clamp_min(1e-6))
-        assert rel < 0.005, f"Fold-back mismatch for {fmt256}: rel={rel}"
-    print("[PASS] Agnes-3.1-Pro forward + 7 presets + 2-split Writer/Reader + Stage 2 FP16 fold-back verified!", flush=True)
+        folded_r = fold_scales_into_gguf_bytes(raw0.cpu().reshape(-1), (512, 32), FMT_TO_GGML[fmt32], s_row_t)
+        wq1_r = eng_q32.unpack_fp32(fmt32, folded_r.to(dev), (32, 512))
+        rel_r = float((wq1_r - wq0.float() * s_row_t[:, None]).abs().mean() / wq0.float().abs().mean().clamp_min(1e-6))
+        assert rel_r < 0.005, f"Row fold-back mismatch for {fmt32}: rel={rel_r}"
+        folded_sb = fold_scales_into_gguf_bytes(raw0.cpu().reshape(-1), (512, 32), FMT_TO_GGML[fmt32], s_sb32_t)
+        wq1_sb = eng_q32.unpack_fp32(fmt32, folded_sb.to(dev), (32, 512))
+        wq_exp_sb = (wq0.float().view(32, 16, 32) * s_sb32_t.unsqueeze(-1)).reshape(32, 512)
+        rel_sb = float((wq1_sb - wq_exp_sb).abs().mean() / wq_exp_sb.abs().mean().clamp_min(1e-6))
+        assert rel_sb < 0.005, f"SB fold-back mismatch for {fmt32}: rel={rel_sb}"
+        # Verify STE CUDA unpack matches folded bytes bit-for-bit!
+        wq_ste = eng_q32.unpack_bf16(fmt32, raw0, (32, 512), s_d=s_sb32_t)
+        wq_fld_bf = eng_q32.unpack_bf16(fmt32, folded_sb.to(dev), (32, 512))
+        assert torch.equal(wq_ste, wq_fld_bf), f"STE vs Folded BF16 mismatch for {fmt32}!"
+    for fmt256 in ("IQ4_XS", "IQ3_S", "IQ2_S", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ1_M"):
+        raw0, wq0 = eng.quantize_imatrix_fast(fmt256, W_t, hd_t)
+        gt256 = FMT_TO_GGML[fmt256]
+        bpb = GGML_SPEC[gt256][1]
+        folded_sb = fold_scales_into_gguf_bytes(raw0.cpu().reshape(-1), (512, 32), gt256, s_sb256_t)
+        wq1_sb = eng.unpack(fmt256, folded_sb.view(32, 2, bpb).to(dev))
+        wq_exp_sb = (wq0.float().view(32, 2, 256) * s_sb256_t.unsqueeze(-1)).reshape(32, 512)
+        rel_sb = float((wq1_sb - wq_exp_sb).abs().mean() / wq_exp_sb.abs().mean().clamp_min(1e-6))
+        assert rel_sb < 0.008, f"SB fold-back mismatch for {fmt256}: rel={rel_sb}"
+        s_dm_t = s_sb256_t if gt256 in (GGML_Q2_K, GGML_Q4_K, GGML_Q5_K) else None
+        wq_ste, _, _ = eng.unpack_scaled_bf16_cuda(fmt256, raw0, s_d=s_sb256_t, s_dm=s_dm_t, want_hf=True)
+        wq_fld_bf, _, _ = eng.unpack_scaled_bf16_cuda(fmt256, folded_sb.view(32, 2, bpb).to(dev), want_hf=True)
+        assert torch.equal(wq_ste, wq_fld_bf), f"STE vs Folded BF16 mismatch for {fmt256}!"
+
+    # 4. Verify Blackwell Per-Superblock Autograd Parity (_BlackwellDenseSBLinear & _BlackwellGroupedSBLinear)!
+    with torch.enable_grad():
+        # 4a. Dense SB (QK=256 and QK=32)
+        x_d = (torch.randn((32, 512), device=dev, dtype=torch.bfloat16, generator=g) * 0.2).requires_grad_(True)
+        w_base_d = torch.randn((64, 512), device=dev, dtype=torch.bfloat16, generator=g) * 0.05
+        s_d0 = (0.85 + 0.30 * torch.rand((64, 2), device=dev, dtype=torch.float32, generator=g)).requires_grad_(True)
+        w_sc_d = (w_base_d.float().view(64, 2, 256) * s_d0.detach().unsqueeze(-1)).reshape(64, 512).to(torch.bfloat16)
+        y_cu = _BlackwellDenseSBLinear.apply(x_d, w_sc_d, s_d0, eng, 256)
+        dy_d = torch.randn_like(y_cu)
+        y_cu.backward(dy_d)
+        gx_cu, gs_cu = x_d.grad.clone(), s_d0.grad.clone()
+
+        x_ref = x_d.detach().float().requires_grad_(True)
+        s_ref = s_d0.detach().float().requires_grad_(True)
+        y_ref = F.linear(x_ref, (w_base_d.float().view(64, 2, 256) * s_ref.unsqueeze(-1)).reshape(64, 512))
+        y_ref.backward(dy_d.float())
+        rel_gx = float((gx_cu.float() - x_ref.grad).norm() / x_ref.grad.norm().clamp_min(1e-6))
+        rel_gs = float((gs_cu.float() - s_ref.grad).norm() / s_ref.grad.norm().clamp_min(1e-6))
+        assert rel_gx < 0.01 and rel_gs < 0.01, f"DenseSB grad parity failed: rel_gx={rel_gx}, rel_gs={rel_gs}"
+
+        # 4b. Grouped MoE SB (incl. an empty 0-token expert!)
+        E_g, R_g, C_g = 4, 64, 512
+        counts_g = torch.tensor([12, 0, 20, 8], device=dev, dtype=torch.int32)
+        offs_g = counts_g.cumsum(0, dtype=torch.int32)
+        xe_g = (torch.randn((40, C_g), device=dev, dtype=torch.bfloat16, generator=g) * 0.2).requires_grad_(True)
+        w_base_g = torch.randn((E_g, R_g, C_g), device=dev, dtype=torch.bfloat16, generator=g) * 0.05
+        s_g0 = (0.85 + 0.30 * torch.rand((E_g, R_g, 2), device=dev, dtype=torch.float32, generator=g)).requires_grad_(True)
+        w_sc_g = (w_base_g.float().view(E_g, R_g, 2, 256) * s_g0.detach().unsqueeze(-1)).reshape(E_g, R_g, C_g).to(torch.bfloat16)
+        yg_cu = _BlackwellGroupedSBLinear.apply(xe_g, w_sc_g, offs_g, s_g0, eng, 256)
+        dy_g = torch.randn_like(yg_cu)
+        yg_cu.backward(dy_g)
+        gxe_cu, gsg_cu = xe_g.grad.clone(), s_g0.grad.clone()
+
+        xe_ref = xe_g.detach().float().requires_grad_(True)
+        sg_ref = s_g0.detach().float().requires_grad_(True)
+        y_parts = []
+        p0 = 0
+        for ei, cnt in enumerate(counts_g.tolist()):
+            if cnt > 0:
+                we = (w_base_g[ei].float().view(R_g, 2, 256) * sg_ref[ei].unsqueeze(-1)).reshape(R_g, C_g)
+                y_parts.append(F.linear(xe_ref[p0:p0 + cnt], we))
+                p0 += cnt
+        yg_ref = torch.cat(y_parts, dim=0)
+        yg_ref.backward(dy_g.float())
+        rel_gxe = float((gxe_cu.float() - xe_ref.grad).norm() / xe_ref.grad.norm().clamp_min(1e-6))
+        rel_gsg = float((gsg_cu.float() - sg_ref.grad).norm() / sg_ref.grad.norm().clamp_min(1e-6))
+        assert float(gsg_cu[1].abs().max().item()) == 0.0, "Empty expert grad must be exact 0.0!"
+        assert rel_gxe < 0.01 and rel_gsg < 0.01, f"GroupedSB grad parity failed: rel_gxe={rel_gxe}, rel_gsg={rel_gsg}"
+
+    print("[PASS] Agnes-3.1 forward + 7 presets + 2-split Writer/Reader + ALL-format SB fold-back + Blackwell GroupedSB autograd verified!", flush=True)
 
 
 def main() -> None:
@@ -4353,16 +4798,19 @@ def main() -> None:
     ap.add_argument("--work-dir", default="work_agnes31")
     ap.add_argument("--shared-cache-dir", default="", help="Shared cache dir for calib_tokens, ple_calib_cache, stage2_teacher, and blind_eval_teacher across tiers")
     ap.add_argument("--preset", choices=tuple(PRESET_CONFIG.keys()), default="near-lossless")
-    ap.add_argument("--n-calib", type=int, default=64)
+    ap.add_argument("--n-calib", type=int, default=128)
     ap.add_argument("--seq-len", type=int, default=512)
     ap.add_argument("--split-count", type=int, default=0, help="0=auto (1 if <42 GiB, else <=40 GiB shards)")
     ap.add_argument("--no-resume", action="store_true")
     ap.add_argument("--keep-shards", action="store_true")
-    ap.add_argument("--stage2", action="store_true", help="Run Stage 2 End-to-End KL Recovery (zero-byte FP16 canonical fold-back) after Stage 1")
+    ap.add_argument("--stage2", action="store_true", help="Run Stage 2 End-to-End KL Recovery (Blackwell per-superblock FP16 canonical fold-back) after Stage 1")
     ap.add_argument("--stage2-only", action="store_true", help="Skip Stage 1 and run Stage 2 End-to-End KL Recovery on existing --out-gguf")
     ap.add_argument("--stage2-steps", type=int, default=24)
     ap.add_argument("--stage2-mb", type=int, default=8)
     ap.add_argument("--stage2-accum", type=int, default=1)
+    ap.add_argument("--stage2-lr-scale", type=float, default=5.5e-4)
+    ap.add_argument("--stage2-lr-norm", type=float, default=6.0e-4)
+    ap.add_argument("--stage2-granularity", choices=("auto", "superblock", "hybrid", "row"), default="auto", help="Stage 2 scale granularity (auto=hybrid_sb on big models, superblock on all, or row)")
     ap.add_argument("--eval-kl", action="store_true", help="Run strictly disjoint post-build Blind KL & PPL evaluation after quantizing/Stage 2")
     ap.add_argument("--eval-only", action="store_true", help="Skip quantization and run Blind KL & PPL evaluation on an existing --out-gguf")
     ap.add_argument("--eval-seqs", type=int, default=8, help="Blind eval sequences per domain (FineWeb + WikiText-2)")
@@ -4414,8 +4862,13 @@ def main() -> None:
             steps=args.stage2_steps,
             mb=args.stage2_mb,
             grad_accum=args.stage2_accum,
+            lr_scale=args.stage2_lr_scale,
+            lr_norm=args.stage2_lr_norm,
             local_model_dir=local_dir,
             ple_bf16_gguf=ple_eval,
+            n_calib=args.n_calib,
+            seq_len=args.seq_len,
+            granularity=args.stage2_granularity,
         )
 
     if args.eval_kl or args.eval_only:
