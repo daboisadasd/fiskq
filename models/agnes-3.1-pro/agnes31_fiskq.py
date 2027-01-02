@@ -3615,11 +3615,14 @@ def fix_gguf_gdn_to_tiled(gguf_path: Path, force: bool = False) -> tuple[int, in
                 name = _rstr()
                 nd = struct.unpack("<I", f.read(4))[0]
                 dims = struct.unpack(f"<{nd}Q", f.read(8 * nd))
+                tt_pos = f.tell()
                 tt, off = struct.unpack("<IQ", f.read(12))
-                entries.append((name, dims, tt, off))
+                entries.append((name, dims, tt_pos, tt, off))
             data_start = (f.tell() + 31) & ~31
-            for name, dims, tt, off in entries:
-                tensors[name] = (data_start + off, dims, tt)
+            file_sz = p.stat().st_size
+            for i, (name, dims, tt_pos, tt, off) in enumerate(entries):
+                next_off = entries[i + 1][4] if i + 1 < len(entries) else (file_sz - data_start)
+                tensors[name] = (data_start + off, dims, tt, tt_pos, next_off - off)
         return kvs, tensors
 
     kvs0, _ = _parse_gguf_hdr(paths[0])
@@ -3634,10 +3637,21 @@ def fix_gguf_gdn_to_tiled(gguf_path: Path, force: bool = False) -> tuple[int, in
 
     t0 = time.perf_counter()
     n_touched = 0
+    n_types_fixed = 0
     for p in paths:
         _, ts = _parse_gguf_hdr(p)
         with open(p, "r+b") as f:
-            for name, (abs_off, dims, tt) in ts.items():
+            for name, (abs_off, dims, tt, tt_pos, span) in ts.items():
+                # Also losslessly repair legacy IQ3_S(22->21) / IQ2_S(28->22) header type IDs if span proves mismatch
+                ne = 1
+                for d in dims:
+                    ne *= int(d)
+                if ne % 256 == 0:
+                    bpb = span / (ne / 256)
+                    if tt == 22 and abs(bpb - 110.0) < 0.01:
+                        f.seek(tt_pos); f.write(struct.pack("<I", GGML_IQ3_S)); n_types_fixed += 1
+                    elif tt == 28 and abs(bpb - 82.0) < 0.01:
+                        f.seek(tt_pos); f.write(struct.pack("<I", GGML_IQ2_S)); n_types_fixed += 1
                 if not name.startswith("blk."):
                     continue
                 if name.endswith(".attn_qkv_gate.weight"):
