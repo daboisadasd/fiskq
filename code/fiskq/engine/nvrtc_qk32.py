@@ -507,6 +507,7 @@ extern "C" __global__ void cdvp_block_step_qk32(
         else code_gs = (uint8_t)((int)fminf(fmaxf(rintf(w_gs * inv_d), -16.0f), 15.0f) + 16);
 
         for (int it = 0; it < n_inner; ++it) {
+            int any_mv = 0;
             for (int k = 0; k < 32; ++k) {
                 float dw = 0.0f;
                 if (lane == k) {
@@ -529,6 +530,7 @@ extern "C" __global__ void cdvp_block_step_qk32(
                     if (dw != 0.0f) {
                         w_gs = w_new_k;
                         code_gs = c_new_k;
+                        any_mv = 1;
                     }
                 }
                 dw = __shfl_sync(0xffffffffu, dw, k);
@@ -536,6 +538,7 @@ extern "C" __global__ void cdvp_block_step_qk32(
                     eh_gs = fmaf(dw, s_H[k][lane], eh_gs);
                 }
             }
+            if (!__any_sync(0xffffffffu, any_mv)) break;
         }
         float dW_gs = w_gs - w_orig;
         float delta_gs = warp_sum(dW_gs * (eh_orig + eh_gs));
@@ -553,6 +556,7 @@ extern "C" __global__ void cdvp_block_step_qk32(
             float q_val = (fmt_code == 1) ? K_IQ4NL[code_gs] : (float)((int)code_gs - 16);
             float Hq_lane = 0.0f;
             float Hw_lane = 0.0f;
+            #pragma unroll 4
             for (int k = 0; k < 32; ++k) {
                 float qk = __shfl_sync(0xffffffffu, q_val, k);
                 float wk = __shfl_sync(0xffffffffu, w_orig, k);
@@ -955,7 +959,7 @@ class NVRTCQK32Engine:
         nb = C // QK32
         n_sw = sweeps if sweeps is not None else (4 if fmt in ("MXFP4", "IQ4_NL") else 2)
         fcode = _FMT_CODE[fmt]
-        grid_x = (R + 3) // 4
+        grid_x = (R + 7) // 8
         stream = torch.cuda.current_stream(W_b.device).cuda_stream
 
         pWq = ctypes.c_uint64(Wq.data_ptr())
@@ -971,7 +975,7 @@ class NVRTCQK32Engine:
             for b in range(nb):
                 pHbb = ctypes.c_uint64(H_blks[b].data_ptr())
                 self._launch(
-                    "cdvp_block_step_qk32", grid_x, 128,
+                    "cdvp_block_step_qk32", grid_x, 256,
                     [pWq, pEH, pHbb, pRaw, pDw, cR, cC, ctypes.c_int(b), cFc, cIt],
                     stream, grid_y=B,
                 )

@@ -759,9 +759,13 @@ extern "C" __global__ __launch_bounds__(256, 2) void iq1m_superblock_cd_v5(
 //   perm_mode 1: out[inv_perm[row], sb*256 + g*8 + j]
 //   perm_mode 2: out[(row < qk_rows ? row : qk_rows + inv_perm[row - qk_rows]), sb*256 + g*8 + j]
 //   perm_mode 3: out[row, inv_perm[sb*256 + g*8 + j]]
+//   perm_mode 4: direct MoE gate scatter into [E, 2*qk_rows, d_in] -> r_out = (row/qk_rows)*(2*qk_rows) + (row%qk_rows)
+//   perm_mode 5: direct MoE up   scatter into [E, 2*qk_rows, d_in] -> r_out = (row/qk_rows)*(2*qk_rows) + qk_rows + (row%qk_rows)
 __device__ __forceinline__ int map_row_v5(int row, int perm_mode, const int* __restrict__ inv_perm, int qk_rows) {
     if (perm_mode == 1) return inv_perm[row];
     if (perm_mode == 2) return (row < qk_rows) ? row : (qk_rows + inv_perm[row - qk_rows]);
+    if (perm_mode == 4) return (row / qk_rows) * (2 * qk_rows) + (row % qk_rows);
+    if (perm_mode == 5) return (row / qk_rows) * (2 * qk_rows) + qk_rows + (row % qk_rows);
     return row;
 }
 
@@ -1258,10 +1262,12 @@ class SM120V5TenFormatEngine(f3.SM120FastEightFormatEngine):
         s_d: torch.Tensor = None, s_dm: torch.Tensor = None,
         perm_mode: int = 0, inv_perm_i32: torch.Tensor = None, qk_rows: int = 0,
         want_hf: bool = True, want_components: bool = False,
+        out_hf_buf: torch.Tensor | None = None,
     ):
         """
-        1-pass sm_120 CUDA unpacker for all 10 stock GGUF formats!
+        1-pass sm_120 CUDA unpacker for all 13 stock GGUF formats!
         Returns (W_hf_or_None, W_pos_g_or_None, W_neg_g_or_None) in BF16.
+        Supports preallocated `out_hf_buf` + `perm_mode=4/5` for zero-copy MoE gate_up unpacking!
         """
         # F13 Fix: enforce contiguous buffers before passing raw data_ptr() to sm_120 CUDA unpack kernel
         raw_gpu = raw_gpu.contiguous()
@@ -1274,7 +1280,10 @@ class SM120V5TenFormatEngine(f3.SM120FastEightFormatEngine):
         d_out, n_sb, blk_bytes = raw_gpu.shape
         d_in = n_sb * QK_K
         dev = raw_gpu.device
-        out_hf = torch.empty((d_out, d_in), device=dev, dtype=torch.bfloat16) if want_hf else None
+        if want_hf:
+            out_hf = out_hf_buf if out_hf_buf is not None else torch.empty((d_out, d_in), device=dev, dtype=torch.bfloat16)
+        else:
+            out_hf = None
         out_pos = torch.empty((d_out, d_in), device=dev, dtype=torch.bfloat16) if want_components else None
         has_dm = fmt in ("Q2_K", "Q4_K", "Q5_K")
         out_neg = torch.empty((d_out, d_in), device=dev, dtype=torch.bfloat16) if (want_components and has_dm) else None
