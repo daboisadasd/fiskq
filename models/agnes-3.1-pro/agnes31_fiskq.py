@@ -122,10 +122,10 @@ GGML_TO_FMT = {v: k for k, v in FMT_TO_GGML.items()}
 # Complete Agnes-3.1 preset ladder (bottom-up: ultra-compact -> max-quality; 100% stock llama.cpp GGUF)
 # Sub-4-bit tiers protect BOTH edge layers (first 4 + last 4) AND global QSA attention layers (`qsa_gu`)!
 PRESET_CONFIG: dict[str, dict[str, Any]] = {
-    "iq2_xxs":       {"edge_gu": "IQ3_XXS", "qsa_gu": "IQ3_XXS", "mid_gu": "IQ2_XXS", "down": "MXFP4",  "lm_head": "Q6_K", "file_type": 26, "label": "IQ2_XXS",      "sweeps": 5},
+    "iq2_xxs":       {"edge_gu": "IQ3_XXS", "qsa_gu": "IQ3_XXS", "mid_gu": "IQ2_XXS", "down": "MXFP4",  "lm_head": "Q6_K", "file_type": 19, "label": "IQ2_XXS",      "sweeps": 5},
     "iq2_s":         {"edge_gu": "IQ3_S",   "qsa_gu": "IQ3_S",   "mid_gu": "IQ2_S",   "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 28, "label": "IQ2_S",        "sweeps": 5},
-    "iq3_xxs":       {"edge_gu": "IQ4_XS",  "qsa_gu": "IQ3_S",   "mid_gu": "IQ3_XXS", "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 29, "label": "IQ3_XXS",      "sweeps": 5},
-    "compact":       {"edge_gu": "IQ4_XS",  "qsa_gu": "IQ4_XS",  "mid_gu": "IQ3_S",   "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 36, "label": "Compact",      "sweeps": 5},
+    "iq3_xxs":       {"edge_gu": "IQ4_XS",  "qsa_gu": "IQ3_S",   "mid_gu": "IQ3_XXS", "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 23, "label": "IQ3_XXS",      "sweeps": 5},
+    "compact":       {"edge_gu": "IQ4_XS",  "qsa_gu": "IQ4_XS",  "mid_gu": "IQ3_S",   "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 26, "label": "Compact",      "sweeps": 5},
     "near-lossless": {"edge_gu": "IQ4_XS",  "qsa_gu": "IQ4_XS",  "mid_gu": "IQ4_XS",  "down": "IQ4_NL", "lm_head": "Q6_K", "file_type": 30, "label": "NearLossless", "sweeps": 4},
     "max-quality":   {"edge_gu": "Q4_K",    "qsa_gu": "Q4_K",    "mid_gu": "Q4_K",    "down": "Q5_0",   "lm_head": "Q8_0", "file_type": 15, "label": "MaxQuality",   "sweeps": 4},
     "q5_k":          {"edge_gu": "Q5_K",    "qsa_gu": "Q5_K",    "mid_gu": "Q5_K",    "down": "Q5_0",   "lm_head": "Q8_0", "file_type": 17, "label": "Q5_K",         "sweeps": 3},
