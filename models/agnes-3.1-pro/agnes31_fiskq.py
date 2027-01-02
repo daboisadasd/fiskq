@@ -1521,9 +1521,12 @@ def quantize_stage1_streaming(
     N_tok = N_seq * T
     mb = min(prof.s1_batch_seqs, N_seq)
     # Only offload full 4.69 GiB expert weights to pinned CPU RAM on <=12 GiB GPUs;
-    # on 16 GiB Blackwell (RTX 5070 Ti / 5080), resident w_gu/w_dn + exp_bs=32 fits in ~9.5 GiB peak VRAM!
-    stage_experts_cpu = (prof.vram_gib < 13.5 and cfg.num_experts * cfg.moe_intermediate_size * cfg.hidden_size >= 512 * 640 * 2048)
-    exp_bs = 32 if (prof.vram_gib >= 14.0) else 16
+    # Pro (512E x 640 x 2560 = 4.69 GiB resident experts) spills into WDDM shared memory on 16 GiB Windows GPUs
+    # if kept resident + exp_bs=32 (~15.5 GiB -> 7x slowdown at 73W!). Host-staging experts + exp_bs=16 keeps
+    # peak VRAM at ~6.5 GiB (100% GDDR7 at full 280-300W!), while Flash (256E x 512 x 2048) stays resident at exp_bs=32!
+    is_large_pro = (cfg.num_experts * cfg.moe_intermediate_size * cfg.hidden_size >= 512 * 640 * 2048)
+    stage_experts_cpu = (prof.vram_gib < 20.0 and is_large_pro)
+    exp_bs = 16 if (stage_experts_cpu or prof.vram_gib < 14.0) else 32
     print(f"[Calib] {N_seq} seqs x {T} tok = {N_tok:,} tokens | fwd_mb={mb} | expert_batch={exp_bs} | host_stage={stage_experts_cpu}", flush=True)
 
     # Stream unique BF16 PLE embeddings for Layer 1 (+ fast <2s local BF16 PLE GGUF path!)
