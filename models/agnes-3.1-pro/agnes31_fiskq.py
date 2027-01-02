@@ -790,6 +790,61 @@ def build_agnes31_tensor_plan(cfg: Agnes31Config, preset: str) -> list[tuple[str
     return plan
 
 
+def build_agnes31_mtp_tensor_plan(cfg: Agnes31Config, preset: str) -> list[tuple[str, tuple[int, ...], int]]:
+    """Deterministic ordered tensor list for a standalone stock llama.cpp `qwen4exp` MTP sidecar GGUF."""
+    D = cfg.hidden_size
+    hc = cfg.hc_count
+    hc_dim = hc * D
+    hc_lr = cfg.hc_lowrank
+    V = cfg.vocab_size
+    E = cfg.num_experts
+    inter = cfg.moe_intermediate_size
+    sh_inter = cfg.shared_expert_intermediate_size
+    nh, nkv, hd = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+    idx_nh, idx_hd = cfg.indexer_n_heads, cfg.indexer_head_dim
+    il = cfg.num_hidden_layers
+
+    pcfg = PRESET_CONFIG[preset]
+    exp_gu_gt = FMT_TO_GGML[pcfg["edge_gu"]]
+    down_gt = FMT_TO_GGML[pcfg["down"]]
+    lm_gt = FMT_TO_GGML[pcfg["lm_head"]]
+
+    return [
+        ("token_embd.weight", (D, V), GGML_Q8_0),
+        (f"blk.{il}.nextn.enorm.weight", (D,), GGML_F32),
+        (f"blk.{il}.nextn.hnorm.weight", (hc_dim,), GGML_F32),
+        (f"blk.{il}.nextn.eh_proj.weight", (2 * D, D), GGML_Q8_0),
+        (f"blk.{il}.hc_attn_norm.weight", (hc_dim,), GGML_F32),
+        (f"blk.{il}.hc_attn_down_inject.weight", (hc_dim, hc_lr + hc), GGML_Q8_0),
+        (f"blk.{il}.hc_attn_up.weight", (hc_lr, hc_dim), GGML_Q8_0),
+        (f"blk.{il}.hc_ffn_norm.weight", (hc_dim,), GGML_F32),
+        (f"blk.{il}.hc_ffn_down_inject.weight", (hc_dim, hc_lr + hc), GGML_Q8_0),
+        (f"blk.{il}.hc_ffn_up.weight", (hc_lr, hc_dim), GGML_Q8_0),
+        (f"blk.{il}.attn_q.weight", (D, nh * hd * 2), GGML_Q8_0),
+        (f"blk.{il}.attn_k.weight", (D, nkv * hd), GGML_BF16),
+        (f"blk.{il}.attn_v.weight", (D, nkv * hd), GGML_BF16),
+        (f"blk.{il}.attn_output.weight", (nh * hd, D), GGML_Q8_0),
+        (f"blk.{il}.attn_q_norm.weight", (hd,), GGML_F32),
+        (f"blk.{il}.attn_k_norm.weight", (hd,), GGML_F32),
+        (f"blk.{il}.indexer.q_proj.weight", (D, idx_nh * idx_hd), GGML_BF16),
+        (f"blk.{il}.indexer.k_proj.weight", (D, idx_hd), GGML_BF16),
+        (f"blk.{il}.indexer.q_norm.weight", (idx_hd,), GGML_F32),
+        (f"blk.{il}.indexer.k_norm.weight", (idx_hd,), GGML_F32),
+        (f"blk.{il}.ffn_gate_inp.weight", (D, E), GGML_F32),
+        (f"blk.{il}.ffn_gate_exps.weight", (D, inter, E), exp_gu_gt),
+        (f"blk.{il}.ffn_up_exps.weight", (D, inter, E), exp_gu_gt),
+        (f"blk.{il}.ffn_down_exps.weight", (inter, D, E), down_gt),
+        (f"blk.{il}.ffn_gate_inp_shexp.weight", (D,), GGML_F32),
+        (f"blk.{il}.ffn_gate_shexp.weight", (D, sh_inter), GGML_Q8_0),
+        (f"blk.{il}.ffn_up_shexp.weight", (D, sh_inter), GGML_Q8_0),
+        (f"blk.{il}.ffn_down_shexp.weight", (sh_inter, D), GGML_Q8_0),
+        (f"blk.{il}.nextn.hc_head_norm.weight", (hc_dim,), GGML_F32),
+        (f"blk.{il}.nextn.hc_head_down.weight", (hc_dim, hc_lr), GGML_Q8_0),
+        (f"blk.{il}.nextn.hc_head_up.weight", (hc_lr, hc_dim), GGML_Q8_0),
+        ("output.weight", (D, V), lm_gt),
+    ]
+
+
 def build_agnes31_kv_list(
     cfg: Agnes31Config,
     ple_meta: dict[str, list[int]],
@@ -797,24 +852,29 @@ def build_agnes31_kv_list(
     tier_name: str,
     file_type: int,
     model_name: str = "Agnes-3.1-Pro",
+    mtp_only: bool = False,
 ) -> list[tuple[str, int, Any, int | None]]:
     """Exact stock llama.cpp `qwen4exp` KV metadata matching Agnes-3.1-Pro & Agnes-3.1-Flash."""
     recr = [cfg.is_linear(i) for i in range(cfg.num_hidden_layers)]
     comp = [0 if cfg.is_linear(i) else cfg.indexer_compress_ratio for i in range(cfg.num_hidden_layers)]
+    n_blocks = cfg.num_hidden_layers + (1 if mtp_only else 0)
+    if mtp_only:
+        recr = recr + [False]
+        comp = comp + [cfg.indexer_compress_ratio]
     rope_sec = list(cfg.mrope_section) + [0] * max(0, 4 - len(cfg.mrope_section))
     size_label = "512x5.8B" if cfg.num_experts >= 512 else f"{cfg.num_experts}xA3B"
 
     kvs: list[tuple[str, int, Any, int | None]] = [
         ("general.architecture", GGUF_T_STRING, "qwen4exp", None),
         ("general.type", GGUF_T_STRING, "model", None),
-        ("general.name", GGUF_T_STRING, f"{model_name}-FiskQ-{tier_name}", None),
+        ("general.name", GGUF_T_STRING, f"{model_name}-{'MTP-' if mtp_only else ''}FiskQ-{tier_name}", None),
         ("general.size_label", GGUF_T_STRING, size_label, None),
         ("general.quantization_version", GGUF_T_UINT32, 2, None),
         ("general.file_type", GGUF_T_UINT32, file_type, None),
         ("general.sampling.top_k", GGUF_T_INT32, 20, None),
         ("general.sampling.top_p", GGUF_T_FLOAT32, 0.95, None),
         ("general.sampling.temp", GGUF_T_FLOAT32, 1.0, None),
-        ("qwen4exp.block_count", GGUF_T_UINT32, cfg.num_hidden_layers, None),
+        ("qwen4exp.block_count", GGUF_T_UINT32, n_blocks, None),
         ("qwen4exp.context_length", GGUF_T_UINT32, cfg.max_position_embeddings, None),
         ("qwen4exp.embedding_length", GGUF_T_UINT32, cfg.hidden_size, None),
         ("qwen4exp.attention.head_count", GGUF_T_UINT32, cfg.num_attention_heads, None),
@@ -827,6 +887,8 @@ def build_agnes31_kv_list(
         ("qwen4exp.rope.dimension_count", GGUF_T_UINT32, cfg.rope_dim, None),
         ("qwen4exp.rope.freq_base", GGUF_T_FLOAT32, cfg.rope_theta, None),
     ]
+    if mtp_only:
+        kvs.append(("qwen4exp.nextn_predict_layers", GGUF_T_UINT32, 1, None))
     if cfg.rope_type == "yarn":
         kvs.extend([
             ("qwen4exp.rope.scaling.type", GGUF_T_STRING, "yarn", None),
@@ -850,17 +912,20 @@ def build_agnes31_kv_list(
         ("qwen4exp.attention.indexer.key_length", GGUF_T_UINT32, cfg.indexer_head_dim, None),
         ("qwen4exp.attention.indexer.top_k", GGUF_T_UINT32, cfg.indexer_budget, None),
         ("qwen4exp.attention.compress_ratios", GGUF_T_ARRAY, comp, GGUF_T_UINT32),
-        ("qwen4exp.ple.layers", GGUF_T_ARRAY, [cfg.ple_layer_0idx], GGUF_T_UINT32),
-        ("qwen4exp.ple.ngram_size", GGUF_T_UINT32, cfg.ngram_size, None),
-        ("qwen4exp.ple.heads_per_ngram", GGUF_T_UINT32, cfg.heads_per_ngram, None),
-        ("qwen4exp.ple.conv_kernel", GGUF_T_UINT32, cfg.ple_conv_kernel_size, None),
-        ("qwen4exp.ple.eos_token_id", GGUF_T_UINT32, cfg.eos_token_id, None),
-        ("qwen4exp.ple.image_token_id", GGUF_T_UINT32, cfg.image_token_id, None),
-        ("qwen4exp.embedding_length_per_layer_input", GGUF_T_UINT32, cfg.ple_head_dim, None),
-        ("qwen4exp.ple.layer_multipliers", GGUF_T_ARRAY, ple_meta["layer_multipliers"], GGUF_T_UINT64),
-        ("qwen4exp.ple.head_offsets", GGUF_T_ARRAY, ple_meta["head_offsets"], GGUF_T_UINT64),
-        ("qwen4exp.ple.head_vocab_sizes", GGUF_T_ARRAY, ple_meta["head_vocab_sizes"], GGUF_T_UINT64),
     ])
+    if not mtp_only:
+        kvs.extend([
+            ("qwen4exp.ple.layers", GGUF_T_ARRAY, [cfg.ple_layer_0idx], GGUF_T_UINT32),
+            ("qwen4exp.ple.ngram_size", GGUF_T_UINT32, cfg.ngram_size, None),
+            ("qwen4exp.ple.heads_per_ngram", GGUF_T_UINT32, cfg.heads_per_ngram, None),
+            ("qwen4exp.ple.conv_kernel", GGUF_T_UINT32, cfg.ple_conv_kernel_size, None),
+            ("qwen4exp.ple.eos_token_id", GGUF_T_UINT32, cfg.eos_token_id, None),
+            ("qwen4exp.ple.image_token_id", GGUF_T_UINT32, cfg.image_token_id, None),
+            ("qwen4exp.embedding_length_per_layer_input", GGUF_T_UINT32, cfg.ple_head_dim, None),
+            ("qwen4exp.ple.layer_multipliers", GGUF_T_ARRAY, ple_meta["layer_multipliers"], GGUF_T_UINT64),
+            ("qwen4exp.ple.head_offsets", GGUF_T_ARRAY, ple_meta["head_offsets"], GGUF_T_UINT64),
+            ("qwen4exp.ple.head_vocab_sizes", GGUF_T_ARRAY, ple_meta["head_vocab_sizes"], GGUF_T_UINT64),
+        ])
     # Exact tokenizer KV entries (gpt2/qwen4 or qwen35 BPE from tokenizer.json — matches llama.cpp qwen4exp.py!)
     if tok_meta:
         pre_tok = str(tok_meta.get("pre", "qwen35"))
@@ -4533,6 +4598,977 @@ def fix_gguf_gdn_to_tiled(gguf_path: Path, force: bool = False) -> tuple[int, in
 
 
 # ===========================================================================
+# 5B. FiskQ Standalone MTP Sidecar Exporter, Stage 2 KL Recovery & Blind Eval
+# ===========================================================================
+def _mtp_eh_proj_forward(
+    h_in: torch.Tensor,          # [B, T, hc*D] bf16
+    e_in: torch.Tensor,          # [B, T, D] bf16
+    w_enorm: torch.Tensor,       # [D] f32 (0-centered HF or shifted if already_1p)
+    w_hnorm: torch.Tensor,       # [hc*D] f32
+    w_eh: torch.Tensor,          # [D, 2*D] bf16
+    cfg: Agnes31Config,
+    already_1p: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact stock llama.cpp `qwen4exp.cpp::graph_mtp` pre-FC norm & eh_proj."""
+    B, T, _ = h_in.shape
+    hc, D = cfg.hc_count, cfg.hidden_size
+    if already_1p:
+        h_n = (h_in.float() * torch.rsqrt(h_in.float().square().mean(dim=-1, keepdim=True) + cfg.rms_norm_eps) * w_hnorm.float()).to(h_in.dtype)
+        e_n = (e_in.float() * torch.rsqrt(e_in.float().square().mean(dim=-1, keepdim=True) + cfg.rms_norm_eps) * w_enorm.float()).to(e_in.dtype)
+    else:
+        # One RMS over the full hc*D trunk residual (matches qwen4exp.cpp line 347!)
+        h_n = _rms_norm_1p(h_in, w_hnorm, cfg.rms_norm_eps, group_size=None)
+        e_n = _rms_norm_1p(e_in, w_enorm, cfg.rms_norm_eps, group_size=None)
+    h_n = h_n.view(B, T, hc, D)
+    e_n = e_n.unsqueeze(2).expand(B, T, hc, D)
+    eh_in = torch.cat([e_n, h_n], dim=-1)  # [B, T, hc, 2*D]
+    res_hc = F.linear(eh_in, w_eh).reshape(B, T, hc * D)
+    return res_hc, eh_in
+
+
+@torch.no_grad()
+def _compute_trunk_final_res_fp(
+    repo_id: str,
+    wm: dict[str, str],
+    cfg: Agnes31Config,
+    ids: torch.Tensor,           # [N, T]
+    ple_emb: torch.Tensor,       # [N, T, ple_embed_dim]
+    work_tmp: Path,
+    dev: torch.device,
+    local_model_dir: Path | None = None,
+    mb: int = 4,
+) -> torch.Tensor:
+    """Exact BF16 trunk forward producing post-final-layer `res_hc` [N, T, hc*D] (bf16 on CPU)."""
+    N_tot, T = ids.shape
+    D, hc = cfg.hidden_size, cfg.hc_count
+    cos_rope, sin_rope = _yarn_rope_cos_sin(T, cfg, dev)
+    mgr = ShardStreamManager(repo_id, wm, work_tmp, keep_shards=False, local_model_dir=local_model_dir)
+    def _lkeys(il: int) -> list[str]:
+        pr = f"model.language_model.layers.{il}."
+        return [k for k in wm if k.startswith(pr) and "ngram_embedding.shard_" not in k]
+    lfiles = [set(wm[k] for k in _lkeys(il)) for il in range(cfg.num_hidden_layers)]
+    emb_f = wm["model.language_model.embed_tokens.weight"]
+    last_u: dict[str, int] = {emb_f: -1}
+    for il, fs in enumerate(lfiles):
+        for fn in fs:
+            last_u[fn] = il
+
+    mgr.prefetch_files({emb_f} | lfiles[0])
+    W_emb = mgr.get_tensor("model.language_model.embed_tokens.weight", "cpu", torch.bfloat16)
+    x0 = F.embedding(ids, W_emb)
+    res_t = x0.unsqueeze(2).expand(N_tot, T, hc, D).reshape(N_tot, T, hc * D).contiguous()
+    del W_emb, x0
+    if last_u.get(emb_f, 999) <= -1:
+        mgr.release_files({emb_f})
+
+    for il in range(cfg.num_hidden_layers):
+        if il + 1 < cfg.num_hidden_layers:
+            mgr.prefetch_files(lfiles[il + 1])
+        pr = f"model.language_model.layers.{il}."
+        is_lin = cfg.is_linear(il)
+        if il == cfg.ple_layer_0idx:
+            ple_w = {
+                "key_proj": mgr.get_tensor(pr + "ple.key_proj.weight", dev, torch.bfloat16),
+                "value_proj": mgr.get_tensor(pr + "ple.value_proj.weight", dev, torch.bfloat16),
+                "norm_key": mgr.get_tensor(pr + "ple.norm_key.weight", dev, torch.float32),
+                "norm_query": mgr.get_tensor(pr + "ple.norm_query.weight", dev, torch.float32),
+                "norm_conv": mgr.get_tensor(pr + "ple.norm_conv.weight", dev, torch.float32),
+                "conv1d": mgr.get_tensor(pr + "ple.conv1d.weight", dev, torch.float32),
+            }
+            for s0 in range(0, N_tot, mb):
+                s1 = min(N_tot, s0 + mb)
+                res_t[s0:s1].copy_(_ple_forward(res_t[s0:s1].to(dev), ple_emb[s0:s1].to(dev), ple_w, cfg).cpu())
+            del ple_w
+
+        hc_an = mgr.get_tensor(pr + "attn_hyper_connection.hc_norm.weight", dev, torch.float32)
+        hc_ad = mgr.get_tensor(pr + "attn_hyper_connection.input_mix_weight_down.weight", dev, torch.bfloat16)
+        hc_au = mgr.get_tensor(pr + "attn_hyper_connection.input_mix_weight_up.weight", dev, torch.bfloat16)
+        hc_ai = mgr.get_tensor(pr + "attn_hyper_connection.block_inject_weight.weight", dev, torch.bfloat16)
+        if is_lin:
+            aw = {
+                "in_proj_qkv": mgr.get_tensor(pr + "linear_attn.in_proj_qkv.weight", dev, torch.bfloat16),
+                "in_proj_z": mgr.get_tensor(pr + "linear_attn.in_proj_z.weight", dev, torch.bfloat16),
+                "in_proj_a": mgr.get_tensor(pr + "linear_attn.in_proj_a.weight", dev, torch.bfloat16),
+                "in_proj_b": mgr.get_tensor(pr + "linear_attn.in_proj_b.weight", dev, torch.bfloat16),
+                "conv1d": mgr.get_tensor(pr + "linear_attn.conv1d.weight", dev, torch.float32),
+                "dt_bias": mgr.get_tensor(pr + "linear_attn.dt_bias", dev, torch.float32),
+                "A_log": mgr.get_tensor(pr + "linear_attn.A_log", dev, torch.float32),
+                "norm": mgr.get_tensor(pr + "linear_attn.norm.weight", dev, torch.float32),
+                "out_proj": mgr.get_tensor(pr + "linear_attn.out_proj.weight", dev, torch.bfloat16),
+            }
+        else:
+            aw = {
+                "q_proj": mgr.get_tensor(pr + "self_attn.q_proj.weight", dev, torch.bfloat16),
+                "k_proj": mgr.get_tensor(pr + "self_attn.k_proj.weight", dev, torch.bfloat16),
+                "v_proj": mgr.get_tensor(pr + "self_attn.v_proj.weight", dev, torch.bfloat16),
+                "o_proj": mgr.get_tensor(pr + "self_attn.o_proj.weight", dev, torch.bfloat16),
+                "q_norm": mgr.get_tensor(pr + "self_attn.q_norm.weight", dev, torch.float32),
+                "k_norm": mgr.get_tensor(pr + "self_attn.k_norm.weight", dev, torch.float32),
+            }
+        for s0 in range(0, N_tot, mb):
+            s1 = min(N_tot, s0 + mb)
+            r = res_t[s0:s1].to(dev)
+            mx, inj, _ = _hc_mix(r, hc_an, hc_ad, hc_au, hc_ai, cfg)
+            ao = _gdn_forward(mx, aw, cfg) if is_lin else _qsa_forward(mx, aw, cos_rope, sin_rope, cfg)
+            res_t[s0:s1].copy_(_hc_combine(r, ao, inj, cfg).cpu())
+        del hc_an, hc_ad, hc_au, hc_ai, aw
+
+        hc_fn = mgr.get_tensor(pr + "mlp_hyper_connection.hc_norm.weight", dev, torch.float32)
+        hc_fd = mgr.get_tensor(pr + "mlp_hyper_connection.input_mix_weight_down.weight", dev, torch.bfloat16)
+        hc_fu = mgr.get_tensor(pr + "mlp_hyper_connection.input_mix_weight_up.weight", dev, torch.bfloat16)
+        hc_fi = mgr.get_tensor(pr + "mlp_hyper_connection.block_inject_weight.weight", dev, torch.bfloat16)
+        w_r = mgr.get_tensor(pr + "mlp.gate.weight", dev, torch.bfloat16)
+        w_gu = mgr.get_tensor(pr + "mlp.experts.gate_up_proj", dev, torch.bfloat16)
+        w_dn = mgr.get_tensor(pr + "mlp.experts.down_proj", dev, torch.bfloat16)
+        w_sg = mgr.get_tensor(pr + "mlp.shared_expert.gate_proj.weight", dev, torch.bfloat16)
+        w_su = mgr.get_tensor(pr + "mlp.shared_expert.up_proj.weight", dev, torch.bfloat16)
+        w_sd = mgr.get_tensor(pr + "mlp.shared_expert.down_proj.weight", dev, torch.bfloat16)
+        w_sgi = mgr.get_tensor(pr + "mlp.shared_expert_gate.weight", dev, torch.bfloat16)
+        for s0 in range(0, N_tot, mb):
+            s1 = min(N_tot, s0 + mb)
+            r = res_t[s0:s1].to(dev)
+            mx, inj, _ = _hc_mix(r, hc_fn, hc_fd, hc_fu, hc_fi, cfg)
+            mo, _, _ = _moe_forward_batched(mx.reshape(-1, D), w_r, w_gu, w_dn, w_sg, w_su, w_sd, w_sgi, cfg)
+            res_t[s0:s1].copy_(_hc_combine(r, mo.view(s1 - s0, T, D), inj, cfg).cpu())
+        del hc_fn, hc_fd, hc_fu, hc_fi, w_r, w_gu, w_dn, w_sg, w_su, w_sd, w_sgi
+        done_fs = {fn for fn in lfiles[il] if last_u.get(fn, 999) <= il}
+        if done_fs:
+            mgr.release_files(done_fs)
+    mgr.close()
+    torch.cuda.empty_cache()
+    return res_t
+
+
+@torch.no_grad()
+def quantize_mtp_stage1(
+    repo_id: str,
+    out_gguf: Path,
+    work_dir: Path,
+    preset: str = "max-quality",
+    n_calib: int = 128,
+    seq_len: int = 512,
+    local_model_dir: Path | None = None,
+    shared_cache_dir: Path | None = None,
+    ple_bf16_gguf: Path | None = None,
+) -> list[Path]:
+    """
+    FiskQ V22.6 Stage 1 Standalone MTP Sidecar Exporter (100% stock llama.cpp `qwen4exp` MTP GGUF).
+    Uses exact post-trunk BF16 `res_hc` (reused from `work_dir/layer_states.pt` if present) and
+    shifted next-token embeddings `e_{t+1}` with full Kish-ESS + EB shrinkage + SwiGLU-eq + Blackwell solvers.
+    """
+    from huggingface_hub import hf_hub_download
+    import nvrtc_qk32 as qk32
+    import qwen4_v9_core as v9
+    import sm120_deltanet as dn
+    import sm120_gguf_qwen4_formats as q4f
+
+    t0 = time.perf_counter()
+    dev = torch.device("cuda:0")
+    dn._SM120DeltaNetKernels.get(dev)
+    eng = q4f.SM120Qwen4FormatEngine(dev)
+    eng_q32 = qk32.NVRTCQK32Engine.get(dev)
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    cache_root = shared_cache_dir if shared_cache_dir is not None else work_dir
+    cache_root.mkdir(parents=True, exist_ok=True)
+    out_gguf.parent.mkdir(parents=True, exist_ok=True)
+
+    if local_model_dir is not None and (local_model_dir / "config.json").exists():
+        cfg_path = str(local_model_dir / "config.json")
+        idx_path = str(local_model_dir / "model.safetensors.index.json")
+        tok_src = str(local_model_dir)
+    else:
+        cfg_path = hf_hub_download(repo_id, "config.json", cache_dir=str(cache_root / "meta"))
+        idx_path = hf_hub_download(repo_id, "model.safetensors.index.json", cache_dir=str(cache_root / "meta"))
+        tok_src = repo_id
+    cfg = Agnes31Config(json.loads(Path(cfg_path).read_text(encoding="utf-8")))
+    wm: dict[str, str] = json.loads(Path(idx_path).read_text(encoding="utf-8"))["weight_map"]
+    if "mtp.fc_embedding.weight" not in wm:
+        raise RuntimeError(f"Checkpoint {repo_id!r} contains no `mtp.*` weights — cannot export MTP sidecar!")
+
+    tok, tok_meta = _load_tokenizer_metadata(tok_src, cache_root / "meta")
+    pcfg = PRESET_CONFIG[preset]
+    model_name = repo_id.split("/")[-1]
+    il = cfg.num_hidden_layers
+    D, hc = cfg.hidden_size, cfg.hc_count
+    hc_dim = hc * D
+    E, inter = cfg.num_experts, cfg.moe_intermediate_size
+
+    # 1. Load train calibration tokens & exact post-trunk BF16 `res_fp`
+    tok_pt = cache_root / f"calib_tokens_{n_calib}x{seq_len}.pt"
+    if tok_pt.exists():
+        calib_ids = torch.load(tok_pt, map_location="cpu", weights_only=True)
+    else:
+        calib_ids = build_stage1_calib_tokens(tok, n_seqs=n_calib, seq_len=seq_len, seed=42)
+        torch.save(calib_ids, tok_pt)
+    N_seq, T = calib_ids.shape
+
+    res_trunk_fp = None
+    state_pt = work_dir / "layer_states.pt"
+    prog_pt = work_dir / "progress.json"
+    if state_pt.exists() and prog_pt.exists():
+        prog_j = json.loads(prog_pt.read_text(encoding="utf-8"))
+        if int(prog_j.get("next_layer", -1)) == cfg.num_hidden_layers:
+            st = torch.load(state_pt, map_location="cpu", weights_only=True)
+            if tuple(st["res_fp"].shape) == (N_seq, T, hc_dim):
+                res_trunk_fp = st["res_fp"]
+                print(f"[MTP Stage 1] Reusing exact post-trunk BF16 res_fp ({tuple(res_trunk_fp.shape)}) from {state_pt}!", flush=True)
+    mtp_train_res_pt = cache_root / f"mtp_train_res_fp_{N_seq}x{T}.pt"
+    if res_trunk_fp is None and mtp_train_res_pt.exists():
+        res_trunk_fp = torch.load(mtp_train_res_pt, map_location="cpu", weights_only=True)
+        print(f"[MTP Stage 1] Loaded cached post-trunk BF16 res_fp from {mtp_train_res_pt.name}", flush=True)
+    if res_trunk_fp is None:
+        ple_cache_pt = cache_root / "ple_calib_cache.pt"
+        if ple_cache_pt.exists():
+            ple_emb = torch.load(ple_cache_pt, map_location="cpu", weights_only=False)["ple_emb"]
+        else:
+            ple_emb, _ = stream_gather_ple_calib(
+                repo_id, wm, calib_ids, cfg, cache_root, keep_shards=False, local_model_dir=local_model_dir,
+            )
+        print(f"[MTP Stage 1] Computing exact BF16 trunk post-layer-{il - 1} hidden states ({N_seq}x{T})...", flush=True)
+        res_trunk_fp = _compute_trunk_final_res_fp(
+            repo_id, wm, cfg, calib_ids, ple_emb, cache_root / "_mtp_trunk_tmp", dev, local_model_dir=local_model_dir,
+        )
+        torch.save(res_trunk_fp, mtp_train_res_pt)
+
+    # Shifted MTP inputs: pair (h_p, tok_{p+1}) for p = 0 .. T-2
+    T_m = T - 1
+    N_tok = N_seq * T_m
+    h_in_cpu = res_trunk_fp[:, :-1, :].contiguous()
+    ids_next = calib_ids[:, 1:].contiguous()
+    mb = 8 if D <= 2560 else 4
+    cos_rope, sin_rope = _yarn_rope_cos_sin(T_m, cfg, dev)
+
+    # 2. Initialize single-file stock llama.cpp MTP GGUF writer
+    plan = build_agnes31_mtp_tensor_plan(cfg, preset)
+    kvs = build_agnes31_kv_list(
+        cfg, {}, tok_meta, pcfg["label"], pcfg["file_type"], model_name=model_name, mtp_only=True,
+    )
+    writer = ResumableSplitGGUFWriter(out_gguf, plan, kvs, split_count=1, resume=False)
+
+    mgr = ShardStreamManager(repo_id, wm, work_dir / "_mtp_shard_tmp", keep_shards=False, local_model_dir=local_model_dir)
+    mtp_files = {wm[k] for k in wm if k.startswith("mtp.")} | {
+        wm["model.language_model.embed_tokens.weight"],
+        wm["lm_head.weight"],
+    }
+    mgr.prefetch_files(mtp_files)
+
+    def _quant_dense_q8(name: str, W_bf: torch.Tensor, H_diag: torch.Tensor) -> torch.Tensor:
+        raw, wq = eng_q32.quantize_imatrix("Q8_0", W_bf.to(dev), H_diag.to(dev), n_iter=1)
+        writer.write_bytes(name, raw)
+        return wq.to(torch.bfloat16)
+
+    # 3. Quantize token_embd.weight (Q8_0 with anti-clipping guard)
+    W_emb = mgr.get_tensor("model.language_model.embed_tokens.weight", "cpu", torch.bfloat16)
+    W_emb_q = torch.empty_like(W_emb)
+    raw_emb_parts = []
+    ones_d = torch.ones(D, device=dev, dtype=torch.float32)
+    for r0 in range(0, cfg.vocab_size, 16384):
+        r1 = min(cfg.vocab_size, r0 + 16384)
+        rw, wq = eng_q32.quantize_imatrix("Q8_0", W_emb[r0:r1].to(dev), ones_d, n_iter=1)
+        raw_emb_parts.append(rw.cpu())
+        W_emb_q[r0:r1] = wq.cpu()
+    writer.write_bytes("token_embd.weight", torch.cat(raw_emb_parts, dim=0))
+    del raw_emb_parts
+
+    e_fp_cpu = F.embedding(ids_next, W_emb)
+    e_q_cpu = F.embedding(ids_next, W_emb_q)
+    del W_emb, W_emb_q
+
+    # 4. MTP pre-FC norms & eh_proj ([fc_embedding | fc_hidden])
+    w_enorm = mgr.get_tensor("mtp.pre_fc_norm_embedding.weight", dev, torch.float32)
+    w_hnorm = mgr.get_tensor("mtp.pre_fc_norm_hidden.weight", dev, torch.float32)
+    w_eh = torch.cat([
+        mgr.get_tensor("mtp.fc_embedding.weight", dev, torch.bfloat16),
+        mgr.get_tensor("mtp.fc_hidden.weight", dev, torch.bfloat16),
+    ], dim=1).contiguous()
+    writer.write_unquantized(f"blk.{il}.nextn.enorm.weight", 1.0 + w_enorm)
+    writer.write_unquantized(f"blk.{il}.nextn.hnorm.weight", 1.0 + w_hnorm)
+
+    hd_eh = torch.zeros((2 * D,), device=dev, dtype=torch.float32)
+    res_fp_cpu = torch.empty((N_seq, T_m, hc_dim), dtype=torch.bfloat16)
+    for s0 in range(0, N_seq, mb):
+        s1 = min(N_seq, s0 + mb)
+        rfp, eh_in = _mtp_eh_proj_forward(h_in_cpu[s0:s1].to(dev), e_fp_cpu[s0:s1].to(dev), w_enorm, w_hnorm, w_eh, cfg)
+        res_fp_cpu[s0:s1].copy_(rfp.cpu())
+        hd_eh.add_(eh_in.float().square().sum(dim=(0, 1, 2)))
+    hd_eh.div_(float(N_tok * hc)).clamp_min_(1e-8)
+    w_eh_q = _quant_dense_q8(f"blk.{il}.nextn.eh_proj.weight", w_eh, hd_eh)
+
+    res_q_cpu = torch.empty((N_seq, T_m, hc_dim), dtype=torch.bfloat16)
+    for s0 in range(0, N_seq, mb):
+        s1 = min(N_seq, s0 + mb)
+        rq, _ = _mtp_eh_proj_forward(h_in_cpu[s0:s1].to(dev), e_q_cpu[s0:s1].to(dev), w_enorm, w_hnorm, w_eh_q, cfg)
+        res_q_cpu[s0:s1].copy_(rq.cpu())
+    del h_in_cpu, e_fp_cpu, e_q_cpu, w_enorm, w_hnorm, w_eh, w_eh_q
+
+    # 5. MTP Block QSA Attention + HC-Attn
+    pm = "mtp.layers.0."
+    hc_a_norm = mgr.get_tensor(pm + "attn_hyper_connection.hc_norm.weight", dev, torch.float32)
+    hc_a_dn = mgr.get_tensor(pm + "attn_hyper_connection.input_mix_weight_down.weight", dev, torch.bfloat16)
+    hc_a_up = mgr.get_tensor(pm + "attn_hyper_connection.input_mix_weight_up.weight", dev, torch.bfloat16)
+    hc_a_inj = mgr.get_tensor(pm + "attn_hyper_connection.block_inject_weight.weight", dev, torch.bfloat16)
+
+    iqk = mgr.get_tensor(pm + "self_attn.indexer.index_qk_proj.weight", dev, torch.bfloat16)
+    q_idx_rows = cfg.indexer_n_heads * cfg.indexer_head_dim
+    attn_w = {
+        "q_proj": mgr.get_tensor(pm + "self_attn.q_proj.weight", dev, torch.bfloat16),
+        "k_proj": mgr.get_tensor(pm + "self_attn.k_proj.weight", dev, torch.bfloat16),
+        "v_proj": mgr.get_tensor(pm + "self_attn.v_proj.weight", dev, torch.bfloat16),
+        "o_proj": mgr.get_tensor(pm + "self_attn.o_proj.weight", dev, torch.bfloat16),
+        "q_norm": mgr.get_tensor(pm + "self_attn.q_norm.weight", dev, torch.float32),
+        "k_norm": mgr.get_tensor(pm + "self_attn.k_norm.weight", dev, torch.float32),
+        "idx_q": iqk[:q_idx_rows].contiguous(),
+        "idx_k": iqk[q_idx_rows:].contiguous(),
+        "idx_q_norm": mgr.get_tensor(pm + "self_attn.indexer.q_layernorm.weight", dev, torch.float32),
+        "idx_k_norm": mgr.get_tensor(pm + "self_attn.indexer.k_layernorm.weight", dev, torch.float32),
+    }
+    del iqk
+
+    hd_hca = torch.zeros((hc_dim,), device=dev, dtype=torch.float32)
+    hd_hca_up = torch.zeros((cfg.hc_lowrank,), device=dev, dtype=torch.float32)
+    hd_attn_in = torch.zeros((D,), device=dev, dtype=torch.float32)
+    hd_attn_out = torch.zeros((cfg.num_attention_heads * cfg.head_dim,), device=dev, dtype=torch.float32)
+    for s0 in range(0, N_seq, mb):
+        s1 = min(N_seq, s0 + mb)
+        rfp = res_fp_cpu[s0:s1].to(dev)
+        mx, inj, xn = _hc_mix(rfp, hc_a_norm, hc_a_dn, hc_a_up, hc_a_inj, cfg)
+        hd_hca.add_(xn.float().square().sum(dim=(0, 1)))
+        hd_hca_up.add_(F.silu(F.linear(xn, hc_a_dn) * (1.0 / hc)).float().square().sum(dim=(0, 1)))
+        hd_attn_in.add_(mx.float().square().sum(dim=(0, 1)))
+        ao, pre_o = _qsa_forward(mx, attn_w, cos_rope, sin_rope, cfg, return_pre_out=True)
+        hd_attn_out.add_(pre_o.float().square().sum(dim=(0, 1)))
+        res_fp_cpu[s0:s1].copy_(_hc_combine(rfp, ao, inj, cfg).cpu())
+    hd_hca.div_(N_tok).clamp_min_(1e-8)
+    hd_hca_up.div_(N_tok).clamp_min_(1e-8)
+    hd_attn_in.div_(N_tok).clamp_min_(1e-8)
+    hd_attn_out.div_(N_tok).clamp_min_(1e-8)
+
+    writer.write_unquantized(f"blk.{il}.hc_attn_norm.weight", 1.0 + hc_a_norm)
+    hc_a_di_q = _quant_dense_q8(f"blk.{il}.hc_attn_down_inject.weight", torch.cat([hc_a_dn, hc_a_inj], dim=0), hd_hca)
+    hc_a_dn_q, hc_a_inj_q = hc_a_di_q[:cfg.hc_lowrank], hc_a_di_q[cfg.hc_lowrank:]
+    hc_a_up_q = _quant_dense_q8(f"blk.{il}.hc_attn_up.weight", hc_a_up, hd_hca_up)
+
+    attn_w_q = dict(attn_w)
+    attn_w_q["q_proj"] = _quant_dense_q8(f"blk.{il}.attn_q.weight", attn_w["q_proj"], hd_attn_in)
+    writer.write_unquantized(f"blk.{il}.attn_k.weight", attn_w["k_proj"])
+    writer.write_unquantized(f"blk.{il}.attn_v.weight", attn_w["v_proj"])
+    attn_w_q["o_proj"] = _quant_dense_q8(f"blk.{il}.attn_output.weight", attn_w["o_proj"], hd_attn_out)
+    writer.write_unquantized(f"blk.{il}.attn_q_norm.weight", 1.0 + attn_w["q_norm"])
+    writer.write_unquantized(f"blk.{il}.attn_k_norm.weight", 1.0 + attn_w["k_norm"])
+    writer.write_unquantized(f"blk.{il}.indexer.q_proj.weight", attn_w["idx_q"])
+    writer.write_unquantized(f"blk.{il}.indexer.k_proj.weight", attn_w["idx_k"])
+    writer.write_unquantized(f"blk.{il}.indexer.q_norm.weight", 1.0 + attn_w["idx_q_norm"])
+    writer.write_unquantized(f"blk.{il}.indexer.k_norm.weight", 1.0 + attn_w["idx_k_norm"])
+
+    for s0 in range(0, N_seq, mb):
+        s1 = min(N_seq, s0 + mb)
+        rq = res_q_cpu[s0:s1].to(dev)
+        mx, inj, _ = _hc_mix(rq, hc_a_norm, hc_a_dn_q, hc_a_up_q, hc_a_inj_q, cfg)
+        ao = _qsa_forward(mx, attn_w_q, cos_rope, sin_rope, cfg)
+        res_q_cpu[s0:s1].copy_(_hc_combine(rq, ao, inj, cfg).cpu())
+    del hc_a_norm, hc_a_dn, hc_a_up, hc_a_inj, hc_a_dn_q, hc_a_up_q, hc_a_inj_q, attn_w, attn_w_q
+
+    # 6. MTP Block 256E MoE + HC-FFN (full FiskQ Kish-ESS + EB-shrunk + SwiGLU-eq + Blackwell solvers!)
+    hc_f_norm = mgr.get_tensor(pm + "mlp_hyper_connection.hc_norm.weight", dev, torch.float32)
+    hc_f_dn = mgr.get_tensor(pm + "mlp_hyper_connection.input_mix_weight_down.weight", dev, torch.bfloat16)
+    hc_f_up = mgr.get_tensor(pm + "mlp_hyper_connection.input_mix_weight_up.weight", dev, torch.bfloat16)
+    hc_f_inj = mgr.get_tensor(pm + "mlp_hyper_connection.block_inject_weight.weight", dev, torch.bfloat16)
+    w_router = mgr.get_tensor(pm + "mlp.gate.weight", dev, torch.float32)
+    w_sh_gate = mgr.get_tensor(pm + "mlp.shared_expert_gate.weight", dev, torch.float32)
+    w_sh_g = mgr.get_tensor(pm + "mlp.shared_expert.gate_proj.weight", dev, torch.bfloat16)
+    w_sh_u = mgr.get_tensor(pm + "mlp.shared_expert.up_proj.weight", dev, torch.bfloat16)
+    w_sh_d = mgr.get_tensor(pm + "mlp.shared_expert.down_proj.weight", dev, torch.bfloat16)
+    w_gu = mgr.get_tensor(pm + "mlp.experts.gate_up_proj", dev, torch.bfloat16)
+    w_dn = mgr.get_tensor(pm + "mlp.experts.down_proj", dev, torch.bfloat16)
+
+    x_ffn_fp = torch.empty((N_seq, T_m, D), dtype=torch.bfloat16)
+    x_ffn_q = torch.empty((N_seq, T_m, D), dtype=torch.bfloat16)
+    inj_fp_all = torch.empty((N_seq, T_m, hc), dtype=torch.bfloat16)
+    hd_hcf = torch.zeros((hc_dim,), device=dev, dtype=torch.float32)
+    hd_hcf_up = torch.zeros((cfg.hc_lowrank,), device=dev, dtype=torch.float32)
+    act_var_ffn = torch.zeros((D,), device=dev, dtype=torch.float32)
+
+    for s0 in range(0, N_seq, mb):
+        s1 = min(N_seq, s0 + mb)
+        rfp = res_fp_cpu[s0:s1].to(dev)
+        m_fp, inj_fp, xn_fp = _hc_mix(rfp, hc_f_norm, hc_f_dn, hc_f_up, hc_f_inj, cfg)
+        x_ffn_fp[s0:s1].copy_(m_fp.cpu())
+        inj_fp_all[s0:s1].copy_(inj_fp.cpu())
+        hd_hcf.add_(xn_fp.float().square().sum(dim=(0, 1)))
+        hd_hcf_up.add_(F.silu(F.linear(xn_fp, hc_f_dn) * (1.0 / hc)).float().square().sum(dim=(0, 1)))
+        act_var_ffn.add_(m_fp.float().square().sum(dim=(0, 1)))
+    hd_hcf.div_(N_tok).clamp_min_(1e-8)
+    hd_hcf_up.div_(N_tok).clamp_min_(1e-8)
+    act_var_ffn.div_(N_tok).clamp_min_(1e-8)
+
+    # Exact untouched BF16 teacher MoE forward FIRST
+    xfp_2d_orig = x_ffn_fp.view(N_tok, D).to(dev)
+    y_ffn_fp, _, _ = _moe_forward_batched(xfp_2d_orig, w_router, w_gu, w_dn, w_sh_g, w_sh_u, w_sh_d, w_sh_gate, cfg)
+    y_ffn_fp_3d = y_ffn_fp.view(N_seq, T_m, D)
+    for s0 in range(0, N_seq, mb):
+        s1 = min(N_seq, s0 + mb)
+        rfp = res_fp_cpu[s0:s1].to(dev)
+        res_fp_cpu[s0:s1].copy_(_hc_combine(rfp, y_ffn_fp_3d[s0:s1], inj_fp_all[s0:s1].to(dev), cfg).cpu())
+    del y_ffn_fp, y_ffn_fp_3d, inj_fp_all
+
+    # 100%-invariant all-expert HC-FFN smoothing
+    s_ffn, alpha_f, _ = v9.select_smooth_scale(act_var_ffn, w_gu.reshape(-1, D))
+    s_hc = s_ffn.repeat(hc)
+    g_hcf_new = (1.0 + hc_f_norm) / s_hc
+    hc_f_norm = g_hcf_new - 1.0
+    hc_f_dn_f32 = hc_f_dn.float() * s_hc[None, :]
+    hc_f_inj_f32 = hc_f_inj.float() * s_hc[None, :]
+    hd_hcf = hd_hcf / s_hc.square().clamp_min(1e-12)
+    w_sh_g_f32 = w_sh_g.float() * s_ffn[None, :]
+    w_sh_u_f32 = w_sh_u.float() * s_ffn[None, :]
+    w_router.copy_(w_router * s_ffn[None, :])
+    w_sh_gate.copy_(w_sh_gate * s_ffn[None, :])
+    xfp_2d = (xfp_2d_orig.float() / s_ffn[None, :]).contiguous()
+    del xfp_2d_orig
+
+    writer.write_unquantized(f"blk.{il}.hc_ffn_norm.weight", g_hcf_new)
+    hc_f_di_q = _quant_dense_q8(f"blk.{il}.hc_ffn_down_inject.weight", torch.cat([hc_f_dn_f32, hc_f_inj_f32], dim=0), hd_hcf)
+    hc_f_dn_q, hc_f_inj_q = hc_f_di_q[:cfg.hc_lowrank], hc_f_di_q[cfg.hc_lowrank:]
+    hc_f_up_q = _quant_dense_q8(f"blk.{il}.hc_ffn_up.weight", hc_f_up, hd_hcf_up)
+    writer.write_unquantized(f"blk.{il}.ffn_gate_inp.weight", w_router)
+    writer.write_unquantized(f"blk.{il}.ffn_gate_inp_shexp.weight", w_sh_gate.reshape(-1))
+    del hc_f_dn_f32, hc_f_inj_f32
+
+    inj_q_all = torch.empty((N_seq, T_m, hc), dtype=torch.bfloat16)
+    for s0 in range(0, N_seq, mb):
+        s1 = min(N_seq, s0 + mb)
+        rq = res_q_cpu[s0:s1].to(dev)
+        m_q, inj_q, _ = _hc_mix(rq, hc_f_norm, hc_f_dn_q, hc_f_up_q, hc_f_inj_q, cfg)
+        x_ffn_q[s0:s1].copy_(m_q.cpu())
+        inj_q_all[s0:s1].copy_(inj_q.cpu())
+    xq_2d = x_ffn_q.view(N_tok, D).to(dev)
+
+    hd_ffn_q = xq_2d.float().square().mean(dim=0).clamp_min(1e-8)
+    sh_act_fp = F.silu(F.linear(xfp_2d, w_sh_g_f32)) * F.linear(xfp_2d, w_sh_u_f32)
+    sh_rms = sh_act_fp.square().mean(dim=0).sqrt()
+    _, w_sh_u_f32, w_sh_d_f32 = v11.equalize_swiglu_up_down(sh_rms, w_sh_u_f32, w_sh_d.float(), clamp_range=(0.50, 2.0))
+    del sh_act_fp, sh_rms
+    w_sh_g_q = _quant_dense_q8(f"blk.{il}.ffn_gate_shexp.weight", w_sh_g_f32, hd_ffn_q)
+    w_sh_u_q = _quant_dense_q8(f"blk.{il}.ffn_up_shexp.weight", w_sh_u_f32, hd_ffn_q)
+    sh_act_q = F.silu(F.linear(xq_2d, w_sh_g_q)) * F.linear(xq_2d, w_sh_u_q)
+    hd_sh_d = sh_act_q.float().square().mean(dim=0).clamp_min(1e-8)
+    w_sh_d_q = _quant_dense_q8(f"blk.{il}.ffn_down_shexp.weight", w_sh_d_f32, hd_sh_d)
+    del sh_act_q, w_sh_g_f32, w_sh_u_f32, w_sh_d_f32
+
+    H_glob = (xq_2d.float().T @ xq_2d.float()) / float(N_tok)
+    H_glob_fq = (xfp_2d.T @ xq_2d.float()) / float(N_tok)
+    norm2_glob_fp = xfp_2d.square().sum() / float(N_tok)
+    H_glob_reg, H_glob_d, H_glob_eff_raw = v9.qronos_regularize_hessian_pair(
+        H_glob, H_glob_fq, norm2_glob_fp, 1, alpha_off=0.02, percdamp=0.02, qronos_beta_max=0.35,
+    )
+    H_glob_eff = H_glob_eff_raw if H_glob_eff_raw is not None else H_glob_reg
+
+    logits_q = F.linear(xq_2d.float(), w_router.float())
+    probs_q = F.softmax(logits_q, dim=-1, dtype=torch.float32)
+    tk_wq, tk_iq = torch.topk(probs_q, cfg.num_experts_per_tok, dim=-1)
+    if cfg.norm_topk_prob:
+        tk_wq = tk_wq / tk_wq.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+    flat_iq = tk_iq.reshape(-1)
+    ord_q = flat_iq.argsort()
+    tok_q = torch.div(ord_q, cfg.num_experts_per_tok, rounding_mode="floor")
+    rw_q = tk_wq.reshape(-1)[ord_q]
+    hist_q = torch.zeros(E, device=dev, dtype=torch.int32)
+    hist_q.scatter_add_(0, flat_iq.long(), torch.ones_like(ord_q, dtype=torch.int32))
+    counts_q = hist_q.tolist()
+    starts_q = [0]
+    for c in counts_q:
+        starts_q.append(starts_q[-1] + c)
+
+    exp_fmt = str(pcfg["edge_gu"])
+    down_fmt = str(pcfg["down"])
+    sw_gu = int(pcfg["sweeps"])
+    bpb_gu = GGML_SPEC[FMT_TO_GGML[exp_fmt]][1]
+    bpb_dn = GGML_SPEC[FMT_TO_GGML[down_fmt]][1]
+    raw_gate_all = torch.empty((E, inter, D // 256, bpb_gu), dtype=torch.uint8)
+    raw_up_all = torch.empty((E, inter, D // 256, bpb_gu), dtype=torch.uint8)
+    raw_down_all = torch.empty((E, D, inter // 32, bpb_dn), dtype=torch.uint8)
+    eye_dn = torch.eye(inter, device=dev, dtype=torch.float32)
+
+    exp_bs = 32
+    for e0 in range(0, E, exp_bs):
+        e1 = min(E, e0 + exp_bs)
+        B_e = e1 - e0
+        wgu_b = w_gu[e0:e1]
+        wdn_b = w_dn[e0:e1].float().clone()
+        W_g_b = (wgu_b[:, :inter, :].float() * s_ffn[None, None, :]).contiguous()
+        W_u_b = (wgu_b[:, inter:, :].float() * s_ffn[None, None, :]).contiguous()
+
+        xe_fp_sub: list[torch.Tensor | None] = [None] * B_e
+        xe_q_sub: list[torch.Tensor | None] = [None] * B_e
+        ess_sub: list[float] = [0.0] * B_e
+        H_gu_stack = torch.empty((B_e, D, D), device=dev, dtype=torch.float32)
+        Hd_gu_stack = torch.empty((B_e, D), device=dev, dtype=torch.float32)
+        Heff_stack = torch.empty((B_e, D, D), device=dev, dtype=torch.float32)
+
+        for bi in range(B_e):
+            ei = e0 + bi
+            cnt = counts_q[ei]
+            if cnt >= 16:
+                idx_t = tok_q[starts_q[ei]:starts_q[ei + 1]]
+                w_aff = rw_q[starts_q[ei]:starts_q[ei + 1]].float().clamp_min(1e-6).square()
+                p_aff = w_aff / w_aff.sum().clamp_min(1e-12)
+                ess_t = 1.0 / (p_aff * p_aff).sum().clamp_min(1e-12)
+                ess_f = min(float(cnt), float(ess_t.item())) if cnt < 256 else float(cnt)
+                sw_t = p_aff.sqrt().unsqueeze(-1)
+                xw_q = xq_2d.index_select(0, idx_t).float().mul_(sw_t)
+                xw_fp = xfp_2d.index_select(0, idx_t).mul(sw_t)
+                H_loc = xw_q.T @ xw_q
+                H_fq_loc = xw_fp.T @ xw_q
+                n2_loc = xw_fp.square().sum()
+                lam = ess_f / (ess_f + 256.0)
+                alpha_off_gu = min(0.20, 0.02 + 0.15 * (1.0 - lam))
+                H_loc.mul_(lam).add_(H_glob, alpha=1.0 - lam)
+                H_fq_loc.mul_(lam).add_(H_glob_fq, alpha=1.0 - lam)
+                n2_mix = n2_loc * lam + norm2_glob_fp * (1.0 - lam)
+                H_reg, H_d, H_eff = v9.qronos_regularize_hessian_pair(
+                    H_loc, H_fq_loc, n2_mix, 1, alpha_off=alpha_off_gu, percdamp=0.015, qronos_beta_max=0.40,
+                )
+                H_gu_stack[bi].copy_(H_reg)
+                Hd_gu_stack[bi].copy_(H_d)
+                Heff_stack[bi].copy_(H_eff if H_eff is not None else H_reg)
+                if ess_f >= 32.0:
+                    a_eq = F.silu(xw_fp @ W_g_b[bi].T) * (xw_fp @ W_u_b[bi].T)
+                    var_eq = a_eq.square().sum(dim=0).clamp_min(1e-12)
+                    rms_eq = var_eq.sqrt()
+                    med_eq = rms_eq.median().clamp_min(1e-6)
+                    w_eq = ess_f / (ess_f + 128.0)
+                    rms_shrunk = w_eq * rms_eq + (1.0 - w_eq) * med_eq
+                    s_eq = (rms_shrunk / med_eq).pow(-0.25).clamp(0.50, 2.0)
+                    ng32 = inter // 32
+                    h0 = var_eq.view(1, ng32, 32).sum(dim=-1)
+                    h1 = (var_eq * s_eq.square()).view(1, ng32, 32).sum(dim=-1)
+                    e0_p = (wdn_b[bi].view(D, ng32, 32).abs().amax(dim=-1).square() * h0).sum()
+                    wd_cand = wdn_b[bi] / s_eq[None, :]
+                    e1_p = (wd_cand.view(D, ng32, 32).abs().amax(dim=-1).square() * h1).sum()
+                    if float((e1_p - 0.995 * e0_p).item()) < 0.0:
+                        W_u_b[bi].mul_(s_eq[:, None])
+                        wdn_b[bi].copy_(wd_cand)
+                xe_fp_sub[bi] = xw_fp
+                xe_q_sub[bi] = xw_q
+                ess_sub[bi] = ess_f
+            else:
+                H_gu_stack[bi].copy_(H_glob_reg)
+                Hd_gu_stack[bi].copy_(H_glob_d)
+                Heff_stack[bi].copy_(H_glob_eff)
+
+        C_g_stack = torch.bmm(W_g_b, Heff_stack)
+        C_u_stack = torch.bmm(W_u_b, Heff_stack)
+        caches_e, layout_e = eng.prepare_projection_cache_batch(H_gu_stack, (exp_fmt,))
+        h24_shared: dict[str, torch.Tensor] = {}
+        rg, qg = v9.qronos_iq_alt_refine_batch(
+            eng, exp_fmt, list(W_g_b.unbind(0)), list(H_gu_stack.unbind(0)), list(Hd_gu_stack.unbind(0)),
+            list(C_g_stack.unbind(0)), caches_e, sweeps=sw_gu, layout=layout_e, refine_passes=1, h24_cache=h24_shared,
+        )
+        rg, qg, _ = v9.refit_superblock_d_batch_inplace(exp_fmt, rg, qg, H_gu_stack, C_g_stack)
+        ru, qu = v9.qronos_iq_alt_refine_batch(
+            eng, exp_fmt, list(W_u_b.unbind(0)), list(H_gu_stack.unbind(0)), list(Hd_gu_stack.unbind(0)),
+            list(C_u_stack.unbind(0)), caches_e, sweeps=sw_gu, layout=layout_e, refine_passes=1, h24_cache=h24_shared,
+        )
+        ru, qu, _ = v9.refit_superblock_d_batch_inplace(exp_fmt, ru, qu, H_gu_stack, C_u_stack)
+        raw_gate_all[e0:e1].copy_(rg.cpu())
+        raw_up_all[e0:e1].copy_(ru.cpu())
+        w_gu[e0:e1, :inter, :].copy_(qg.to(torch.bfloat16))
+        w_gu[e0:e1, inter:, :].copy_(qu.to(torch.bfloat16))
+
+        H_dn_list, H_dn_fq_list = [], []
+        for bi in range(B_e):
+            ess_i = ess_sub[bi]
+            if ess_i >= 16.0:
+                a_q = F.silu(xe_q_sub[bi] @ qg[bi].T) * (xe_q_sub[bi] @ qu[bi].T)
+                a_fp = F.silu(xe_fp_sub[bi] @ W_g_b[bi].T) * (xe_fp_sub[bi] @ W_u_b[bi].T)
+                H_d_raw = a_q.T @ a_q
+                H_dfq_raw = a_fp.T @ a_q
+                n2_dn = a_fp.square().sum()
+                alpha_off_dn = max(0.04, min(0.35, float(inter) / (float(inter) + 4.0 * ess_i)))
+                H_d_reg, _, H_d_eff = v9.qronos_regularize_hessian_pair(
+                    H_d_raw, H_dfq_raw, n2_dn, 1, alpha_off=alpha_off_dn, percdamp=0.02, qronos_beta_max=0.35,
+                )
+                rel_dn = ess_i / (ess_i + 128.0)
+                H_d_tgt = H_d_reg + rel_dn * ((H_d_eff if H_d_eff is not None else H_d_reg) - H_d_reg)
+                H_dn_list.append(H_d_reg)
+                H_dn_fq_list.append(H_d_tgt)
+            else:
+                H_dn_list.append(eye_dn)
+                H_dn_fq_list.append(eye_dn)
+        rd, qd = eng_q32.quantize_hessian_cdvp_batch(
+            down_fmt, wdn_b, torch.stack(H_dn_list), H_fq_b=torch.stack(H_dn_fq_list), gptaq_beta=0.25, sweeps=4,
+        )
+        raw_down_all[e0:e1].copy_(rd.cpu())
+        w_dn[e0:e1].copy_(qd)
+
+    writer.write_bytes(f"blk.{il}.ffn_gate_exps.weight", raw_gate_all)
+    writer.write_bytes(f"blk.{il}.ffn_up_exps.weight", raw_up_all)
+    writer.write_bytes(f"blk.{il}.ffn_down_exps.weight", raw_down_all)
+    del raw_gate_all, raw_up_all, raw_down_all
+
+    # Student post-MoE residual
+    y_ffn_q, _, _ = _moe_forward_batched(xq_2d, w_router, w_gu, w_dn, w_sh_g_q, w_sh_u_q, w_sh_d_q, w_sh_gate, cfg)
+    y_ffn_q_3d = y_ffn_q.view(N_seq, T_m, D)
+    for s0 in range(0, N_seq, mb):
+        s1 = min(N_seq, s0 + mb)
+        rq = res_q_cpu[s0:s1].to(dev)
+        res_q_cpu[s0:s1].copy_(_hc_combine(rq, y_ffn_q_3d[s0:s1], inj_q_all[s0:s1].to(dev), cfg).cpu())
+    res_cos = float(F.cosine_similarity(res_fp_cpu[:8].float().flatten(), res_q_cpu[:8].float().flatten(), dim=0).item())
+    print(f"[MTP Stage 1] blk.{il} QSA+MoE ({exp_fmt}+{down_fmt}) | sm_alpha={alpha_f:.2f} | res_cos={res_cos:.5f}", flush=True)
+    del w_gu, w_dn, w_router, w_sh_g_q, w_sh_u_q, w_sh_d_q, w_sh_gate, xq_2d, xfp_2d, y_ffn_q, y_ffn_q_3d, inj_q_all
+    torch.cuda.empty_cache()
+
+    # 7. MTP Output HC Head (`blk.{il}.nextn.hc_head_*`) + `output.weight` (with 100%-invariant smoothing!)
+    lm_head_fmt = pcfg["lm_head"]
+    ohc_norm = mgr.get_tensor("mtp.hyper_connection_mixer.hc_norm.weight", dev, torch.float32)
+    ohc_dn = mgr.get_tensor("mtp.hyper_connection_mixer.input_mix_weight_down.weight", dev, torch.bfloat16)
+    ohc_up = mgr.get_tensor("mtp.hyper_connection_mixer.input_mix_weight_up.weight", dev, torch.bfloat16)
+    W_lm = mgr.get_tensor("lm_head.weight", "cpu", torch.bfloat16)
+
+    hd_ohc = torch.zeros((hc_dim,), device=dev, dtype=torch.float32)
+    hd_ohc_up = torch.zeros((cfg.hc_lowrank,), device=dev, dtype=torch.float32)
+    act_var_lm = torch.zeros((D,), device=dev, dtype=torch.float32)
+    h_fp_all = torch.empty((N_seq, T_m, D), dtype=torch.bfloat16)
+    for s0 in range(0, N_seq, mb):
+        s1 = min(N_seq, s0 + mb)
+        rfp = res_fp_cpu[s0:s1].to(dev)
+        h_fp, _, xn_fp = _hc_mix(rfp, ohc_norm, ohc_dn, ohc_up, None, cfg)
+        h_fp_all[s0:s1].copy_(h_fp.cpu())
+        hd_ohc.add_(xn_fp.float().square().sum(dim=(0, 1)))
+        hd_ohc_up.add_(F.silu(F.linear(xn_fp, ohc_dn) * (1.0 / hc)).float().square().sum(dim=(0, 1)))
+        act_var_lm.add_(h_fp.float().square().sum(dim=(0, 1)))
+    hd_ohc.div_(N_tok).clamp_min_(1e-8)
+    hd_ohc_up.div_(N_tok).clamp_min_(1e-8)
+    act_var_lm.div_(N_tok).clamp_min_(1e-8)
+
+    s_lm, alpha_lm, _ = v9.select_smooth_scale(act_var_lm, W_lm[::16].to(dev), group_size=16)
+    s_ohc = s_lm.repeat(hc)
+    g_ohc_new = (1.0 + ohc_norm) / s_ohc
+    ohc_norm_sm = g_ohc_new - 1.0
+    ohc_dn_sm = ohc_dn.float() * s_ohc[None, :]
+    hd_ohc_sm = hd_ohc / s_ohc.square().clamp_min(1e-12)
+    print(f"[MTP Head] nextn.hc_head smoothing alpha={alpha_lm:.2f} | lm_head={lm_head_fmt}", flush=True)
+
+    writer.write_unquantized(f"blk.{il}.nextn.hc_head_norm.weight", g_ohc_new)
+    ohc_dn_q = _quant_dense_q8(f"blk.{il}.nextn.hc_head_down.weight", ohc_dn_sm, hd_ohc_sm)
+    ohc_up_q = _quant_dense_q8(f"blk.{il}.nextn.hc_head_up.weight", ohc_up, hd_ohc_up)
+
+    H_lm = torch.zeros((D, D), device=dev, dtype=torch.float32)
+    H_lm_fq = torch.zeros((D, D), device=dev, dtype=torch.float32)
+    norm2_lm_fp = 0.0
+    for s0 in range(0, N_seq, mb):
+        s1 = min(N_seq, s0 + mb)
+        rq = res_q_cpu[s0:s1].to(dev)
+        h_q, _, _ = _hc_mix(rq, ohc_norm_sm, ohc_dn_q, ohc_up_q, None, cfg)
+        hf_2d = h_fp_all[s0:s1].to(dev).reshape(-1, D).float() / s_lm[None, :]
+        hq_2d = h_q.reshape(-1, D).float()
+        H_lm.addmm_(hq_2d.T, hq_2d)
+        H_lm_fq.addmm_(hf_2d.T, hq_2d)
+        norm2_lm_fp += float(hf_2d.square().sum().item())
+    del h_fp_all
+
+    if lm_head_fmt == "Q8_0":
+        hd_lm = (H_lm.diagonal() / float(max(1, N_tok))).clamp_min(1e-8)
+        raw_lm_chunks = []
+        for r0 in range(0, cfg.vocab_size, 8192):
+            r1 = min(cfg.vocab_size, r0 + 8192)
+            Wc = W_lm[r0:r1].to(dev, dtype=torch.float32) * s_lm[None, :]
+            rc, _ = eng_q32.quantize_imatrix("Q8_0", Wc, hd_lm, n_iter=2)
+            raw_lm_chunks.append(rc.cpu())
+        writer.write_bytes("output.weight", torch.cat(raw_lm_chunks, dim=0))
+    else:
+        H_lm_reg, H_lm_d, H_lm_eff = v9.qronos_regularize_hessian_pair(
+            H_lm, H_lm_fq, norm2_lm_fp, N_tok, alpha_off=0.02, percdamp=0.01, qronos_beta_max=0.45,
+        )
+        h_lm_cache = eng.prepare_projection_cache(H_lm_reg, (lm_head_fmt,))
+        raw_lm_chunks = []
+        for r0 in range(0, cfg.vocab_size, 4096):
+            r1 = min(cfg.vocab_size, r0 + 4096)
+            Wc = W_lm[r0:r1].to(dev, dtype=torch.float32) * s_lm[None, :]
+            C_t = Wc @ (H_lm_eff if H_lm_eff is not None else H_lm_reg)
+            rc, qc = v9.qronos_refine_projection(eng, lm_head_fmt, Wc, H_lm_reg, H_lm_d, C_t, h_cache=h_lm_cache, refine_passes=1)
+            rc, _, _ = v9.refit_superblock_d_inplace(lm_head_fmt, rc, qc, H_lm_reg, C_t, scale_passes=2, code_passes=1)
+            raw_lm_chunks.append(rc.cpu())
+        writer.write_bytes("output.weight", torch.cat(raw_lm_chunks, dim=0))
+
+    writer.close()
+    mgr.close()
+    dt = time.perf_counter() - t0
+    print(f"[MTP Stage 1 DONE] Wrote {out_gguf} ({out_gguf.stat().st_size / (1024 ** 3):.2f} GiB) in {dt:.1f}s!", flush=True)
+    return writer.paths
+
+
+@torch.no_grad()
+def evaluate_mtp_blind_kl(
+    repo_id: str,
+    gguf_path: Path,
+    cache_root: Path,
+    n_per_domain: int = 8,
+    seq_len: int = 512,
+    local_model_dir: Path | None = None,
+    ple_bf16_gguf: Path | None = None,
+) -> dict[str, Any]:
+    """
+    Strictly disjoint Blind MTP KL, PPL, Top-1 & Top-3 Draft Agreement Evaluator.
+    Compares quantized MTP sidecar GGUF against exact BF16 MTP teacher on `blind_eval_tokens.pt`.
+    """
+    from huggingface_hub import hf_hub_download
+    import nvrtc_qk32 as qk32
+    import sm120_deltanet as dn
+    import sm120_gguf_qwen4_formats as q4f
+
+    t0 = time.perf_counter()
+    dev = torch.device("cuda:0")
+    dn._SM120DeltaNetKernels.get(dev)
+    eng = q4f.SM120Qwen4FormatEngine(dev)
+    eng_q32 = qk32.NVRTCQK32Engine.get(dev)
+    cache_root.mkdir(parents=True, exist_ok=True)
+
+    if local_model_dir is not None and (local_model_dir / "config.json").exists():
+        cfg_path = str(local_model_dir / "config.json")
+        idx_path = str(local_model_dir / "model.safetensors.index.json")
+        tok_src = str(local_model_dir)
+    else:
+        cfg_path = hf_hub_download(repo_id, "config.json", cache_dir=str(cache_root / "meta"))
+        idx_path = hf_hub_download(repo_id, "model.safetensors.index.json", cache_dir=str(cache_root / "meta"))
+        tok_src = repo_id
+    cfg = Agnes31Config(json.loads(Path(cfg_path).read_text(encoding="utf-8")))
+    wm: dict[str, str] = json.loads(Path(idx_path).read_text(encoding="utf-8"))["weight_map"]
+    tok, _ = _load_tokenizer_metadata(tok_src, cache_root / "meta")
+    il = cfg.num_hidden_layers
+    D, hc = cfg.hidden_size, cfg.hc_count
+
+    eval_tok_pt = cache_root / "blind_eval_tokens.pt"
+    if eval_tok_pt.exists():
+        eval_splits: dict[str, torch.Tensor] = torch.load(eval_tok_pt, map_location="cpu", weights_only=True)
+    else:
+        eval_splits = build_blind_eval_tokens(tok, n_per_domain=n_per_domain, seq_len=seq_len)
+        torch.save(eval_splits, eval_tok_pt)
+
+    domain_names = sorted(eval_splits.keys())
+    all_ids = torch.cat([eval_splits[k] for k in domain_names], dim=0)
+    dom_slices: dict[str, tuple[int, int]] = {}
+    cur = 0
+    for k in domain_names:
+        n_k = int(eval_splits[k].shape[0])
+        dom_slices[k] = (cur, cur + n_k)
+        cur += n_k
+    N_tot, T = all_ids.shape
+    T_m = T - 1
+    mb = min(4, N_tot)
+    cos_rope, sin_rope = _yarn_rope_cos_sin(T_m, cfg, dev)
+
+    # 1. Exact BF16 trunk final `res_hc` on blind_eval_tokens (cached once!)
+    mtp_blind_res_pt = cache_root / f"mtp_blind_res_fp_{N_tot}x{T}.pt"
+    if mtp_blind_res_pt.exists():
+        res_trunk_blind = torch.load(mtp_blind_res_pt, map_location="cpu", weights_only=True)
+    else:
+        eval_ple_pt = cache_root / "blind_eval_ple.pt"
+        if eval_ple_pt.exists():
+            ple_eval = torch.load(eval_ple_pt, map_location="cpu", weights_only=False)["ple_emb"]
+        elif ple_bf16_gguf is not None and ple_bf16_gguf.exists() and (cache_root / "ple_calib_cache.pt").exists():
+            ple_meta = torch.load(cache_root / "ple_calib_cache.pt", map_location="cpu", weights_only=False)["ple_meta"]
+            ple_eval = _gather_ple_for_ids_from_local_gguf(ple_bf16_gguf, all_ids, ple_meta, cfg)
+        else:
+            ple_eval, _ = stream_gather_ple_calib(
+                repo_id, wm, all_ids, cfg, cache_root / "_eval_ple_tmp", keep_shards=False, local_model_dir=local_model_dir,
+            )
+        print(f"[MTP EvalKL] Computing BF16 trunk final hidden states for blind eval ({N_tot}x{T})...", flush=True)
+        res_trunk_blind = _compute_trunk_final_res_fp(
+            repo_id, wm, cfg, all_ids, ple_eval, cache_root / "_mtp_eval_trunk_tmp", dev, local_model_dir=local_model_dir, mb=mb,
+        )
+        torch.save(res_trunk_blind, mtp_blind_res_pt)
+
+    h_in_cpu = res_trunk_blind[:, :-1, :].contiguous()
+    ids_next = all_ids[:, 1:].contiguous()       # MTP token input x_{p+1}
+    targets_mtp = all_ids[:, 2:].contiguous()    # MTP predicts x_{p+2} from pos p=0..T-3
+
+    # 2. Compute or load exact BF16 MTP Teacher top-256 + exact NLL (cached once!)
+    mtp_teacher_pt = cache_root / f"mtp_blind_teacher_{N_tot}x{T}.pt"
+    if mtp_teacher_pt.exists():
+        t_cache = torch.load(mtp_teacher_pt, map_location="cpu", weights_only=True)
+    else:
+        print(f"[MTP EvalKL] Computing BF16 MTP teacher reference ({N_tot}x{T_m})...", flush=True)
+        mgr = ShardStreamManager(repo_id, wm, cache_root / "_mtp_eval_tmp", keep_shards=False, local_model_dir=local_model_dir)
+        W_emb = mgr.get_tensor("model.language_model.embed_tokens.weight", "cpu", torch.bfloat16)
+        e_fp = F.embedding(ids_next, W_emb)
+        del W_emb
+        w_enorm = mgr.get_tensor("mtp.pre_fc_norm_embedding.weight", dev, torch.float32)
+        w_hnorm = mgr.get_tensor("mtp.pre_fc_norm_hidden.weight", dev, torch.float32)
+        w_eh = torch.cat([
+            mgr.get_tensor("mtp.fc_embedding.weight", dev, torch.bfloat16),
+            mgr.get_tensor("mtp.fc_hidden.weight", dev, torch.bfloat16),
+        ], dim=1).contiguous()
+        pm = "mtp.layers.0."
+        hc_an = mgr.get_tensor(pm + "attn_hyper_connection.hc_norm.weight", dev, torch.float32)
+        hc_ad = mgr.get_tensor(pm + "attn_hyper_connection.input_mix_weight_down.weight", dev, torch.bfloat16)
+        hc_au = mgr.get_tensor(pm + "attn_hyper_connection.input_mix_weight_up.weight", dev, torch.bfloat16)
+        hc_ai = mgr.get_tensor(pm + "attn_hyper_connection.block_inject_weight.weight", dev, torch.bfloat16)
+        aw = {
+            "q_proj": mgr.get_tensor(pm + "self_attn.q_proj.weight", dev, torch.bfloat16),
+            "k_proj": mgr.get_tensor(pm + "self_attn.k_proj.weight", dev, torch.bfloat16),
+            "v_proj": mgr.get_tensor(pm + "self_attn.v_proj.weight", dev, torch.bfloat16),
+            "o_proj": mgr.get_tensor(pm + "self_attn.o_proj.weight", dev, torch.bfloat16),
+            "q_norm": mgr.get_tensor(pm + "self_attn.q_norm.weight", dev, torch.float32),
+            "k_norm": mgr.get_tensor(pm + "self_attn.k_norm.weight", dev, torch.float32),
+        }
+        hc_fn = mgr.get_tensor(pm + "mlp_hyper_connection.hc_norm.weight", dev, torch.float32)
+        hc_fd = mgr.get_tensor(pm + "mlp_hyper_connection.input_mix_weight_down.weight", dev, torch.bfloat16)
+        hc_fu = mgr.get_tensor(pm + "mlp_hyper_connection.input_mix_weight_up.weight", dev, torch.bfloat16)
+        hc_fi = mgr.get_tensor(pm + "mlp_hyper_connection.block_inject_weight.weight", dev, torch.bfloat16)
+        w_r = mgr.get_tensor(pm + "mlp.gate.weight", dev, torch.bfloat16)
+        w_gu = mgr.get_tensor(pm + "mlp.experts.gate_up_proj", dev, torch.bfloat16)
+        w_dn = mgr.get_tensor(pm + "mlp.experts.down_proj", dev, torch.bfloat16)
+        w_sg = mgr.get_tensor(pm + "mlp.shared_expert.gate_proj.weight", dev, torch.bfloat16)
+        w_su = mgr.get_tensor(pm + "mlp.shared_expert.up_proj.weight", dev, torch.bfloat16)
+        w_sd = mgr.get_tensor(pm + "mlp.shared_expert.down_proj.weight", dev, torch.bfloat16)
+        w_sgi = mgr.get_tensor(pm + "mlp.shared_expert_gate.weight", dev, torch.bfloat16)
+        ohc_n = mgr.get_tensor("mtp.hyper_connection_mixer.hc_norm.weight", dev, torch.float32)
+        ohc_d = mgr.get_tensor("mtp.hyper_connection_mixer.input_mix_weight_down.weight", dev, torch.bfloat16)
+        ohc_u = mgr.get_tensor("mtp.hyper_connection_mixer.input_mix_weight_up.weight", dev, torch.bfloat16)
+        W_lm = mgr.get_tensor("lm_head.weight", dev, torch.bfloat16)
+
+        K = 256
+        top_idx = torch.empty((N_tot, T_m - 1, K), dtype=torch.int32)
+        top_lp = torch.empty((N_tot, T_m - 1, K), dtype=torch.float16)
+        tail_m = torch.empty((N_tot, T_m - 1), dtype=torch.float16)
+        t_nll = torch.empty((N_tot, T_m - 1), dtype=torch.float32)
+        for s0 in range(0, N_tot, mb):
+            s1 = min(N_tot, s0 + mb)
+            r, _ = _mtp_eh_proj_forward(h_in_cpu[s0:s1].to(dev), e_fp[s0:s1].to(dev), w_enorm, w_hnorm, w_eh, cfg)
+            mx, inj, _ = _hc_mix(r, hc_an, hc_ad, hc_au, hc_ai, cfg)
+            r = _hc_combine(r, _qsa_forward(mx, aw, cos_rope, sin_rope, cfg), inj, cfg)
+            mx, inj, _ = _hc_mix(r, hc_fn, hc_fd, hc_fu, hc_fi, cfg)
+            mo, _, _ = _moe_forward_batched(mx.reshape(-1, D), w_r, w_gu, w_dn, w_sg, w_su, w_sd, w_sgi, cfg)
+            r = _hc_combine(r, mo.view(s1 - s0, T_m, D), inj, cfg)
+            h_out, _, _ = _hc_mix(r, ohc_n, ohc_d, ohc_u, None, cfg)
+            logits = F.linear(h_out[:, :-1, :], W_lm).float()
+            lp = F.log_softmax(logits, dim=-1)
+            tv, ti = torch.topk(lp, K, dim=-1)
+            top_idx[s0:s1].copy_(ti.to(torch.int32).cpu())
+            top_lp[s0:s1].copy_(tv.to(torch.float16).cpu())
+            tail_m[s0:s1].copy_((1.0 - tv.exp().sum(dim=-1)).clamp_min(1e-7).to(torch.float16).cpu())
+            tgt = targets_mtp[s0:s1].to(dev)
+            t_nll[s0:s1].copy_(-lp.gather(-1, tgt.unsqueeze(-1)).squeeze(-1).cpu())
+        mgr.close()
+        t_cache = {"top_idx": top_idx, "top_lp": top_lp, "tail_m": tail_m, "teacher_nll": t_nll}
+        torch.save(t_cache, mtp_teacher_pt)
+        del w_enorm, w_hnorm, w_eh, hc_an, hc_ad, hc_au, hc_ai, aw, hc_fn, hc_fd, hc_fu, hc_fi, w_r, w_gu, w_dn, w_sg, w_su, w_sd, w_sgi, ohc_n, ohc_d, ohc_u, W_lm
+        torch.cuda.empty_cache()
+
+    # 3. Evaluate Quantized MTP Sidecar GGUF!
+    rdr = SplitGGUFReader(gguf_path)
+    W_emb_q = rdr.read_tensor("token_embd.weight", dev, eng, eng_q32, torch.bfloat16).cpu()
+    e_q = F.embedding(ids_next, W_emb_q)
+    del W_emb_q
+
+    w_enorm_q = rdr.read_tensor(f"blk.{il}.nextn.enorm.weight", dev, eng, eng_q32, torch.float32)
+    w_hnorm_q = rdr.read_tensor(f"blk.{il}.nextn.hnorm.weight", dev, eng, eng_q32, torch.float32)
+    w_eh_q = rdr.read_tensor(f"blk.{il}.nextn.eh_proj.weight", dev, eng, eng_q32, torch.bfloat16)
+
+    hc_an_q = rdr.read_tensor(f"blk.{il}.hc_attn_norm.weight", dev, eng, eng_q32, torch.float32) - 1.0
+    hc_adi_q = rdr.read_tensor(f"blk.{il}.hc_attn_down_inject.weight", dev, eng, eng_q32, torch.bfloat16)
+    hc_ad_q, hc_ai_q = hc_adi_q[:cfg.hc_lowrank], hc_adi_q[cfg.hc_lowrank:]
+    hc_au_q = rdr.read_tensor(f"blk.{il}.hc_attn_up.weight", dev, eng, eng_q32, torch.bfloat16)
+    aw_q = {
+        "q_proj": rdr.read_tensor(f"blk.{il}.attn_q.weight", dev, eng, eng_q32, torch.bfloat16),
+        "k_proj": rdr.read_tensor(f"blk.{il}.attn_k.weight", dev, eng, eng_q32, torch.bfloat16),
+        "v_proj": rdr.read_tensor(f"blk.{il}.attn_v.weight", dev, eng, eng_q32, torch.bfloat16),
+        "o_proj": rdr.read_tensor(f"blk.{il}.attn_output.weight", dev, eng, eng_q32, torch.bfloat16),
+        "q_norm": rdr.read_tensor(f"blk.{il}.attn_q_norm.weight", dev, eng, eng_q32, torch.float32) - 1.0,
+        "k_norm": rdr.read_tensor(f"blk.{il}.attn_k_norm.weight", dev, eng, eng_q32, torch.float32) - 1.0,
+    }
+    hc_fn_q = rdr.read_tensor(f"blk.{il}.hc_ffn_norm.weight", dev, eng, eng_q32, torch.float32) - 1.0
+    hc_fdi_q = rdr.read_tensor(f"blk.{il}.hc_ffn_down_inject.weight", dev, eng, eng_q32, torch.bfloat16)
+    hc_fd_q, hc_fi_q = hc_fdi_q[:cfg.hc_lowrank], hc_fdi_q[cfg.hc_lowrank:]
+    hc_fu_q = rdr.read_tensor(f"blk.{il}.hc_ffn_up.weight", dev, eng, eng_q32, torch.bfloat16)
+    w_rq = rdr.read_tensor(f"blk.{il}.ffn_gate_inp.weight", dev, eng, eng_q32, torch.bfloat16)
+    w_gu_q = rdr.read_gate_up_bf16(
+        f"blk.{il}.ffn_gate_exps.weight", f"blk.{il}.ffn_up_exps.weight",
+        dev, eng, eng_q32, cfg.num_experts, cfg.moe_intermediate_size, D,
+    )
+    w_dn_q = rdr.read_tensor(f"blk.{il}.ffn_down_exps.weight", dev, eng, eng_q32, torch.bfloat16)
+    w_sg_q = rdr.read_tensor(f"blk.{il}.ffn_gate_shexp.weight", dev, eng, eng_q32, torch.bfloat16)
+    w_su_q = rdr.read_tensor(f"blk.{il}.ffn_up_shexp.weight", dev, eng, eng_q32, torch.bfloat16)
+    w_sd_q = rdr.read_tensor(f"blk.{il}.ffn_down_shexp.weight", dev, eng, eng_q32, torch.bfloat16)
+    w_sgi_q = rdr.read_tensor(f"blk.{il}.ffn_gate_inp_shexp.weight", dev, eng, eng_q32, torch.bfloat16).view(1, D)
+    ohc_nq = rdr.read_tensor(f"blk.{il}.nextn.hc_head_norm.weight", dev, eng, eng_q32, torch.float32) - 1.0
+    ohc_dq = rdr.read_tensor(f"blk.{il}.nextn.hc_head_down.weight", dev, eng, eng_q32, torch.bfloat16)
+    ohc_uq = rdr.read_tensor(f"blk.{il}.nextn.hc_head_up.weight", dev, eng, eng_q32, torch.bfloat16)
+    W_lm_q = rdr.read_tensor("output.weight", dev, eng, eng_q32, torch.bfloat16)
+    rdr.close()
+
+    top_idx_t = t_cache["top_idx"]
+    top_lp_t = t_cache["top_lp"]
+    tail_m_t = t_cache["tail_m"]
+    t_nll_all = t_cache["teacher_nll"]
+
+    kl_tok = torch.empty((N_tot, T_m - 1), dtype=torch.float32)
+    q_nll = torch.empty((N_tot, T_m - 1), dtype=torch.float32)
+    top1_ok = torch.empty((N_tot, T_m - 1), dtype=torch.float32)
+    top3_ok = torch.empty((N_tot, T_m - 1), dtype=torch.float32)
+
+    for s0 in range(0, N_tot, mb):
+        s1 = min(N_tot, s0 + mb)
+        r, _ = _mtp_eh_proj_forward(h_in_cpu[s0:s1].to(dev), e_q[s0:s1].to(dev), w_enorm_q, w_hnorm_q, w_eh_q, cfg, already_1p=True)
+        mx, inj, _ = _hc_mix(r, hc_an_q, hc_ad_q, hc_au_q, hc_ai_q, cfg)
+        r = _hc_combine(r, _qsa_forward(mx, aw_q, cos_rope, sin_rope, cfg), inj, cfg)
+        mx, inj, _ = _hc_mix(r, hc_fn_q, hc_fd_q, hc_fu_q, hc_fi_q, cfg)
+        mo, _, _ = _moe_forward_batched(mx.reshape(-1, D), w_rq, w_gu_q, w_dn_q, w_sg_q, w_su_q, w_sd_q, w_sgi_q, cfg)
+        r = _hc_combine(r, mo.view(s1 - s0, T_m, D), inj, cfg)
+        h_out, _, _ = _hc_mix(r, ohc_nq, ohc_dq, ohc_uq, None, cfg)
+        logits_q = F.linear(h_out[:, :-1, :], W_lm_q).float()
+        lp_q = F.log_softmax(logits_q, dim=-1)
+
+        ti = top_idx_t[s0:s1].to(dev, dtype=torch.long)
+        tlp = top_lp_t[s0:s1].to(dev, dtype=torch.float32)
+        tm = tail_m_t[s0:s1].to(dev, dtype=torch.float32)
+        qlp_k = lp_q.gather(-1, ti)
+        q_tail = (1.0 - qlp_k.exp().sum(dim=-1)).clamp_min(1e-7)
+        kl_b = (tlp.exp() * (tlp - qlp_k)).sum(dim=-1) + tm * (tm.clamp_min(1e-7).log() - q_tail.log())
+        kl_tok[s0:s1].copy_(kl_b.clamp_min(0.0).cpu())
+
+        tgt = targets_mtp[s0:s1].to(dev)
+        q_nll[s0:s1].copy_(-lp_q.gather(-1, tgt.unsqueeze(-1)).squeeze(-1).cpu())
+        q_top1 = logits_q.argmax(dim=-1)
+        t_top1 = ti[:, :, 0]
+        t_top3 = ti[:, :, :3]
+        top1_ok[s0:s1].copy_((q_top1 == t_top1).float().cpu())
+        top3_ok[s0:s1].copy_((q_top1.unsqueeze(-1) == t_top3).any(dim=-1).float().cpu())
+
+    report: dict[str, Any] = {"gguf": str(gguf_path), "type": "mtp_sidecar", "domains": {}}
+    kls = []
+    print("\n================ BLIND MTP KL EVALUATION ================", flush=True)
+    for dom in domain_names:
+        a, b = dom_slices[dom]
+        kl_d = float(kl_tok[a:b].mean().item())
+        ppl_t = float(math.exp(float(t_nll_all[a:b].mean().item())))
+        ppl_q = float(math.exp(float(q_nll[a:b].mean().item())))
+        t1 = float(top1_ok[a:b].mean().item()) * 100.0
+        t3 = float(top3_ok[a:b].mean().item()) * 100.0
+        kls.append(kl_d)
+        report["domains"][dom] = {
+            "kl": round(kl_d, 6), "ppl_quant": round(ppl_q, 4), "ppl_bf16": round(ppl_t, 4),
+            "delta_ppl": round(ppl_q - ppl_t, 4), "top1_agree_pct": round(t1, 3), "top3_agree_pct": round(t3, 3),
+        }
+        print(
+            f"  {dom:15s} | MTP KL={kl_d:.5f} | PPL={ppl_q:.3f} (ref {ppl_t:.3f}, dPPL={ppl_q - ppl_t:+.3f}) | "
+            f"Top1={t1:.2f}% | Top3={t3:.2f}%",
+            flush=True,
+        )
+    mean_kl = float(sum(kls) / max(1, len(kls)))
+    report["mean_kl"] = round(mean_kl, 6)
+    report["eval_sec"] = round(time.perf_counter() - t0, 1)
+    print(f"  MEAN MTP KL     | {mean_kl:.5f} ({report['eval_sec']:.1f}s)", flush=True)
+    print("=========================================================\n", flush=True)
+    rep_path = gguf_path.with_suffix(".eval_kl.json")
+    rep_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"[MTP EvalKL] Wrote report -> {rep_path}", flush=True)
+    return report
+
+
+# ===========================================================================
 # 6. Synthetic End-to-End Self-Test (Verifies Math, Kernels & Split GGUF!)
 # ===========================================================================
 @torch.no_grad()
@@ -4788,7 +5824,15 @@ def run_self_test() -> None:
         assert float(gsg_cu[1].abs().max().item()) == 0.0, "Empty expert grad must be exact 0.0!"
         assert rel_gxe < 0.01 and rel_gsg < 0.01, f"GroupedSB grad parity failed: rel_gxe={rel_gxe}, rel_gsg={rel_gsg}"
 
-    print("[PASS] Agnes-3.1 forward + 7 presets + 2-split Writer/Reader + ALL-format SB fold-back + Blackwell GroupedSB autograd verified!", flush=True)
+    # Verify standalone MTP tensor plan + KV metadata
+    mtp_plan = build_agnes31_mtp_tensor_plan(cfg, "max-quality")
+    assert any(n == f"blk.{cfg.num_hidden_layers}.nextn.eh_proj.weight" for n, _, _ in mtp_plan)
+    mtp_kvs = dict((k, v) for k, _, v, _ in build_agnes31_kv_list(cfg, {}, {}, "MaxQuality", 15, mtp_only=True))
+    assert mtp_kvs["qwen4exp.block_count"] == cfg.num_hidden_layers + 1
+    assert mtp_kvs["qwen4exp.nextn_predict_layers"] == 1
+    assert "qwen4exp.ple.layers" not in mtp_kvs
+
+    print("[PASS] Agnes-3.1 forward + 7 presets + MTP plan/KV + 2-split Writer/Reader + ALL-format SB fold-back + Blackwell GroupedSB autograd verified!", flush=True)
 
 
 def main() -> None:
@@ -4796,6 +5840,7 @@ def main() -> None:
     ap.add_argument("--repo-id", default="Agnes-AI/Agnes-3.1-Flash")
     ap.add_argument("--local-model-dir", default="", help="Optional local HF snapshot directory (reads directly from NVMe without re-downloading)")
     ap.add_argument("--out-gguf", default="Agnes-3.1-Flash-FiskQ-NearLossless.gguf")
+    ap.add_argument("--export-mtp", action="store_true", help="Export a standalone FiskQ-quantized stock llama.cpp MTP sidecar GGUF (`mtp-*.gguf`)")
     ap.add_argument("--export-ple-bf16", default="", help="Optional path to export lossless BF16 PLE GGUF (per_layer_token_embd.weight)")
     ap.add_argument("--ple-bf16-gguf", default="", help="Optional existing local lossless BF16 PLE GGUF (speeds up Stage 2 & --eval-kl PLE gather to <2s)")
     ap.add_argument("--work-dir", default="work_agnes31")
@@ -4837,6 +5882,43 @@ def main() -> None:
     local_dir = Path(args.local_model_dir) if args.local_model_dir else None
     ple_out = Path(args.export_ple_bf16) if args.export_ple_bf16 else None
     ple_eval = Path(args.ple_bf16_gguf) if args.ple_bf16_gguf else ple_out
+
+    if args.export_mtp:
+        if not args.eval_only:
+            paths = quantize_mtp_stage1(
+                repo_id=args.repo_id,
+                out_gguf=out_p,
+                work_dir=work_p,
+                preset=args.preset,
+                n_calib=args.n_calib,
+                seq_len=args.seq_len,
+                local_model_dir=local_dir,
+                shared_cache_dir=cache_p,
+                ple_bf16_gguf=ple_eval,
+            )
+        else:
+            paths = _resolve_split_gguf_paths(out_p)
+        if args.eval_kl or args.eval_only:
+            evaluate_mtp_blind_kl(
+                repo_id=args.repo_id,
+                gguf_path=out_p,
+                cache_root=cache_p,
+                n_per_domain=args.eval_seqs,
+                seq_len=args.seq_len,
+                local_model_dir=local_dir,
+                ple_bf16_gguf=ple_eval,
+            )
+        if args.hf_upload_repo and not args.eval_only:
+            from huggingface_hub import HfApi
+            api = HfApi()
+            api.create_repo(args.hf_upload_repo, exist_ok=True, private=(not args.hf_public), repo_type="model")
+            for p in paths:
+                print(f"[Upload] Uploading {p.name} -> {args.hf_upload_repo}...", flush=True)
+                api.upload_file(path_or_fileobj=str(p), path_in_repo=p.name, repo_id=args.hf_upload_repo, repo_type="model")
+            rep_p = out_p.with_suffix(".eval_kl.json")
+            if rep_p.exists():
+                api.upload_file(path_or_fileobj=str(rep_p), path_in_repo=rep_p.name, repo_id=args.hf_upload_repo, repo_type="model")
+        return
 
     if args.eval_only or args.stage2_only:
         paths = _resolve_split_gguf_paths(out_p)
